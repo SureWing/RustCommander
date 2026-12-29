@@ -712,18 +712,6 @@ impl RustCommanderWorkspace {
                                         .child(t(locale, TextKey::SettingsHitMode)),
                                 )
                                 .child(pill_btn(
-                                    "st-hit-n".into(),
-                                    t(locale, TextKey::SettingsHitNameOnly),
-                                    self.config.hit_test_mode == HitTestMode::NameOnly,
-                                    ui_fs,
-                                    pal,
-                                    cx.listener(|this, _ev, _w, cx| {
-                                        this.config.hit_test_mode = HitTestMode::NameOnly;
-                                        this.persist_state();
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(pill_btn(
                                     "st-hit-f".into(),
                                     t(locale, TextKey::SettingsHitFullRow),
                                     self.config.hit_test_mode == HitTestMode::FullRow,
@@ -731,6 +719,18 @@ impl RustCommanderWorkspace {
                                     pal,
                                     cx.listener(|this, _ev, _w, cx| {
                                         this.config.hit_test_mode = HitTestMode::FullRow;
+                                        this.persist_state();
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(pill_btn(
+                                    "st-hit-n".into(),
+                                    t(locale, TextKey::SettingsHitNameOnly),
+                                    self.config.hit_test_mode == HitTestMode::NameOnly,
+                                    ui_fs,
+                                    pal,
+                                    cx.listener(|this, _ev, _w, cx| {
+                                        this.config.hit_test_mode = HitTestMode::NameOnly;
                                         this.persist_state();
                                         cx.notify();
                                     }),

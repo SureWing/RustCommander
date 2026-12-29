@@ -305,6 +305,7 @@ impl RustCommanderWorkspace {
         cx: &mut Context<Self>,
     ) -> Self {
         config.clamp_metrics();
+        let migrated = config.migrate_if_needed();
         sync_component_theme(config.theme, Some(window), cx);
 
         let default_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
@@ -541,6 +542,9 @@ impl RustCommanderWorkspace {
         this.reload_pane(PaneId::Left);
         this.reload_pane(PaneId::Right);
         this.sync_watched_dirs();
+        if migrated {
+            this.persist_state();
+        }
         this
     }
 
@@ -1448,6 +1452,48 @@ impl RustCommanderWorkspace {
         });
     }
 
+    fn handle_item_left_mouse_down(
+        &mut self,
+        pane: PaneId,
+        idx: usize,
+        path: PathBuf,
+        is_dir: bool,
+        ev: &gpui::MouseDownEvent,
+    ) {
+        self.item_click_consumed_pos = Some(ev.position);
+        self.model.active = pane;
+        self.model.pane_mut(pane).cursor_index = idx;
+        let now = Instant::now();
+        let is_double = ev.click_count >= 2
+            || self
+                .last_item_click
+                .as_ref()
+                .is_some_and(|(p, prev_path, t)| {
+                    *p == pane
+                        && *prev_path == path
+                        && now.duration_since(*t) <= Duration::from_millis(450)
+                });
+        let pstate = self.model.pane_mut(pane);
+        if ev.modifiers.control {
+            if !pstate.selected_paths.remove(&path) {
+                pstate.selected_paths.insert(path.clone());
+            }
+        } else if !is_double {
+            pstate.selected_paths.clear();
+            pstate.selected_paths.insert(path.clone());
+        }
+        if is_double {
+            self.last_item_click = None;
+            if is_dir {
+                self.navigate_pane(pane, VfsPath::Local(path));
+            } else {
+                let _ = open_default(&path);
+            }
+        } else {
+            self.last_item_click = Some((pane, path, now));
+        }
+    }
+
     fn handle_empty_space_mouse_down(
         &mut self,
         pane: PaneId,
@@ -2174,6 +2220,7 @@ impl RustCommanderWorkspace {
                                 .text_size(px(list_fs))
                                 .text_color(pal.text_secondary)
                                 .hover(|s| s.bg(pal.bg_row_hover))
+                                .cursor_pointer()
                                 .on_mouse_down(MouseButton::Left, move |ev, _w, cx| {
                                     ent.update(cx, |this, cx| {
                                         this.item_click_consumed_pos = Some(ev.position);
@@ -2397,16 +2444,23 @@ impl RustCommanderWorkspace {
                     let ent_ctx = entity.clone();
                     let ent_row_click = entity.clone();
                     let path_row_click = entry.path.clone();
-                    let drag_payload = FileDragPayload {
+                    let make_drag_payload = || FileDragPayload {
                         source_pane: pane,
                         paths: if selected.contains(&path_drag) {
                             selected.iter().cloned().collect()
                         } else {
-                            vec![path_drag]
+                            vec![path_drag.clone()]
                         },
                         button: MouseButton::Left,
                         locale,
                         feedback: Arc::new(RwLock::new(DragFeedbackState::default())),
+                    };
+                    let (name_drag, row_drag) = if is_drives_view {
+                        (None, None)
+                    } else if hit_mode == HitTestMode::FullRow {
+                        (None, Some(make_drag_payload()))
+                    } else {
+                        (Some(make_drag_payload()), None)
                     };
 
                     let name_zone = div()
@@ -2415,50 +2469,22 @@ impl RustCommanderWorkspace {
                         .flex_row()
                         .items_center()
                         .gap(px(6.0))
-                        .cursor_pointer()
-                        .on_mouse_down(MouseButton::Left, move |ev, _w, cx| {
-                            let path_c = path_click.clone();
-                            ent_click.update(cx, |this, cx| {
-                                this.item_click_consumed_pos = Some(ev.position);
-                                this.model.active = pane;
-                                let pstate = this.model.pane_mut(pane);
-                                pstate.cursor_index = idx;
-                                let now = Instant::now();
-                                let is_double = ev.click_count >= 2
-                                    || this.last_item_click.as_ref().is_some_and(
-                                        |(p, prev_path, t)| {
-                                            *p == pane
-                                                && *prev_path == path_c
-                                                && now.duration_since(*t)
-                                                    <= Duration::from_millis(450)
-                                        },
-                                    );
-                                let pstate = this.model.pane_mut(pane);
-                                if ev.modifiers.control {
-                                    if !pstate.selected_paths.remove(&path_c) {
-                                        pstate.selected_paths.insert(path_c.clone());
-                                    }
-                                } else if !is_double {
-                                    pstate.selected_paths.clear();
-                                    pstate.selected_paths.insert(path_c.clone());
-                                }
-                                if is_double {
-                                    this.last_item_click = None;
-                                    if is_dir {
-                                        this.navigate_pane(pane, VfsPath::Local(path_c));
-                                    } else {
-                                        let _ = open_default(&path_c);
-                                    }
-                                } else {
-                                    this.last_item_click = Some((pane, path_c, now));
-                                }
-                                cx.notify();
-                            });
+                        .when(hit_mode == HitTestMode::NameOnly, |d| {
+                            d.cursor_pointer().on_mouse_down(
+                                MouseButton::Left,
+                                move |ev, _w, cx| {
+                                    let path_c = path_click.clone();
+                                    ent_click.update(cx, |this, cx| {
+                                        this.handle_item_left_mouse_down(
+                                            pane, idx, path_c, is_dir, ev,
+                                        );
+                                        cx.notify();
+                                    });
+                                },
+                            )
                         })
-                        .when(!is_drives_view, |d| {
-                            d.on_drag(drag_payload, |payload, _pos, _w, cx| {
-                                cx.new(|_| payload.clone())
-                            })
+                        .when_some(name_drag, |d, payload| {
+                            d.on_drag(payload, |p, _pos, _w, cx| cx.new(|_| p.clone()))
                         })
                         .child(
                             Icon::new(icon_name)
@@ -2501,43 +2527,21 @@ impl RustCommanderWorkspace {
                             .bg(row_bg)
                             .hover(|s| s.bg(pal.bg_row_hover))
                             .when(hit_mode == HitTestMode::FullRow, |d| {
-                                d.on_mouse_down(MouseButton::Left, move |ev, _w, cx| {
-                                    let p = path_row_click.clone();
-                                    ent_row_click.update(cx, |this, cx| {
-                                        if this.item_click_consumed_pos == Some(ev.position) {
-                                            return;
-                                        }
-                                        this.item_click_consumed_pos = Some(ev.position);
-                                        this.model.active = pane;
-                                        let now = Instant::now();
-                                        let is_double = ev.click_count >= 2
-                                            || this.last_item_click.as_ref().is_some_and(
-                                                |(prev_pane, prev_path, t)| {
-                                                    *prev_pane == pane
-                                                        && *prev_path == p
-                                                        && now.duration_since(*t)
-                                                            <= Duration::from_millis(450)
-                                                },
+                                d.cursor_pointer().on_mouse_down(
+                                    MouseButton::Left,
+                                    move |ev, _w, cx| {
+                                        let p = path_row_click.clone();
+                                        ent_row_click.update(cx, |this, cx| {
+                                            this.handle_item_left_mouse_down(
+                                                pane, idx, p, is_dir, ev,
                                             );
-                                        let ps = this.model.pane_mut(pane);
-                                        ps.cursor_index = idx;
-                                        if !is_double {
-                                            ps.selected_paths.clear();
-                                            ps.selected_paths.insert(p.clone());
-                                        }
-                                        if is_double {
-                                            this.last_item_click = None;
-                                            if is_dir {
-                                                this.navigate_pane(pane, VfsPath::Local(p));
-                                            } else {
-                                                let _ = open_default(&p);
-                                            }
-                                        } else {
-                                            this.last_item_click = Some((pane, p, now));
-                                        }
-                                        cx.notify();
-                                    });
-                                })
+                                            cx.notify();
+                                        });
+                                    },
+                                )
+                            })
+                            .when_some(row_drag, |d, payload| {
+                                d.on_drag(payload, |p, _pos, _w, cx| cx.new(|_| p.clone()))
                             })
                             .on_mouse_down(MouseButton::Right, move |ev, _w, cx| {
                                 if is_drives_view {

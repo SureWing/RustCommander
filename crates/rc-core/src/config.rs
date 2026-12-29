@@ -27,8 +27,8 @@ pub enum ConfigError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum HitTestMode {
-    #[default]
     NameOnly,
+    #[default]
     FullRow,
 }
 
@@ -65,9 +65,15 @@ pub enum ExtensionColumnMode {
     Combined,
 }
 
+fn legacy_config_version() -> u32 {
+    0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    #[serde(default = "legacy_config_version")]
+    pub config_version: u32,
     pub theme: ThemeMode,
     pub locale: Locale,
     pub split_layout: SplitLayout,
@@ -88,10 +94,11 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            config_version: Self::CURRENT_VERSION,
             theme: ThemeMode::Dark,
             locale: Locale::ZhCn,
             split_layout: SplitLayout::Vertical,
-            hit_test_mode: HitTestMode::NameOnly,
+            hit_test_mode: HitTestMode::FullRow,
             ext_column_mode: ExtensionColumnMode::Separate,
             show_hidden: false,
             show_sidebar: false,
@@ -108,6 +115,21 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    pub const CURRENT_VERSION: u32 = 2;
+
+    /// One-time migration for older configs (e.g. pre-v0.1.4 defaulting to `NameOnly`).
+    /// Returns `true` if the config was updated and should be persisted.
+    pub fn migrate_if_needed(&mut self) -> bool {
+        if self.config_version < Self::CURRENT_VERSION {
+            if self.config_version < 2 {
+                self.hit_test_mode = HitTestMode::FullRow;
+            }
+            self.config_version = Self::CURRENT_VERSION;
+            return true;
+        }
+        false
+    }
+
     pub fn clamp_metrics(&mut self) {
         self.ui_font_size = self.ui_font_size.clamp(10.0, 20.0);
         self.list_font_size = self.list_font_size.clamp(10.0, 24.0);
@@ -306,5 +328,26 @@ mod tests {
         fs::write(&file, "not valid = [toml").unwrap();
         let recovered: AppConfig = load_toml_or_default(&file);
         assert_eq!(recovered.row_height, 28.0);
+    }
+
+    #[test]
+    fn legacy_config_migrates_hit_test_mode_to_full_row() {
+        let legacy_toml = r#"hit_test_mode = "name_only""#;
+        let mut cfg: AppConfig = toml::from_str(legacy_toml).unwrap();
+        assert_eq!(cfg.config_version, 0);
+        assert!(cfg.migrate_if_needed());
+        assert_eq!(cfg.hit_test_mode, HitTestMode::FullRow);
+        assert_eq!(cfg.config_version, AppConfig::CURRENT_VERSION);
+    }
+
+    #[test]
+    fn v2_config_preserves_explicit_name_only_choice() {
+        let v2_toml = r#"
+config_version = 2
+hit_test_mode = "name_only"
+"#;
+        let mut cfg: AppConfig = toml::from_str(v2_toml).unwrap();
+        assert!(!cfg.migrate_if_needed());
+        assert_eq!(cfg.hit_test_mode, HitTestMode::NameOnly);
     }
 }
