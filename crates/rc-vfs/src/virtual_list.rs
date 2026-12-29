@@ -47,7 +47,7 @@ impl FileSystem for VirtualListFs {
                     Ok(items.into_iter().filter(|e| !e.is_hidden()).collect())
                 }
             }
-            VfsPath::Local(_) => Err(VfsError::Unsupported(path.display_path())),
+            VfsPath::Local(_) | VfsPath::Drives => Err(VfsError::Unsupported(path.display_path())),
         }
     }
 

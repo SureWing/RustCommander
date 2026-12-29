@@ -1,12 +1,13 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use flume::{Receiver, Sender};
 use gpui::{
-    div, prelude::*, px, uniform_list, App, Context, Entity, ExternalPaths, FocusHandle, Focusable,
-    Modifiers, MouseButton, NavigationDirection, Pixels, Point, SharedString, Subscription, Window,
+    div, prelude::*, px, rgba, uniform_list, App, Context, Entity, ExternalPaths, FocusHandle,
+    Focusable, Modifiers, MouseButton, NavigationDirection, Pixels, Point, SharedString,
+    StyleRefinement, Subscription, Window,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::Icon;
@@ -17,21 +18,153 @@ use rc_core::{
     DirectoryWatcher, DragButton, DragModifiers, DropIntent, DropTargetKind, DualPaneModel,
     ExtensionColumnMode, HitTestMode, HotlistConfig, KeymapConfig, Locale, PaneId, PaneState,
     PaneTabManager, PersistedTabs, PortablePaths, SearchEvent, SearchHit, SearchQuery,
-    SortDirection, SortField, SortSpec, SplitLayout, TabCloseResult, TabColor, TabLockMode,
-    TextKey, ThemeMode, TransferControl, TransferEngine, TransferEvent, TransferJob, TransferKind,
-    TransferProgress, TransferStatus, WatchEvent,
+    SortDirection, SortField, SortSpec, SplitLayout, TabCloseResult, TabColor, TabId, TabLockMode,
+    TabState, TextKey, ThemeMode, TransferControl, TransferEngine, TransferEvent, TransferJob,
+    TransferKind, TransferProgress, TransferStatus, WatchEvent,
 };
 use rc_platform::{
     list_drives, open_default, read_file_clipboard, trash_paths, write_file_clipboard,
-    ClipboardFiles, ClipboardOp, DriveInfo, EverythingClient, InstanceMessage,
+    ClipboardFiles, ClipboardOp, DriveInfo, DriveKind, EverythingClient, InstanceMessage,
 };
-use rc_vfs::{FileEntry, FileSystem, LocalFs, ReadDirOptions, VfsPath, VirtualListFs};
+use rc_vfs::{
+    EntryKind, FileEntry, FileFlags, FileSystem, LocalFs, ReadDirOptions, VfsPath, VirtualListFs,
+};
 
 use crate::pane_view::{
-    breadcrumb_segments, entry_icon_name, format_modified, format_size, tab_lock_badge,
-    FileDragPayload,
+    breadcrumb_segments, entry_icon_name, format_modified, format_size, DragFeedbackState,
+    DragVisualMode, FileDragPayload,
 };
 use crate::theme::{sync_component_theme, tab_color_hsla, Palette};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DragHoverTarget {
+    Pane(PaneId),
+    Subfolder(PaneId, PathBuf),
+    ParentDir(PaneId, PathBuf),
+    Tab(PaneId, TabId),
+    Breadcrumb(PaneId, PathBuf),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DragHoverState {
+    target: DragHoverTarget,
+    target_pane: PaneId,
+    target_dir: PathBuf,
+    target_kind: DropTargetKind,
+    target_label: String,
+    mode: DragVisualMode,
+    same_pane: bool,
+}
+
+fn is_valid_folder_drop(payload: &FileDragPayload, dst: &Path) -> bool {
+    !payload
+        .paths
+        .iter()
+        .any(|src| dst == src.as_path() || dst.starts_with(src))
+}
+
+fn drop_intent_to_mode(intent: &DropIntent) -> DragVisualMode {
+    match intent {
+        DropIntent::Copy(_) => DragVisualMode::Copy,
+        DropIntent::Move(_) => DragVisualMode::Move,
+        DropIntent::ContextMenu(_) => DragVisualMode::Menu,
+        DropIntent::Ignored => DragVisualMode::None,
+    }
+}
+
+fn drop_target_label(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
+fn drive_kind_label(locale: Locale, kind: DriveKind) -> &'static str {
+    match kind {
+        DriveKind::Fixed => t(locale, TextKey::DriveKindFixed),
+        DriveKind::Removable => t(locale, TextKey::DriveKindRemovable),
+        DriveKind::Network => t(locale, TextKey::DriveKindNetwork),
+        DriveKind::Optical => t(locale, TextKey::DriveKindOptical),
+        DriveKind::RamDisk => t(locale, TextKey::DriveKindRamDisk),
+        DriveKind::Root => t(locale, TextKey::DriveKindRoot),
+        DriveKind::Unknown => t(locale, TextKey::DriveKindUnknown),
+    }
+}
+
+fn localized_tab_title(tab: &TabState, locale: Locale) -> String {
+    if let Some(alias) = tab.alias.as_deref().filter(|s| !s.is_empty()) {
+        return alias.to_string();
+    }
+    let name_of = |p: &VfsPath| -> String {
+        if matches!(p, VfsPath::Drives) {
+            t(locale, TextKey::ThisPc).to_string()
+        } else {
+            p.display_name()
+        }
+    };
+    if tab.lock_mode.is_locked() {
+        if let Some(root) = &tab.locked_root {
+            let root_name = name_of(root);
+            if tab.lock_mode == TabLockMode::LockedAllowDirChange && tab.current_path != *root {
+                return format!("{} ({})", root_name, name_of(&tab.current_path));
+            }
+            return root_name;
+        }
+    }
+    name_of(&tab.current_path)
+}
+
+fn apply_drop_highlight(
+    style: StyleRefinement,
+    intent: &DropIntent,
+    pal: Palette,
+) -> StyleRefinement {
+    match intent {
+        DropIntent::Copy(_) => style
+            .border_2()
+            .border_color(pal.drop_copy_border)
+            .bg(pal.drop_copy_bg)
+            .rounded(px(4.0)),
+        DropIntent::Move(_) => style
+            .border_2()
+            .border_color(pal.drop_move_border)
+            .bg(pal.drop_move_bg)
+            .rounded(px(4.0)),
+        DropIntent::ContextMenu(_) => style
+            .border_2()
+            .border_color(pal.accent)
+            .bg(pal.bg_row_selected)
+            .rounded(px(4.0)),
+        DropIntent::Ignored => style,
+    }
+}
+
+fn drop_mode_border_bg(mode: DragVisualMode, pal: Palette) -> (gpui::Hsla, gpui::Hsla) {
+    match mode {
+        DragVisualMode::Copy => (pal.drop_copy_border, pal.drop_copy_bg),
+        DragVisualMode::Move => (pal.drop_move_border, pal.drop_move_bg),
+        DragVisualMode::Menu => (pal.accent, pal.bg_row_selected),
+        DragVisualMode::None => (rgba(0x00000000).into(), rgba(0x00000000).into()),
+    }
+}
+
+fn drop_action_badge(mode: DragVisualMode, locale: Locale, fs: f32, pal: Palette) -> gpui::Div {
+    let (bg, label) = match mode {
+        DragVisualMode::Copy => (pal.drop_copy_badge_bg, t(locale, TextKey::DragCopyHere)),
+        DragVisualMode::Move => (pal.drop_move_badge_bg, t(locale, TextKey::DragMoveHere)),
+        DragVisualMode::Menu => (pal.accent, t(locale, TextKey::DragMenu)),
+        DragVisualMode::None => (pal.bg_button, ""),
+    };
+    div()
+        .px(px(6.0))
+        .py(px(1.0))
+        .rounded(px(4.0))
+        .bg(bg)
+        .text_size(px((fs - 1.5).max(10.0)))
+        .text_color(pal.badge_text)
+        .whitespace_nowrap()
+        .child(label)
+}
 
 #[derive(Debug)]
 pub(crate) enum UiMessage {
@@ -131,6 +264,10 @@ pub struct RustCommanderWorkspace {
     item_click_consumed_pos: Option<Point<Pixels>>,
     last_empty_click: Option<(PaneId, Instant, Point<Pixels>)>,
     last_item_click: Option<(PaneId, PathBuf, Instant)>,
+    drag_hover: Option<DragHoverState>,
+    drag_hover_candidate: Option<DragHoverState>,
+    drag_active_feedback: Option<Arc<RwLock<DragFeedbackState>>>,
+    drag_active_source: Option<(PaneId, MouseButton)>,
     // Native IME-capable inputs (gpui-component)
     pub(crate) search_root_input: Entity<InputState>,
     pub(crate) search_name_input: Entity<InputState>,
@@ -383,6 +520,10 @@ impl RustCommanderWorkspace {
             item_click_consumed_pos: None,
             last_empty_click: None,
             last_item_click: None,
+            drag_hover: None,
+            drag_hover_candidate: None,
+            drag_active_feedback: None,
+            drag_active_source: None,
             search_root_input,
             search_name_input,
             search_content_input,
@@ -610,6 +751,30 @@ impl RustCommanderWorkspace {
             let opts = ReadDirOptions { include_hidden };
             let res = match &expected_path {
                 VfsPath::Local(_) => LocalFs::new().read_dir(&expected_path, opts).await,
+                VfsPath::Drives => {
+                    let tx_drives = tx.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let drives = list_drives();
+                        let entries: Vec<FileEntry> = drives
+                            .iter()
+                            .map(|d| FileEntry {
+                                name: d.label.clone(),
+                                stem: d.label.clone(),
+                                extension: format!("{:?}", d.kind),
+                                path: d.path.clone(),
+                                kind: EntryKind::Dir,
+                                size: d.free_bytes.unwrap_or(0),
+                                modified: None,
+                                flags: FileFlags::empty(),
+                            })
+                            .collect();
+                        let _ = tx_drives.send(UiMessage::DrivesLoaded(drives));
+                        Ok(entries)
+                    })
+                    .await
+                    .map_err(|e| rc_vfs::VfsError::Join(e.to_string()))
+                    .and_then(|r| r)
+                }
                 VfsPath::VirtualList { .. } => vfs.read_dir(&expected_path, opts).await,
             };
             let _ = tx.send(UiMessage::DirLoaded {
@@ -720,12 +885,69 @@ impl RustCommanderWorkspace {
         });
     }
 
-    fn handle_drop(
+    fn sync_drag_feedback(&self) {
+        let Some(fb) = &self.drag_active_feedback else {
+            return;
+        };
+        if let Ok(mut guard) = fb.write() {
+            if let Some(hover) = &self.drag_hover {
+                guard.mode = hover.mode;
+                guard.target_label = Some(hover.target_label.clone());
+                guard.same_pane = hover.same_pane;
+            } else {
+                *guard = DragFeedbackState::default();
+            }
+        }
+    }
+
+    fn recompute_drag_hover_intent(&mut self, modifiers: Modifiers) {
+        let Some((src_pane, src_button)) = self.drag_active_source else {
+            return;
+        };
+        let button = if src_button == MouseButton::Right {
+            DragButton::Right
+        } else {
+            DragButton::Left
+        };
+        let mods = DragModifiers {
+            shift: modifiers.shift,
+            ctrl: modifiers.control,
+        };
+        if let Some(hover) = &mut self.drag_hover {
+            let intent = resolve_drop_intent(
+                src_pane,
+                hover.target_pane,
+                hover.target_dir.clone(),
+                &hover.target_kind,
+                button,
+                mods,
+            );
+            hover.mode = drop_intent_to_mode(&intent);
+            hover.same_pane = src_pane == hover.target_pane;
+        }
+        self.sync_drag_feedback();
+    }
+
+    fn clear_drag_hover(&mut self) {
+        if let Some(fb) = &self.drag_active_feedback {
+            if let Ok(mut guard) = fb.write() {
+                *guard = DragFeedbackState::default();
+            }
+        }
+        self.drag_hover = None;
+        self.drag_hover_candidate = None;
+        self.drag_active_feedback = None;
+        self.drag_active_source = None;
+    }
+
+    fn set_drag_hover_candidate(
         &mut self,
         payload: &FileDragPayload,
+        target: DragHoverTarget,
         target_pane: PaneId,
         target_dir: PathBuf,
         target_kind: DropTargetKind,
+        modifiers: Modifiers,
     ) {
         let button = if payload.button == MouseButton::Right {
             DragButton::Right
@@ -733,8 +955,53 @@ impl RustCommanderWorkspace {
             DragButton::Left
         };
         let mods = DragModifiers {
-            shift: self.active_modifiers.shift,
-            ctrl: self.active_modifiers.control,
+            shift: modifiers.shift,
+            ctrl: modifiers.control,
+        };
+        let intent = resolve_drop_intent(
+            payload.source_pane,
+            target_pane,
+            target_dir.clone(),
+            &target_kind,
+            button,
+            mods,
+        );
+        let mode = drop_intent_to_mode(&intent);
+        if mode == DragVisualMode::None {
+            return;
+        }
+        let target_label = drop_target_label(&target_dir);
+        self.drag_hover_candidate = Some(DragHoverState {
+            target,
+            target_pane,
+            target_dir,
+            target_kind,
+            target_label,
+            mode,
+            same_pane: payload.source_pane == target_pane,
+        });
+    }
+
+    fn handle_drop(
+        &mut self,
+        payload: &FileDragPayload,
+        target_pane: PaneId,
+        target_dir: PathBuf,
+        target_kind: DropTargetKind,
+        modifiers: Modifiers,
+    ) {
+        self.clear_drag_hover();
+        if !is_valid_folder_drop(payload, &target_dir) {
+            return;
+        }
+        let button = if payload.button == MouseButton::Right {
+            DragButton::Right
+        } else {
+            DragButton::Left
+        };
+        let mods = DragModifiers {
+            shift: modifiers.shift,
+            ctrl: modifiers.control,
         };
         match resolve_drop_intent(
             payload.source_pane,
@@ -761,6 +1028,9 @@ impl RustCommanderWorkspace {
     }
 
     pub(crate) fn copy_or_cut_clipboard(&mut self, op: ClipboardOp) {
+        if matches!(self.model.active_pane().current_path(), VfsPath::Drives) {
+            return;
+        }
         let paths = self.model.active_pane().effective_selection();
         if paths.is_empty() {
             return;
@@ -805,6 +1075,9 @@ impl RustCommanderWorkspace {
     }
 
     pub(crate) fn delete_selected(&mut self, permanent: bool) {
+        if matches!(self.model.active_pane().current_path(), VfsPath::Drives) {
+            return;
+        }
         let paths = self.model.active_pane().effective_selection();
         if paths.is_empty() {
             return;
@@ -1116,11 +1389,16 @@ impl RustCommanderWorkspace {
             }
             ActiveModal::AddressBar { pane } => {
                 if !value.is_empty() {
-                    let p = PathBuf::from(&value);
-                    if p.exists() {
-                        self.navigate_pane(pane, VfsPath::Local(p));
+                    let lower = value.to_ascii_lowercase();
+                    if lower == "computer://" || lower == "this pc" || value == "此电脑" {
+                        self.navigate_pane(pane, VfsPath::Drives);
                     } else {
-                        self.status_note = format!("Path not found: {value}");
+                        let p = PathBuf::from(&value);
+                        if p.exists() {
+                            self.navigate_pane(pane, VfsPath::Local(p));
+                        } else {
+                            self.status_note = format!("Path not found: {value}");
+                        }
                     }
                 }
                 window.focus(&self.focus_handle, cx);
@@ -1321,6 +1599,7 @@ impl RustCommanderWorkspace {
         let tabs_snapshot = state.tabs.tabs().to_vec();
         let active_tab_idx = state.tabs.active_index();
         let cur_vfs = state.current_path().clone();
+        let is_drives_view = matches!(cur_vfs, VfsPath::Drives);
         let bread_segs = breadcrumb_segments(&cur_vfs);
         let visible_entries: Vec<FileEntry> = state.visible_entries().cloned().collect();
         let cursor_idx = state.cursor_index;
@@ -1329,6 +1608,8 @@ impl RustCommanderWorkspace {
         let filter_text = state.quick_filter.clone();
         let error_text = state.last_error.clone();
         let loading = state.is_loading;
+        let drag_hover_snapshot = self.drag_hover.clone();
+        let drives_snapshot = self.drives.clone();
 
         // Tab bar
         let mut tab_bar = div()
@@ -1346,9 +1627,23 @@ impl RustCommanderWorkspace {
             let is_cur = idx == active_tab_idx;
             let tab_id = tab.id;
             let drop_dir = tab.current_path.as_local().map(PathBuf::from);
-            let title = tab.display_title();
+            let title = localized_tab_title(tab, locale);
             let lock_mode = tab.lock_mode;
             let dot_color = tab_color_hsla(tab.color);
+            let tab_hover_mode = drag_hover_snapshot.as_ref().and_then(|h| {
+                if h.target == DragHoverTarget::Tab(pane, tab_id) {
+                    Some(h.mode)
+                } else {
+                    None
+                }
+            });
+            let (tab_border, tab_hover_bg) = match tab_hover_mode {
+                Some(m) => drop_mode_border_bg(m, pal),
+                None => (rgba(0x00000000).into(), pal.bg_tab_inactive),
+            };
+            let drop_dir_can = drop_dir.clone();
+            let drop_dir_over = drop_dir.clone();
+            let drop_dir_move = drop_dir.clone();
 
             let mut item = div()
                 .id(SharedString::from(format!("tab-{pane:?}-{}", tab_id.0)))
@@ -1356,15 +1651,21 @@ impl RustCommanderWorkspace {
                 .flex_row()
                 .items_center()
                 .gap(px(4.0))
-                .px(px(8.0))
+                .px(px(7.0))
                 .h_full()
-                .bg(if is_cur {
+                .bg(if tab_hover_mode.is_some() {
+                    tab_hover_bg
+                } else if is_cur {
                     pal.bg_tab_active
                 } else {
                     pal.bg_tab_inactive
                 })
-                .border_r_1()
-                .border_color(pal.border)
+                .when(tab_hover_mode.is_some(), |d| {
+                    d.border_2().border_color(tab_border)
+                })
+                .when(tab_hover_mode.is_none(), |d| {
+                    d.border_r_1().border_color(pal.border)
+                })
                 .text_size(px(ui_fs))
                 .text_color(if is_cur {
                     pal.text_primary
@@ -1407,12 +1708,67 @@ impl RustCommanderWorkspace {
                         cx.notify();
                     }),
                 )
-                .on_drop(cx.listener(move |this, payload: &FileDragPayload, _w, cx| {
-                    if let Some(dir) = drop_dir.clone() {
-                        this.handle_drop(payload, pane, dir, DropTargetKind::TabHeader(tab_id));
-                        cx.notify();
-                    }
-                }));
+                .when_some(drop_dir_can, |d, dst_check| {
+                    d.can_drop(move |any, _w, _cx| {
+                        any.downcast_ref::<FileDragPayload>()
+                            .is_some_and(|p| is_valid_folder_drop(p, &dst_check))
+                    })
+                })
+                .when_some(drop_dir_over, |d, dst_over| {
+                    d.drag_over::<FileDragPayload>(move |style, payload, window, _cx| {
+                        let button = if payload.button == MouseButton::Right {
+                            DragButton::Right
+                        } else {
+                            DragButton::Left
+                        };
+                        let mods = window.modifiers();
+                        let intent = resolve_drop_intent(
+                            payload.source_pane,
+                            pane,
+                            dst_over.clone(),
+                            &DropTargetKind::TabHeader(tab_id),
+                            button,
+                            DragModifiers {
+                                shift: mods.shift,
+                                ctrl: mods.control,
+                            },
+                        );
+                        apply_drop_highlight(style, &intent, pal)
+                    })
+                })
+                .when_some(drop_dir_move, |d, dst_move| {
+                    d.on_drag_move::<FileDragPayload>(cx.listener(
+                        move |this, ev: &gpui::DragMoveEvent<FileDragPayload>, _w, cx| {
+                            if ev.bounds.contains(&ev.event.position) {
+                                let payload = ev.drag(cx);
+                                if is_valid_folder_drop(payload, &dst_move) {
+                                    this.set_drag_hover_candidate(
+                                        payload,
+                                        DragHoverTarget::Tab(pane, tab_id),
+                                        pane,
+                                        dst_move.clone(),
+                                        DropTargetKind::TabHeader(tab_id),
+                                        ev.event.modifiers,
+                                    );
+                                }
+                            }
+                        },
+                    ))
+                })
+                .on_drop(
+                    cx.listener(move |this, payload: &FileDragPayload, window, cx| {
+                        if let Some(dir) = drop_dir.clone() {
+                            this.handle_drop(
+                                payload,
+                                pane,
+                                dir,
+                                DropTargetKind::TabHeader(tab_id),
+                                window.modifiers(),
+                            );
+                            cx.notify();
+                        }
+                    }),
+                );
 
             if let Some(c) = dot_color {
                 item = item.child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(c));
@@ -1436,8 +1792,6 @@ impl RustCommanderWorkspace {
                             .child("*"),
                     );
                 }
-            } else {
-                let _ = tab_lock_badge(lock_mode);
             }
             item = item.child(SharedString::from(title));
             tab_bar = tab_bar.child(item);
@@ -1480,24 +1834,75 @@ impl RustCommanderWorkspace {
             })
             .border_b_1()
             .border_color(pal.border)
-            .overflow_hidden();
+            .overflow_hidden()
+            .child(
+                div()
+                    .id(SharedString::from(format!("bc-root-{pane:?}")))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .px(px(4.0))
+                    .rounded(px(3.0))
+                    .text_size(px(ui_fs))
+                    .text_color(if is_drives_view {
+                        pal.accent
+                    } else {
+                        pal.text_primary
+                    })
+                    .hover(|s| s.bg(pal.bg_button_hover))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _ev, _w, cx| {
+                            this.navigate_pane(pane, VfsPath::Drives);
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        Icon::new(IconName::HardDrive)
+                            .size(px((ui_fs).max(11.0)))
+                            .text_color(if is_drives_view {
+                                pal.accent
+                            } else {
+                                pal.text_secondary
+                            }),
+                    )
+                    .child(t(locale, TextKey::ThisPc)),
+            );
 
         for (i, (label, seg_path)) in bread_segs.into_iter().enumerate() {
             let nav_path = seg_path.clone();
             let drop_path = seg_path.clone();
-            if i > 0 {
-                bread = bread.child(
-                    div()
-                        .text_size(px(ui_fs - 1.0))
-                        .text_color(pal.text_muted)
-                        .child(">"),
-                );
-            }
+            let drop_can = seg_path.clone();
+            let drop_over = seg_path.clone();
+            let drop_move = seg_path.clone();
+            let has_path = !seg_path.as_os_str().is_empty();
+            let bc_hover_mode = drag_hover_snapshot.as_ref().and_then(|h| {
+                if h.target == DragHoverTarget::Breadcrumb(pane, seg_path.clone()) {
+                    Some(h.mode)
+                } else {
+                    None
+                }
+            });
+            let (bc_border, bc_hover_bg) = match bc_hover_mode {
+                Some(m) => drop_mode_border_bg(m, pal),
+                None => (rgba(0x00000000).into(), rgba(0x00000000).into()),
+            };
+            bread = bread.child(
+                div()
+                    .text_size(px(ui_fs - 1.0))
+                    .text_color(pal.text_muted)
+                    .child(">"),
+            );
             bread = bread.child(
                 div()
                     .id(SharedString::from(format!("bc-{pane:?}-{i}")))
                     .px(px(4.0))
                     .rounded(px(3.0))
+                    .border_2()
+                    .border_color(bc_border)
+                    .when(bc_hover_mode.is_some(), |d| d.bg(bc_hover_bg))
                     .text_size(px(ui_fs))
                     .text_color(pal.text_primary)
                     .hover(|s| s.bg(pal.bg_button_hover))
@@ -1511,35 +1916,93 @@ impl RustCommanderWorkspace {
                             }
                         }),
                     )
-                    .on_drop(cx.listener(move |this, payload: &FileDragPayload, _w, cx| {
-                        if !drop_path.as_os_str().is_empty() {
-                            this.handle_drop(
-                                payload,
+                    .when(has_path, |d| {
+                        d.can_drop(move |any, _w, _cx| {
+                            any.downcast_ref::<FileDragPayload>()
+                                .is_some_and(|p| is_valid_folder_drop(p, &drop_can))
+                        })
+                        .drag_over::<FileDragPayload>(move |style, payload, window, _cx| {
+                            let button = if payload.button == MouseButton::Right {
+                                DragButton::Right
+                            } else {
+                                DragButton::Left
+                            };
+                            let mods = window.modifiers();
+                            let intent = resolve_drop_intent(
+                                payload.source_pane,
                                 pane,
-                                drop_path.clone(),
-                                DropTargetKind::Breadcrumb(drop_path.clone()),
+                                drop_over.clone(),
+                                &DropTargetKind::Breadcrumb(drop_over.clone()),
+                                button,
+                                DragModifiers {
+                                    shift: mods.shift,
+                                    ctrl: mods.control,
+                                },
                             );
-                            cx.notify();
-                        }
-                    }))
+                            apply_drop_highlight(style, &intent, pal)
+                        })
+                        .on_drag_move::<FileDragPayload>(cx.listener(
+                            move |this, ev: &gpui::DragMoveEvent<FileDragPayload>, _w, cx| {
+                                if ev.bounds.contains(&ev.event.position) {
+                                    let payload = ev.drag(cx);
+                                    if is_valid_folder_drop(payload, &drop_move) {
+                                        this.set_drag_hover_candidate(
+                                            payload,
+                                            DragHoverTarget::Breadcrumb(pane, drop_move.clone()),
+                                            pane,
+                                            drop_move.clone(),
+                                            DropTargetKind::Breadcrumb(drop_move.clone()),
+                                            ev.event.modifiers,
+                                        );
+                                    }
+                                }
+                            },
+                        ))
+                    })
+                    .on_drop(
+                        cx.listener(move |this, payload: &FileDragPayload, window, cx| {
+                            if !drop_path.as_os_str().is_empty() {
+                                this.handle_drop(
+                                    payload,
+                                    pane,
+                                    drop_path.clone(),
+                                    DropTargetKind::Breadcrumb(drop_path.clone()),
+                                    window.modifiers(),
+                                );
+                                cx.notify();
+                            }
+                        }),
+                    )
                     .child(SharedString::from(label)),
             );
         }
 
-        bread = bread.child(
-            div()
-                .id(SharedString::from(format!("bc-edit-{pane:?}")))
-                .flex_1()
-                .h_full()
-                .cursor_text()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _ev, window, cx| {
-                        this.open_address_bar(pane, window, cx);
-                        cx.notify();
-                    }),
-                ),
-        );
+        let pane_drop_mode = drag_hover_snapshot.as_ref().and_then(|h| {
+            if h.target == DragHoverTarget::Pane(pane) {
+                Some(h.mode)
+            } else {
+                None
+            }
+        });
+
+        bread = bread
+            .child(
+                div()
+                    .id(SharedString::from(format!("bc-edit-{pane:?}")))
+                    .flex_1()
+                    .h_full()
+                    .cursor_text()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _ev, window, cx| {
+                            this.open_address_bar(pane, window, cx);
+                            cx.notify();
+                        }),
+                    ),
+            )
+            .when_some(pane_drop_mode, |d, m| {
+                d.child(drop_action_badge(m, locale, ui_fs, pal))
+            });
 
         // Sortable column headers
         let header = div()
@@ -1567,24 +2030,35 @@ impl RustCommanderWorkspace {
                             cx.notify();
                         }),
                     )
-                    .child(t(locale, TextKey::ColName)),
+                    .child(if is_drives_view {
+                        t(locale, TextKey::DrivesSection)
+                    } else {
+                        t(locale, TextKey::ColName)
+                    }),
             )
-            .when(ext_mode == ExtensionColumnMode::Separate, |d| {
-                d.child(
-                    div()
-                        .id(SharedString::from(format!("hdr-ext-{pane:?}")))
-                        .w(px(64.0))
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _ev, _w, cx| {
-                                this.sort_by(pane, SortField::Extension);
-                                cx.notify();
+            .when(
+                ext_mode == ExtensionColumnMode::Separate || is_drives_view,
+                |d| {
+                    d.child(
+                        div()
+                            .id(SharedString::from(format!("hdr-ext-{pane:?}")))
+                            .w(px(if is_drives_view { 90.0 } else { 64.0 }))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _ev, _w, cx| {
+                                    this.sort_by(pane, SortField::Extension);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(if is_drives_view {
+                                t(locale, TextKey::ColDriveType)
+                            } else {
+                                t(locale, TextKey::ColExt)
                             }),
-                        )
-                        .child(t(locale, TextKey::ColExt)),
-                )
-            })
+                    )
+                },
+            )
             .child(
                 div()
                     .id(SharedString::from(format!("hdr-size-{pane:?}")))
@@ -1598,7 +2072,11 @@ impl RustCommanderWorkspace {
                             cx.notify();
                         }),
                     )
-                    .child(t(locale, TextKey::ColSize)),
+                    .child(if is_drives_view {
+                        t(locale, TextKey::ColDriveFree)
+                    } else {
+                        t(locale, TextKey::ColSize)
+                    }),
             )
             .child(
                 div()
@@ -1613,16 +2091,33 @@ impl RustCommanderWorkspace {
                             cx.notify();
                         }),
                     )
-                    .child(t(locale, TextKey::ColModified)),
+                    .child(if is_drives_view {
+                        t(locale, TextKey::ColDriveTotal)
+                    } else {
+                        t(locale, TextKey::ColModified)
+                    }),
             );
 
-        // Virtualized file list (+1 row for `..`)
-        let row_count = visible_entries.len() + 1;
+        // Virtualized file list (+1 row for `..` and 2 scrollable trailing blank rows in folder views)
+        let has_parent_row = !is_drives_view;
+        let trailing_blank_rows = if is_drives_view { 0 } else { 2 };
+        let entry_offset = usize::from(has_parent_row);
+        let entry_end = entry_offset + visible_entries.len();
+        let row_count = entry_end + trailing_blank_rows;
+        let parent_drop_dir = cur_vfs
+            .as_local()
+            .and_then(|p| p.parent().filter(|parent| *parent != p))
+            .map(PathBuf::from);
         let list_entries = visible_entries;
         let list_sizes = folder_sizes;
         let pane_drop_dir = cur_vfs.as_local().map(PathBuf::from);
+        let pane_drop_dir_move = pane_drop_dir.clone();
         let entity = cx.entity().clone();
         let row_font = list_font;
+        let row_hover_snapshot = drag_hover_snapshot;
+        let row_drives = drives_snapshot;
+        let row_icon_sz = (list_fs + 2.0).min(row_h - 6.0).max(12.0);
+        let _ = icon_sz;
 
         let list = uniform_list(
             SharedString::from(format!("list-{pane:?}")),
@@ -1635,20 +2130,47 @@ impl RustCommanderWorkspace {
                     } else {
                         pal.bg_panel
                     };
-                    if r == 0 {
+                    if has_parent_row && r == 0 {
                         let ent = entity.clone();
+                        let ent_up_drop = entity.clone();
+                        let ent_up_move = entity.clone();
+                        let up_drop_dir = parent_drop_dir.clone();
+                        let up_drop_can = parent_drop_dir.clone();
+                        let up_drop_over = parent_drop_dir.clone();
+                        let up_drop_move = parent_drop_dir.clone();
+                        let up_hover_mode = row_hover_snapshot.as_ref().and_then(|h| {
+                            if let (Some(pd), DragHoverTarget::ParentDir(hp, hpath)) =
+                                (&parent_drop_dir, &h.target)
+                            {
+                                if *hp == pane && hpath == pd {
+                                    return Some(h.mode);
+                                }
+                            }
+                            None
+                        });
+                        let (up_border, up_hover_bg) = match up_hover_mode {
+                            Some(m) => drop_mode_border_bg(m, pal),
+                            None => (rgba(0x00000000).into(), bg),
+                        };
                         rows.push(
                             div()
                                 .id(SharedString::from(format!("row-up-{pane:?}")))
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .gap(px(6.0))
+                                .justify_between()
                                 .w_full()
                                 .h(px(row_h))
-                                .px(px(8.0))
+                                .px(px(6.0))
+                                .rounded(px(4.0))
+                                .border_2()
+                                .border_color(up_border)
                                 .font_family(row_font.clone())
-                                .bg(bg)
+                                .bg(if up_hover_mode.is_some() {
+                                    up_hover_bg
+                                } else {
+                                    bg
+                                })
                                 .text_size(px(list_fs))
                                 .text_color(pal.text_secondary)
                                 .hover(|s| s.bg(pal.bg_row_hover))
@@ -1676,40 +2198,175 @@ impl RustCommanderWorkspace {
                                         cx.notify();
                                     });
                                 })
+                                .when_some(up_drop_can, |d, dst_check| {
+                                    d.can_drop(move |any, _w, _cx| {
+                                        any.downcast_ref::<FileDragPayload>()
+                                            .is_some_and(|p| is_valid_folder_drop(p, &dst_check))
+                                    })
+                                })
+                                .when_some(up_drop_over, |d, dst_over| {
+                                    d.drag_over::<FileDragPayload>(
+                                        move |style, payload, window, _cx| {
+                                            let button = if payload.button == MouseButton::Right {
+                                                DragButton::Right
+                                            } else {
+                                                DragButton::Left
+                                            };
+                                            let mods = window.modifiers();
+                                            let intent = resolve_drop_intent(
+                                                payload.source_pane,
+                                                pane,
+                                                dst_over.clone(),
+                                                &DropTargetKind::Subfolder(dst_over.clone()),
+                                                button,
+                                                DragModifiers {
+                                                    shift: mods.shift,
+                                                    ctrl: mods.control,
+                                                },
+                                            );
+                                            apply_drop_highlight(style, &intent, pal)
+                                        },
+                                    )
+                                })
+                                .when_some(up_drop_move, |d, dst_move| {
+                                    d.on_drag_move::<FileDragPayload>(
+                                        move |ev: &gpui::DragMoveEvent<FileDragPayload>, _w, cx| {
+                                            if ev.bounds.contains(&ev.event.position) {
+                                                let payload = ev.drag(cx).clone();
+                                                if is_valid_folder_drop(&payload, &dst_move) {
+                                                    let dst_c = dst_move.clone();
+                                                    let mods = ev.event.modifiers;
+                                                    ent_up_move.update(cx, |this, _cx| {
+                                                        this.set_drag_hover_candidate(
+                                                            &payload,
+                                                            DragHoverTarget::ParentDir(
+                                                                pane,
+                                                                dst_c.clone(),
+                                                            ),
+                                                            pane,
+                                                            dst_c.clone(),
+                                                            DropTargetKind::Subfolder(dst_c),
+                                                            mods,
+                                                        );
+                                                    });
+                                                }
+                                            }
+                                        },
+                                    )
+                                })
+                                .when_some(up_drop_dir, |d, dst| {
+                                    d.on_drop(move |payload: &FileDragPayload, window, cx| {
+                                        let dst_c = dst.clone();
+                                        let mods = window.modifiers();
+                                        ent_up_drop.update(cx, |this, cx| {
+                                            this.handle_drop(
+                                                payload,
+                                                pane,
+                                                dst_c.clone(),
+                                                DropTargetKind::Subfolder(dst_c),
+                                                mods,
+                                            );
+                                            cx.notify();
+                                        });
+                                    })
+                                })
                                 .child(
-                                    Icon::new(IconName::ArrowUp)
-                                        .size(px(icon_sz - 1.0))
-                                        .text_color(pal.text_muted),
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            Icon::new(IconName::ArrowUp)
+                                                .size(px(row_icon_sz - 1.0))
+                                                .text_color(pal.text_muted),
+                                        )
+                                        .child(".."),
                                 )
-                                .child("..")
+                                .when_some(up_hover_mode, |d, m| {
+                                    d.child(drop_action_badge(m, locale, list_fs, pal))
+                                })
                                 .into_any_element(),
                         );
                         continue;
                     }
-                    let idx = r - 1;
+                    if r >= entry_end {
+                        rows.push(
+                            div()
+                                .id(SharedString::from(format!("row-blank-{pane:?}-{r}")))
+                                .w_full()
+                                .h(px(row_h))
+                                .bg(pal.bg_panel)
+                                .into_any_element(),
+                        );
+                        continue;
+                    }
+                    let idx = r - entry_offset;
                     let entry = &list_entries[idx];
                     let is_sel = selected.contains(&entry.path);
                     let is_cur = is_active && idx == cursor_idx;
-                    let row_bg = if is_sel {
+                    let row_hover_mode = if entry.is_dir() {
+                        row_hover_snapshot.as_ref().and_then(|h| {
+                            if h.target == DragHoverTarget::Subfolder(pane, entry.path.clone()) {
+                                Some(h.mode)
+                            } else {
+                                None
+                            }
+                        })
+                    } else {
+                        None
+                    };
+                    let (row_border, row_hover_bg) = match row_hover_mode {
+                        Some(m) => drop_mode_border_bg(m, pal),
+                        None => (rgba(0x00000000).into(), bg),
+                    };
+                    let row_bg = if row_hover_mode.is_some() {
+                        row_hover_bg
+                    } else if is_sel {
                         pal.bg_row_selected
                     } else if is_cur {
                         pal.bg_row_hover
                     } else {
                         bg
                     };
-                    let icon_name = entry_icon_name(entry);
-                    let icon_color = if entry.is_dir() {
+                    let drive_info = if is_drives_view {
+                        row_drives.iter().find(|d| d.path == entry.path)
+                    } else {
+                        None
+                    };
+                    let icon_name = if is_drives_view {
+                        IconName::HardDrive
+                    } else {
+                        entry_icon_name(entry)
+                    };
+                    let icon_color = if is_drives_view {
+                        pal.accent
+                    } else if entry.is_dir() {
                         pal.folder_icon
                     } else {
                         pal.file_icon
                     };
-                    let display_name =
-                        if ext_mode == ExtensionColumnMode::Separate && !entry.is_dir() {
-                            entry.stem.clone()
-                        } else {
-                            entry.name.clone()
-                        };
-                    let size_str = if entry.is_dir() {
+                    let display_name = if !is_drives_view
+                        && ext_mode == ExtensionColumnMode::Separate
+                        && !entry.is_dir()
+                    {
+                        entry.stem.clone()
+                    } else {
+                        entry.name.clone()
+                    };
+                    let ext_str = if is_drives_view {
+                        drive_info
+                            .map(|d| drive_kind_label(locale, d.kind).to_string())
+                            .unwrap_or_else(|| entry.extension.clone())
+                    } else {
+                        entry.extension.clone()
+                    };
+                    let size_str = if is_drives_view {
+                        drive_info
+                            .and_then(|d| d.free_bytes)
+                            .map(format_size)
+                            .unwrap_or_else(|| "-".into())
+                    } else if entry.is_dir() {
                         list_sizes
                             .get(&entry.path)
                             .map(|&s| format_size(s))
@@ -1717,15 +2374,26 @@ impl RustCommanderWorkspace {
                     } else {
                         format_size(entry.size)
                     };
-                    let mod_str = format_modified(entry.modified);
+                    let mod_str = if is_drives_view {
+                        drive_info
+                            .and_then(|d| d.total_bytes)
+                            .map(format_size)
+                            .unwrap_or_else(|| "-".into())
+                    } else {
+                        format_modified(entry.modified)
+                    };
 
                     let path_click = entry.path.clone();
                     let path_drag = entry.path.clone();
                     let path_drop = entry.path.clone();
+                    let path_drop_can = entry.path.clone();
+                    let path_drop_over = entry.path.clone();
+                    let path_drop_move = entry.path.clone();
                     let path_ctx = entry.path.clone();
                     let is_dir = entry.is_dir();
                     let ent_click = entity.clone();
                     let ent_drop = entity.clone();
+                    let ent_move = entity.clone();
                     let ent_ctx = entity.clone();
                     let ent_row_click = entity.clone();
                     let path_row_click = entry.path.clone();
@@ -1737,6 +2405,8 @@ impl RustCommanderWorkspace {
                             vec![path_drag]
                         },
                         button: MouseButton::Left,
+                        locale,
+                        feedback: Arc::new(RwLock::new(DragFeedbackState::default())),
                     };
 
                     let name_zone = div()
@@ -1785,12 +2455,14 @@ impl RustCommanderWorkspace {
                                 cx.notify();
                             });
                         })
-                        .on_drag(drag_payload, |payload, _pos, _w, cx| {
-                            cx.new(|_| payload.clone())
+                        .when(!is_drives_view, |d| {
+                            d.on_drag(drag_payload, |payload, _pos, _w, cx| {
+                                cx.new(|_| payload.clone())
+                            })
                         })
                         .child(
                             Icon::new(icon_name)
-                                .size(px(icon_sz))
+                                .size(px(row_icon_sz))
                                 .text_color(icon_color),
                         )
                         .child(
@@ -1802,8 +2474,16 @@ impl RustCommanderWorkspace {
 
                     let trailing_zone = div()
                         .id(SharedString::from(format!("tr-{pane:?}-{idx}")))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
                         .flex_1()
-                        .h_full();
+                        .h_full()
+                        .pr(px(8.0))
+                        .when_some(row_hover_mode, |d, m| {
+                            d.child(drop_action_badge(m, locale, list_fs, pal))
+                        });
 
                     rows.push(
                         div()
@@ -1813,7 +2493,10 @@ impl RustCommanderWorkspace {
                             .items_center()
                             .w_full()
                             .h(px(row_h))
-                            .px(px(8.0))
+                            .px(px(6.0))
+                            .rounded(px(4.0))
+                            .border_2()
+                            .border_color(row_border)
                             .font_family(row_font.clone())
                             .bg(row_bg)
                             .hover(|s| s.bg(pal.bg_row_hover))
@@ -1857,6 +2540,9 @@ impl RustCommanderWorkspace {
                                 })
                             })
                             .on_mouse_down(MouseButton::Right, move |ev, _w, cx| {
+                                if is_drives_view {
+                                    return;
+                                }
                                 let p = path_ctx.clone();
                                 let shift = ev.modifiers.shift;
                                 let pos = ev.position;
@@ -1884,30 +2570,85 @@ impl RustCommanderWorkspace {
                                 });
                             })
                             .when(is_dir, |d| {
-                                d.on_drop(move |payload: &FileDragPayload, _w, cx| {
-                                    let dst = path_drop.clone();
-                                    ent_drop.update(cx, |this, cx| {
-                                        this.handle_drop(
-                                            payload,
-                                            pane,
-                                            dst.clone(),
-                                            DropTargetKind::Subfolder(dst),
-                                        );
-                                        cx.notify();
-                                    });
+                                d.can_drop(move |any, _w, _cx| {
+                                    any.downcast_ref::<FileDragPayload>()
+                                        .is_some_and(|p| is_valid_folder_drop(p, &path_drop_can))
                                 })
+                                .drag_over::<FileDragPayload>(move |style, payload, window, _cx| {
+                                    let button = if payload.button == MouseButton::Right {
+                                        DragButton::Right
+                                    } else {
+                                        DragButton::Left
+                                    };
+                                    let mods = window.modifiers();
+                                    let intent = resolve_drop_intent(
+                                        payload.source_pane,
+                                        pane,
+                                        path_drop_over.clone(),
+                                        &DropTargetKind::Subfolder(path_drop_over.clone()),
+                                        button,
+                                        DragModifiers {
+                                            shift: mods.shift,
+                                            ctrl: mods.control,
+                                        },
+                                    );
+                                    apply_drop_highlight(style, &intent, pal)
+                                })
+                                .on_drag_move::<FileDragPayload>(
+                                    move |ev: &gpui::DragMoveEvent<FileDragPayload>, _w, cx| {
+                                        if ev.bounds.contains(&ev.event.position) {
+                                            let payload = ev.drag(cx).clone();
+                                            if is_valid_folder_drop(&payload, &path_drop_move) {
+                                                let dst_c = path_drop_move.clone();
+                                                let mods = ev.event.modifiers;
+                                                ent_move.update(cx, |this, _cx| {
+                                                    this.set_drag_hover_candidate(
+                                                        &payload,
+                                                        DragHoverTarget::Subfolder(
+                                                            pane,
+                                                            dst_c.clone(),
+                                                        ),
+                                                        pane,
+                                                        dst_c.clone(),
+                                                        DropTargetKind::Subfolder(dst_c),
+                                                        mods,
+                                                    );
+                                                });
+                                            }
+                                        }
+                                    },
+                                )
+                                .on_drop(
+                                    move |payload: &FileDragPayload, window, cx| {
+                                        let dst = path_drop.clone();
+                                        let mods = window.modifiers();
+                                        ent_drop.update(cx, |this, cx| {
+                                            this.handle_drop(
+                                                payload,
+                                                pane,
+                                                dst.clone(),
+                                                DropTargetKind::Subfolder(dst),
+                                                mods,
+                                            );
+                                            cx.notify();
+                                        });
+                                    },
+                                )
                             })
                             .child(name_zone)
                             .child(trailing_zone)
-                            .when(ext_mode == ExtensionColumnMode::Separate, |d| {
-                                d.child(
-                                    div()
-                                        .w(px(64.0))
-                                        .text_size(px((list_fs - 1.0).max(10.0)))
-                                        .text_color(pal.text_secondary)
-                                        .child(SharedString::from(entry.extension.clone())),
-                                )
-                            })
+                            .when(
+                                ext_mode == ExtensionColumnMode::Separate || is_drives_view,
+                                |d| {
+                                    d.child(
+                                        div()
+                                            .w(px(if is_drives_view { 90.0 } else { 64.0 }))
+                                            .text_size(px((list_fs - 1.0).max(10.0)))
+                                            .text_color(pal.text_secondary)
+                                            .child(SharedString::from(ext_str)),
+                                    )
+                                },
+                            )
                             .child(
                                 div()
                                     .w(px(86.0))
@@ -1931,21 +2672,43 @@ impl RustCommanderWorkspace {
             },
         )
         .flex_1()
-        .w_full();
+        .w_full()
+        .h_full();
 
-        let overscroll = div()
-            .id(SharedString::from(format!("overscroll-{pane:?}")))
-            .w_full()
-            .h(px(row_h * 2.5))
-            .bg(pal.bg_panel);
+        let (pane_drop_border, _) = match pane_drop_mode {
+            Some(m) => drop_mode_border_bg(m, pal),
+            None => (rgba(0x00000000).into(), rgba(0x00000000).into()),
+        };
 
         let list_area = div()
             .id(SharedString::from(format!("list-area-{pane:?}")))
             .flex()
             .flex_col()
             .flex_1()
+            .min_h(px(0.0))
             .w_full()
             .overflow_hidden()
+            .border_2()
+            .border_color(pane_drop_border)
+            .on_drag_move::<FileDragPayload>(cx.listener(
+                move |this, ev: &gpui::DragMoveEvent<FileDragPayload>, _w, cx| {
+                    if ev.bounds.contains(&ev.event.position) {
+                        if let Some(dst) = pane_drop_dir_move.clone() {
+                            let payload = ev.drag(cx);
+                            if is_valid_folder_drop(payload, &dst) {
+                                this.set_drag_hover_candidate(
+                                    payload,
+                                    DragHoverTarget::Pane(pane),
+                                    pane,
+                                    dst,
+                                    DropTargetKind::EmptyArea,
+                                    ev.event.modifiers,
+                                );
+                            }
+                        }
+                    }
+                },
+            ))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &gpui::MouseDownEvent, _w, cx| {
@@ -1953,8 +2716,7 @@ impl RustCommanderWorkspace {
                     cx.notify();
                 }),
             )
-            .child(list)
-            .child(overscroll);
+            .child(list);
 
         let show_qf = is_active && self.quick_filter_visible;
         let qf_input = self.quick_filter_input.clone();
@@ -1963,6 +2725,7 @@ impl RustCommanderWorkspace {
             .flex()
             .flex_col()
             .flex_1()
+            .min_h(px(0.0))
             .h_full()
             .bg(pal.bg_panel)
             .border_1()
@@ -1987,18 +2750,26 @@ impl RustCommanderWorkspace {
                     cx.notify();
                 }
             }))
-            .on_drop(cx.listener(move |this, payload: &FileDragPayload, _w, cx| {
-                if let Some(dst) = this
-                    .model
-                    .pane(pane)
-                    .current_path()
-                    .as_local()
-                    .map(PathBuf::from)
-                {
-                    this.handle_drop(payload, pane, dst, DropTargetKind::EmptyArea);
-                    cx.notify();
-                }
-            }))
+            .on_drop(
+                cx.listener(move |this, payload: &FileDragPayload, window, cx| {
+                    if let Some(dst) = this
+                        .model
+                        .pane(pane)
+                        .current_path()
+                        .as_local()
+                        .map(PathBuf::from)
+                    {
+                        this.handle_drop(
+                            payload,
+                            pane,
+                            dst,
+                            DropTargetKind::EmptyArea,
+                            window.modifiers(),
+                        );
+                        cx.notify();
+                    }
+                }),
+            )
             .child(tab_bar)
             .child(bread)
             .child(header)
@@ -2105,12 +2876,51 @@ fn toolbar_btn(
 impl Render for RustCommanderWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.drain_messages();
+        if !cx.has_active_drag()
+            && (self.drag_hover.is_some() || self.drag_active_feedback.is_some())
+        {
+            self.clear_drag_hover();
+        }
         let pal = Palette::for_mode(self.config.theme);
         let locale = self.config.locale;
         let ui_fs = self.config.ui_font_size;
         let ui_font = SharedString::from(self.config.ui_font_family.clone());
 
-        let mut drives_row = div().flex().flex_row().items_center().gap(px(4.0));
+        let mut drives_row = div().flex().flex_row().items_center().gap(px(4.0)).child(
+            div()
+                .id("drv-this-pc")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .px(px(7.0))
+                .py(px(2.0))
+                .rounded(px(4.0))
+                .bg(
+                    if matches!(self.model.active_pane().current_path(), VfsPath::Drives) {
+                        pal.bg_button_active
+                    } else {
+                        pal.bg_button
+                    },
+                )
+                .hover(|s| s.bg(pal.bg_button_hover))
+                .cursor_pointer()
+                .text_size(px((ui_fs - 0.5).max(10.5)))
+                .text_color(pal.text_primary)
+                .child(
+                    Icon::new(IconName::HardDrive)
+                        .size(px((ui_fs).max(11.0)))
+                        .text_color(pal.accent),
+                )
+                .child(t(locale, TextKey::ThisPc))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev, _w, cx| {
+                        this.navigate_pane(this.model.active, VfsPath::Drives);
+                        cx.notify();
+                    }),
+                ),
+        );
         for (i, d) in self.drives.clone().into_iter().enumerate() {
             let p = d.path.clone();
             drives_row = drives_row.child(
@@ -2460,10 +3270,30 @@ impl Render for RustCommanderWorkspace {
             .font_family(ui_font)
             .bg(pal.bg_window)
             .on_modifiers_changed(
-                cx.listener(|this, ev: &gpui::ModifiersChangedEvent, _w, _cx| {
+                cx.listener(|this, ev: &gpui::ModifiersChangedEvent, _w, cx| {
                     this.active_modifiers = ev.modifiers;
+                    if cx.has_active_drag() {
+                        this.recompute_drag_hover_intent(ev.modifiers);
+                        cx.notify();
+                    }
                 }),
             )
+            .on_drag_move::<FileDragPayload>(cx.listener(
+                |this, ev: &gpui::DragMoveEvent<FileDragPayload>, _w, cx| {
+                    this.active_modifiers = ev.event.modifiers;
+                    this.drag_hover_candidate = None;
+                    let payload = ev.drag(cx);
+                    this.drag_active_feedback = Some(payload.feedback.clone());
+                    this.drag_active_source = Some((payload.source_pane, payload.button));
+                },
+            ))
+            .on_mouse_move(cx.listener(|this, _ev: &gpui::MouseMoveEvent, _w, cx| {
+                if cx.has_active_drag() && this.drag_hover != this.drag_hover_candidate {
+                    this.drag_hover = this.drag_hover_candidate.clone();
+                    this.sync_drag_feedback();
+                    cx.notify();
+                }
+            }))
             .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
                 this.active_modifiers = ev.keystroke.modifiers;
                 let key = ev.keystroke.key.as_str();
@@ -2548,35 +3378,45 @@ impl Render for RustCommanderWorkspace {
                         this.measure_folder(pane, dir);
                     }
                 } else if key == "f2" {
-                    if let Some(entry) = this.model.pane(pane).cursor_entry().cloned() {
-                        this.open_rename_modal(pane, &entry, window, cx);
+                    if !matches!(this.model.pane(pane).current_path(), VfsPath::Drives) {
+                        if let Some(entry) = this.model.pane(pane).cursor_entry().cloned() {
+                            this.open_rename_modal(pane, &entry, window, cx);
+                        }
                     }
                 } else if key == "f4" && m.shift {
-                    this.open_new_item_modal(pane, false, window, cx);
+                    if !matches!(this.model.pane(pane).current_path(), VfsPath::Drives) {
+                        this.open_new_item_modal(pane, false, window, cx);
+                    }
                 } else if key == "f5" && !m.control {
-                    let srcs = this.model.active_pane().effective_selection();
-                    if let Some(dst) = this
-                        .model
-                        .opposite_pane()
-                        .current_path()
-                        .as_local()
-                        .map(PathBuf::from)
-                    {
-                        this.start_transfer(TransferKind::Copy, srcs, dst);
+                    if !matches!(this.model.active_pane().current_path(), VfsPath::Drives) {
+                        let srcs = this.model.active_pane().effective_selection();
+                        if let Some(dst) = this
+                            .model
+                            .opposite_pane()
+                            .current_path()
+                            .as_local()
+                            .map(PathBuf::from)
+                        {
+                            this.start_transfer(TransferKind::Copy, srcs, dst);
+                        }
                     }
                 } else if key == "f6" {
-                    let srcs = this.model.active_pane().effective_selection();
-                    if let Some(dst) = this
-                        .model
-                        .opposite_pane()
-                        .current_path()
-                        .as_local()
-                        .map(PathBuf::from)
-                    {
-                        this.start_transfer(TransferKind::Move, srcs, dst);
+                    if !matches!(this.model.active_pane().current_path(), VfsPath::Drives) {
+                        let srcs = this.model.active_pane().effective_selection();
+                        if let Some(dst) = this
+                            .model
+                            .opposite_pane()
+                            .current_path()
+                            .as_local()
+                            .map(PathBuf::from)
+                        {
+                            this.start_transfer(TransferKind::Move, srcs, dst);
+                        }
                     }
                 } else if key == "f7" {
-                    this.open_new_item_modal(pane, true, window, cx);
+                    if !matches!(this.model.pane(pane).current_path(), VfsPath::Drives) {
+                        this.open_new_item_modal(pane, true, window, cx);
+                    }
                 } else if key == "delete" {
                     this.delete_selected(m.shift);
                 } else if m.alt && key == "left" {

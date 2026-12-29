@@ -1,7 +1,19 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use rc_vfs::VfsPath;
 use serde::{Deserialize, Serialize};
+
+/// Normalize a drive/filesystem root path to match `DriveInfo::label` (e.g. `D:\` -> `D:`, `/` -> `/`).
+pub fn drive_root_label(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let bytes = stripped.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        format!("{}:", (bytes[0] as char).to_ascii_uppercase())
+    } else {
+        stripped.to_string()
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TabId(pub u64);
@@ -223,14 +235,32 @@ impl PaneTabManager {
         tab.id
     }
 
-    /// Navigate directly to parent directory if local. Returns child name for cursor restore.
+    /// Navigate directly to parent directory, or up to `VfsPath::Drives` from a drive/filesystem root.
+    /// Returns the target path and child/drive label for cursor restore.
     pub fn navigate_up(&mut self) -> Option<(VfsPath, String)> {
-        let cur_local = self.active_tab().current_path.as_local()?.to_path_buf();
-        let parent = cur_local.parent()?.to_path_buf();
-        let child_name = cur_local.file_name()?.to_string_lossy().into_owned();
-        let target = VfsPath::Local(parent);
-        self.navigate(target.clone());
-        Some((target, child_name))
+        match self.active_tab().current_path.clone() {
+            VfsPath::Local(cur) => {
+                if let Some(parent) = cur.parent() {
+                    if parent != cur.as_path() {
+                        let child_name = cur
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        let target = VfsPath::Local(parent.to_path_buf());
+                        self.navigate(target.clone());
+                        return Some((target, child_name));
+                    }
+                }
+                let label = drive_root_label(&cur);
+                self.navigate(VfsPath::Drives);
+                Some((VfsPath::Drives, label))
+            }
+            VfsPath::Drives => None,
+            VfsPath::VirtualList { .. } => {
+                self.navigate(VfsPath::Drives);
+                Some((VfsPath::Drives, String::new()))
+            }
+        }
     }
 
     /// Clicking a `LockedAllowDirChange` (or `Locked`) tab header snaps back to `locked_root`
@@ -423,5 +453,33 @@ mod tests {
         mgr.active_tab_mut().set_lock_mode(TabLockMode::Locked);
         assert_eq!(mgr.active_tab().current_path, root);
         assert_eq!(mgr.active_tab().display_title(), "repo");
+    }
+
+    #[test]
+    fn navigate_up_from_filesystem_root_enters_drives_view() {
+        let mut mgr = PaneTabManager::new(VfsPath::Local(PathBuf::from("/")));
+        assert_eq!(mgr.navigate_up(), Some((VfsPath::Drives, "/".to_string())));
+        assert_eq!(mgr.active_tab().current_path, VfsPath::Drives);
+        assert_eq!(mgr.navigate_up(), None);
+    }
+
+    #[test]
+    fn drive_root_label_normalizes_windows_and_unix_roots() {
+        assert_eq!(drive_root_label(Path::new(r"D:\")), "D:");
+        assert_eq!(drive_root_label(Path::new("d:/")), "D:");
+        assert_eq!(drive_root_label(Path::new(r"\\?\C:\")), "C:");
+        assert_eq!(drive_root_label(Path::new("/")), "/");
+    }
+
+    #[test]
+    fn locked_tab_navigate_up_from_root_spawns_drives_tab() {
+        let root = VfsPath::Local(PathBuf::from("/"));
+        let mut mgr = PaneTabManager::new(root.clone());
+        mgr.active_tab_mut().set_lock_mode(TabLockMode::Locked);
+
+        assert_eq!(mgr.navigate_up(), Some((VfsPath::Drives, "/".to_string())));
+        assert_eq!(mgr.tabs().len(), 2);
+        assert_eq!(mgr.tabs()[0].current_path, root);
+        assert_eq!(mgr.active_tab().current_path, VfsPath::Drives);
     }
 }

@@ -14,6 +14,7 @@ pub use virtual_list::VirtualListFs;
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum VfsPath {
     Local(PathBuf),
+    Drives,
     VirtualList { id: String, title: String },
 }
 
@@ -21,7 +22,7 @@ impl VfsPath {
     pub fn as_local(&self) -> Option<&Path> {
         match self {
             Self::Local(p) => Some(p.as_path()),
-            Self::VirtualList { .. } => None,
+            Self::Drives | Self::VirtualList { .. } => None,
         }
     }
 
@@ -32,6 +33,7 @@ impl VfsPath {
                 .map(|n| n.to_string_lossy().into_owned())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| p.to_string_lossy().into_owned()),
+            Self::Drives => "This PC".to_string(),
             Self::VirtualList { title, .. } => title.clone(),
         }
     }
@@ -39,6 +41,7 @@ impl VfsPath {
     pub fn display_path(&self) -> String {
         match self {
             Self::Local(p) => p.to_string_lossy().into_owned(),
+            Self::Drives => "computer://".to_string(),
             Self::VirtualList { title, .. } => format!("search://{title}"),
         }
     }
