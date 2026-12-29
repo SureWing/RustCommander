@@ -1474,7 +1474,7 @@ impl RustCommanderWorkspace {
                         && now.duration_since(*t) <= Duration::from_millis(450)
                 });
         let pstate = self.model.pane_mut(pane);
-        if ev.modifiers.control {
+        if ev.modifiers.control || ev.modifiers.platform {
             if !pstate.selected_paths.remove(&path) {
                 pstate.selected_paths.insert(path.clone());
             }
@@ -3352,6 +3352,7 @@ impl Render for RustCommanderWorkspace {
                 }
 
                 let pane = this.model.active;
+                let primary = m.control || m.platform;
                 if key == "tab" {
                     this.model.switch_active();
                 } else if key == "enter" {
@@ -3391,7 +3392,7 @@ impl Render for RustCommanderWorkspace {
                     if !matches!(this.model.pane(pane).current_path(), VfsPath::Drives) {
                         this.open_new_item_modal(pane, false, window, cx);
                     }
-                } else if key == "f5" && !m.control {
+                } else if key == "f5" && !primary {
                     if !matches!(this.model.active_pane().current_path(), VfsPath::Drives) {
                         let srcs = this.model.active_pane().effective_selection();
                         if let Some(dst) = this
@@ -3427,69 +3428,69 @@ impl Render for RustCommanderWorkspace {
                     this.go_back(pane);
                 } else if m.alt && key == "right" {
                     this.go_forward(pane);
-                } else if m.control && key == "left" {
+                } else if primary && key == "left" {
                     if let Some(entry) = this.model.pane(PaneId::Right).cursor_entry().cloned() {
                         if entry.is_dir() {
                             this.navigate_pane(PaneId::Left, VfsPath::Local(entry.path));
                         }
                     }
-                } else if m.control && key == "right" {
+                } else if primary && key == "right" {
                     if let Some(entry) = this.model.pane(PaneId::Left).cursor_entry().cloned() {
                         if entry.is_dir() {
                             this.navigate_pane(PaneId::Right, VfsPath::Local(entry.path));
                         }
                     }
-                } else if m.control && key == "," {
+                } else if primary && key == "," {
                     this.open_settings_modal(window, cx);
-                } else if m.control && key == "f" && !m.shift || key == "/" && !m.control {
+                } else if primary && key == "f" && !m.shift || key == "/" && !primary {
                     this.quick_filter_visible = true;
                     let cur_q = this.model.pane(pane).quick_filter.clone();
                     this.quick_filter_input.update(cx, |s, cx| {
                         s.set_value(cur_q, window, cx);
                         s.focus(window, cx);
                     });
-                } else if m.control && key == "f" && m.shift {
+                } else if primary && key == "f" && m.shift {
                     this.open_global_search(window, cx);
-                } else if m.control && key == "a" {
+                } else if primary && key == "a" {
                     this.model.pane_mut(pane).select_all();
-                } else if m.control && key == "c" {
+                } else if primary && key == "c" {
                     this.copy_or_cut_clipboard(ClipboardOp::Copy);
-                } else if m.control && key == "x" {
+                } else if primary && key == "x" {
                     this.copy_or_cut_clipboard(ClipboardOp::Cut);
-                } else if m.control && key == "v" {
+                } else if primary && key == "v" {
                     this.paste_clipboard();
-                } else if m.control && key == "d" {
+                } else if primary && key == "d" {
                     this.modal = ActiveModal::Hotlist;
-                } else if m.control && key == "l" {
+                } else if primary && key == "l" {
                     this.open_address_bar(pane, window, cx);
-                } else if m.control && key == "r" && !m.shift {
+                } else if primary && key == "r" && !m.shift {
                     this.reload_pane(pane);
-                } else if m.control && key == "r" && m.shift {
+                } else if primary && key == "r" && m.shift {
                     let idx = this.model.pane(pane).tabs.active_index();
                     if this.model.pane_mut(pane).tabs.click_tab_header(idx) {
                         this.reload_pane(pane);
                     }
-                } else if m.control && key == "h" {
+                } else if primary && key == "h" {
                     let v = !this.config.show_hidden;
                     this.config.show_hidden = v;
                     this.model.left.show_hidden = v;
                     this.model.right.show_hidden = v;
                     this.reload_pane(PaneId::Left);
                     this.reload_pane(PaneId::Right);
-                } else if m.control && key == "t" && !m.shift {
+                } else if primary && key == "t" && !m.shift {
                     let p = this.model.pane(pane).current_path().clone();
                     this.model.pane_mut(pane).tabs.open_tab(p, true);
-                } else if m.control && key == "t" && m.shift {
+                } else if primary && key == "t" && m.shift {
                     if this.model.pane_mut(pane).tabs.reopen_closed_tab().is_some() {
                         this.reload_pane(pane);
                     }
-                } else if m.control && key == "w" {
+                } else if primary && key == "w" {
                     let idx = this.model.pane(pane).tabs.active_index();
                     if let TabCloseResult::Closed(_) = this.model.pane_mut(pane).tabs.close_tab(idx)
                     {
                         this.reload_pane(pane);
                     }
-                } else if !m.control && !m.alt && key.len() == 1 {
+                } else if !primary && !m.alt && key.len() == 1 {
                     let mut q = this.model.pane(pane).quick_filter.clone();
                     q.push_str(key);
                     this.model.pane_mut(pane).set_quick_filter(q);

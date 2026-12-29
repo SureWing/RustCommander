@@ -74,18 +74,38 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release -p rc-app
-      - name: Package portable tarball
+      - run: cargo test -p rc-vfs -p rc-core -p rc-platform
+      - name: Build macOS arm64
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: cargo build --release -p rc-app --target aarch64-apple-darwin
+      - name: Build macOS x86_64
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "10.15"
+        run: cargo build --release -p rc-app --target x86_64-apple-darwin
+      - name: Package macOS Universal portable app
         run: |
-          mkdir -p dist/RustCommander/config
-          cp target/release/rust-commander dist/RustCommander/
+          APP_DIR="dist/RustCommander/RustCommander.app"
+          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" dist/RustCommander/config
+          lipo -create \
+            target/aarch64-apple-darwin/release/rust-commander \
+            target/x86_64-apple-darwin/release/rust-commander \
+            -output "$APP_DIR/Contents/MacOS/rust-commander"
+          chmod +x "$APP_DIR/Contents/MacOS/rust-commander"
+          cp crates/rc-app/resources/macos/Info.plist "$APP_DIR/Contents/Info.plist"
+          codesign --force --deep --sign - "$APP_DIR"
+          lipo -info "$APP_DIR/Contents/MacOS/rust-commander"
+          otool -l "$APP_DIR/Contents/MacOS/rust-commander" | grep -A4 LC_BUILD_VERSION || true
+          codesign --verify --verbose=2 "$APP_DIR"
           cp README.md LICENSE-MIT LICENSE-APACHE dist/RustCommander/
-          tar -czf RustCommander-macos-portable.tar.gz -C dist RustCommander
+          ditto -c -k --keepParent dist/RustCommander RustCommander-macos-universal-portable.zip
       - uses: actions/upload-artifact@v4
         with:
-          name: RustCommander-macos-portable
-          path: RustCommander-macos-portable.tar.gz
+          name: RustCommander-macos-universal-portable
+          path: RustCommander-macos-universal-portable.zip
 
   release:
     needs: [test-core, build-windows, build-linux, build-macos]

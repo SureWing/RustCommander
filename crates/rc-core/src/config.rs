@@ -91,6 +91,21 @@ pub struct AppConfig {
     pub custom_terminal: Option<String>,
 }
 
+fn default_font_family() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        "PingFang SC".to_string()
+    }
+    #[cfg(windows)]
+    {
+        "Microsoft YaHei UI".to_string()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        "Sans".to_string()
+    }
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
@@ -104,9 +119,9 @@ impl Default for AppConfig {
             show_sidebar: false,
             dirs_first: true,
             row_height: 26.0,
-            ui_font_family: "Microsoft YaHei UI".to_string(),
+            ui_font_family: default_font_family(),
             ui_font_size: 12.0,
-            list_font_family: "Microsoft YaHei UI".to_string(),
+            list_font_family: default_font_family(),
             list_font_size: 13.0,
             everything_instance: None,
             custom_terminal: None,
