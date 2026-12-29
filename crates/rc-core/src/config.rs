@@ -77,8 +77,10 @@ pub struct AppConfig {
     pub show_sidebar: bool,
     pub dirs_first: bool,
     pub row_height: f32,
-    pub font_size: f32,
-    pub font_family: String,
+    pub ui_font_family: String,
+    pub ui_font_size: f32,
+    pub list_font_family: String,
+    pub list_font_size: f32,
     pub everything_instance: Option<String>,
     pub custom_terminal: Option<String>,
 }
@@ -94,12 +96,22 @@ impl Default for AppConfig {
             show_hidden: false,
             show_sidebar: false,
             dirs_first: true,
-            row_height: 24.0,
-            font_size: 13.0,
-            font_family: "Segoe UI".to_string(),
+            row_height: 26.0,
+            ui_font_family: "Microsoft YaHei UI".to_string(),
+            ui_font_size: 12.0,
+            list_font_family: "Microsoft YaHei UI".to_string(),
+            list_font_size: 13.0,
             everything_instance: None,
             custom_terminal: None,
         }
+    }
+}
+
+impl AppConfig {
+    pub fn clamp_metrics(&mut self) {
+        self.ui_font_size = self.ui_font_size.clamp(10.0, 20.0);
+        self.list_font_size = self.list_font_size.clamp(10.0, 24.0);
+        self.row_height = self.row_height.clamp(18.0, 48.0);
     }
 }
 

@@ -235,10 +235,13 @@ pub struct TransferEngine;
 impl TransferEngine {
     pub fn spawn_job(job: TransferJob, control: TransferControl) -> Receiver<TransferEvent> {
         let (tx, rx) = flume::unbounded();
-        tokio::task::spawn_blocking(move || {
-            let final_progress = execute_job_sync(job, control, &tx);
-            let _ = tx.send(TransferEvent::Finished(final_progress));
-        });
+        let job_id = job.id;
+        let _ = std::thread::Builder::new()
+            .name(format!("rc-transfer-{job_id}"))
+            .spawn(move || {
+                let final_progress = execute_job_sync(job, control, &tx);
+                let _ = tx.send(TransferEvent::Finished(final_progress));
+            });
         rx
     }
 }
@@ -250,10 +253,18 @@ struct FileOp {
     is_dir: bool,
 }
 
-fn collect_ops(sources: &[PathBuf], dst_dir: &Path) -> Result<(Vec<FileOp>, u64), TransferError> {
+fn collect_ops(
+    kind: TransferKind,
+    sources: &[PathBuf],
+    dst_dir: &Path,
+) -> Result<(Vec<FileOp>, u64), TransferError> {
     let mut ops = Vec::new();
     let mut total_bytes = 0u64;
     for src in sources {
+        let same_dir = src.parent() == Some(dst_dir);
+        if same_dir && kind == TransferKind::Move {
+            continue;
+        }
         let meta = fs::symlink_metadata(src).map_err(|source| TransferError::Io {
             path: src.clone(),
             source,
@@ -262,7 +273,10 @@ fn collect_ops(sources: &[PathBuf], dst_dir: &Path) -> Result<(Vec<FileOp>, u64)
             path: src.clone(),
             source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing file name"),
         })?;
-        let target = dst_dir.join(name);
+        let mut target = dst_dir.join(name);
+        if same_dir && kind == TransferKind::Copy && target.exists() {
+            target = auto_rename_dest(&target);
+        }
         if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
             if is_self_contained(src, dst_dir) {
                 return Err(TransferError::SelfContainment {
@@ -382,6 +396,10 @@ fn execute_job_sync(
                     return progress;
                 }
             }
+            let same_dir = src.parent() == Some(job.destination_dir.as_path());
+            if same_dir {
+                continue;
+            }
             if !dst.exists()
                 && fs::rename(normalize_long_path(src), normalize_long_path(&dst)).is_ok()
             {
@@ -430,7 +448,7 @@ fn run_stream_ops(
     mut progress: TransferProgress,
     start: Instant,
 ) -> TransferProgress {
-    let (ops, total_bytes) = match collect_ops(sources, dst_dir) {
+    let (ops, total_bytes) = match collect_ops(kind, sources, dst_dir) {
         Ok(v) => v,
         Err(e) => {
             progress.status = TransferStatus::Failed;
@@ -784,5 +802,55 @@ mod tests {
 
         let size = calculate_folder_size(root, Arc::new(AtomicBool::new(false))).await;
         assert_eq!(size, 100);
+    }
+
+    #[test]
+    fn spawn_job_works_without_tokio_reactor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        let dst_dir = tmp.path().join("dst");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+        let f = src_dir.join("drag.txt");
+        fs::write(&f, b"hello drag").unwrap();
+
+        // Copy directly on a plain thread (no tokio runtime) — must never panic!
+        let rx = TransferEngine::spawn_job(
+            TransferJob {
+                id: 10,
+                kind: TransferKind::Copy,
+                sources: vec![f.clone()],
+                destination_dir: dst_dir.clone(),
+            },
+            TransferControl::new(),
+        );
+        let mut ok = false;
+        while let Ok(ev) = rx.recv() {
+            if let TransferEvent::Finished(p) = ev {
+                assert_eq!(p.status, TransferStatus::Completed);
+                ok = true;
+                break;
+            }
+        }
+        assert!(ok);
+        assert_eq!(fs::read(dst_dir.join("drag.txt")).unwrap(), b"hello drag");
+
+        // Same-dir copy auto-renames without overwriting or failing.
+        let rx_same = TransferEngine::spawn_job(
+            TransferJob {
+                id: 11,
+                kind: TransferKind::Copy,
+                sources: vec![f.clone()],
+                destination_dir: src_dir.clone(),
+            },
+            TransferControl::new(),
+        );
+        while let Ok(ev) = rx_same.recv() {
+            if let TransferEvent::Finished(p) = ev {
+                assert_eq!(p.status, TransferStatus::Completed);
+                break;
+            }
+        }
+        assert!(src_dir.join("drag (1).txt").exists());
     }
 }

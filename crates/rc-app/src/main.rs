@@ -116,56 +116,58 @@ fn main() {
     let initial_right = cli.paths.get(1).cloned();
     let incoming_rx = instance_guard.as_mut().and_then(|g| g.take_incoming());
 
-    gpui_platform::application().run(move |cx| {
-        cx.set_global(AppResources {
-            _rt: rt,
-            _guard: instance_guard,
-        });
-        rc_ui::init_ui(cx);
+    gpui_platform::application()
+        .with_assets(gpui_kit_assets::Assets)
+        .run(move |cx| {
+            cx.set_global(AppResources {
+                _rt: rt,
+                _guard: instance_guard,
+            });
+            rc_ui::init_ui(cx);
 
-        let paths_c = paths.clone();
-        let config_c = config.clone();
-        let hotlist_c = hotlist.clone();
-        let keymap_c = keymap.clone();
-        let tabs_c = tabs.clone();
-        let left_c = initial_left.clone();
-        let right_c = initial_right.clone();
-        let rt_h = rt_handle.clone();
+            let paths_c = paths.clone();
+            let config_c = config.clone();
+            let hotlist_c = hotlist.clone();
+            let keymap_c = keymap.clone();
+            let tabs_c = tabs.clone();
+            let left_c = initial_left.clone();
+            let right_c = initial_right.clone();
+            let rt_h = rt_handle.clone();
 
-        let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions {
-                title: Some("RustCommander".into()),
+            let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("RustCommander".into()),
+                    ..Default::default()
+                }),
+                focus: true,
                 ..Default::default()
-            }),
-            focus: true,
-            ..Default::default()
-        };
+            };
 
-        cx.spawn(async move |cx| {
-            cx.open_window(options, move |window, cx| {
-                let view = cx.new(|cx| {
-                    RustCommanderWorkspace::new(
-                        config_c,
-                        paths_c,
-                        hotlist_c,
-                        keymap_c,
-                        tabs_c,
-                        left_c,
-                        right_c,
-                        incoming_rx,
-                        persist_enabled,
-                        rt_h,
-                        window,
-                        cx,
-                    )
-                });
-                cx.new(|cx| Root::new(view, window, cx))
+            cx.spawn(async move |cx| {
+                cx.open_window(options, move |window, cx| {
+                    let view = cx.new(|cx| {
+                        RustCommanderWorkspace::new(
+                            config_c,
+                            paths_c,
+                            hotlist_c,
+                            keymap_c,
+                            tabs_c,
+                            left_c,
+                            right_c,
+                            incoming_rx,
+                            persist_enabled,
+                            rt_h,
+                            window,
+                            cx,
+                        )
+                    });
+                    cx.new(|cx| Root::new(view, window, cx))
+                })
+                .await
+                .expect("failed to open RustCommander window");
             })
-            .await
-            .expect("failed to open RustCommander window");
-        })
-        .detach();
-    });
+            .detach();
+        });
 }

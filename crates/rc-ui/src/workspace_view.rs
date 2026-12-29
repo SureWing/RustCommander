@@ -5,33 +5,36 @@ use std::time::{Duration, Instant};
 
 use flume::{Receiver, Sender};
 use gpui::{
-    div, prelude::*, px, uniform_list, App, ClipboardItem, Context, ExternalPaths, FocusHandle,
-    Focusable, Modifiers, MouseButton, NavigationDirection, Pixels, Point, SharedString, Window,
+    div, prelude::*, px, uniform_list, App, Context, Entity, ExternalPaths, FocusHandle, Focusable,
+    Modifiers, MouseButton, NavigationDirection, Pixels, Point, SharedString, Subscription, Window,
 };
+use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::Icon;
+use gpui_kit_assets::IconName;
 use rc_core::{
     atomic_write_toml, calculate_folder_size, generate_copy_name, hits_to_virtual_entries,
-    rename_stem_range, resolve_drop_intent, t, AppConfig, BuiltinSearchEngine, ConflictChoice,
-    ConflictDecision, ConflictInfo, DirectoryWatcher, DragButton, DragModifiers, DropIntent,
-    DropTargetKind, DualPaneModel, ExtensionColumnMode, HitTestMode, HotlistConfig, KeymapConfig,
-    Locale, PaneId, PaneState, PaneTabManager, PersistedTabs, PortablePaths, SearchEvent,
-    SearchHit, SearchQuery, SortDirection, SortField, SortSpec, SplitLayout, TabCloseResult,
-    TabColor, TabLockMode, TextKey, ThemeMode, TransferControl, TransferEngine, TransferEvent,
-    TransferJob, TransferKind, TransferProgress, TransferStatus, WatchEvent,
+    rename_stem_range, resolve_drop_intent, t, AppConfig, BuiltinSearchEngine, ConflictInfo,
+    DirectoryWatcher, DragButton, DragModifiers, DropIntent, DropTargetKind, DualPaneModel,
+    ExtensionColumnMode, HitTestMode, HotlistConfig, KeymapConfig, Locale, PaneId, PaneState,
+    PaneTabManager, PersistedTabs, PortablePaths, SearchEvent, SearchHit, SearchQuery,
+    SortDirection, SortField, SortSpec, SplitLayout, TabCloseResult, TabColor, TabLockMode,
+    TextKey, ThemeMode, TransferControl, TransferEngine, TransferEvent, TransferJob, TransferKind,
+    TransferProgress, TransferStatus, WatchEvent,
 };
 use rc_platform::{
-    list_drives, open_default, open_terminal_at, read_file_clipboard, reveal_in_system_explorer,
-    trash_paths, write_file_clipboard, ClipboardFiles, ClipboardOp, DriveInfo, EverythingClient,
-    InstanceMessage,
+    list_drives, open_default, read_file_clipboard, trash_paths, write_file_clipboard,
+    ClipboardFiles, ClipboardOp, DriveInfo, EverythingClient, InstanceMessage,
 };
 use rc_vfs::{FileEntry, FileSystem, LocalFs, ReadDirOptions, VfsPath, VirtualListFs};
 
 use crate::pane_view::{
-    breadcrumb_segments, format_modified, format_size, tab_lock_badge, FileDragPayload,
+    breadcrumb_segments, entry_icon_name, format_modified, format_size, tab_lock_badge,
+    FileDragPayload,
 };
-use crate::theme::{tab_color_hsla, Palette};
+use crate::theme::{sync_component_theme, tab_color_hsla, Palette};
 
 #[derive(Debug)]
-enum UiMessage {
+pub(crate) enum UiMessage {
     DirLoaded {
         pane: PaneId,
         expected_path: VfsPath,
@@ -45,45 +48,51 @@ enum UiMessage {
     },
     Transfer(TransferEvent),
     Search(SearchEvent),
+    SearchEngineInfo {
+        used_everything: bool,
+    },
     FsChanged(PathBuf),
     IncomingInstancePaths(Vec<PathBuf>),
 }
 
 #[derive(Debug, Clone)]
-enum ActiveModal {
+pub(crate) enum ActiveModal {
     None,
     Conflict {
         info: ConflictInfo,
-        respond: Sender<ConflictDecision>,
+        respond: Sender<rc_core::ConflictDecision>,
         apply_to_all: bool,
     },
     Search {
-        query: String,
-        content_query: String,
-        active_field: usize, // 0 = name, 1 = content
         hits: Vec<SearchHit>,
         searching: bool,
+        scanned: usize,
+        matched: usize,
+        case_sensitive: bool,
+        use_regex: bool,
+        include_subdirs: bool,
+        used_everything: Option<bool>,
+        error: Option<String>,
+    },
+    Settings {
+        active_tab: usize, // 0 = fonts/theme, 1 = behavior/list, 2 = tools
     },
     Rename {
         pane: PaneId,
         target_path: PathBuf,
         is_dir: bool,
-        text: String,
-        selected_range: Option<(usize, usize)>,
+        stem_selected: bool,
     },
     NewItem {
         pane: PaneId,
         is_dir: bool,
-        text: String,
     },
     AddressBar {
         pane: PaneId,
-        text: String,
     },
     TabAlias {
         pane: PaneId,
         tab_index: usize,
-        text: String,
         color: TabColor,
     },
     Hotlist,
@@ -108,7 +117,7 @@ pub struct RustCommanderWorkspace {
     pub virtual_lists: VirtualListFs,
     pub drives: Vec<DriveInfo>,
     pub persist_enabled: bool,
-    focus_handle: FocusHandle,
+    pub(crate) focus_handle: FocusHandle,
     active_modifiers: Modifiers,
     rt: tokio::runtime::Handle,
     msg_tx: Sender<UiMessage>,
@@ -116,12 +125,24 @@ pub struct RustCommanderWorkspace {
     _watcher: Option<DirectoryWatcher>,
     active_transfer: Option<(TransferProgress, TransferControl)>,
     next_job_id: u64,
-    search_cancel: Option<Arc<AtomicBool>>,
-    modal: ActiveModal,
-    status_note: String,
+    pub(crate) search_cancel: Option<Arc<AtomicBool>>,
+    pub(crate) modal: ActiveModal,
+    pub(crate) status_note: String,
     item_click_consumed_pos: Option<Point<Pixels>>,
     last_empty_click: Option<(PaneId, Instant, Point<Pixels>)>,
     last_item_click: Option<(PaneId, PathBuf, Instant)>,
+    // Native IME-capable inputs (gpui-component)
+    pub(crate) search_root_input: Entity<InputState>,
+    pub(crate) search_name_input: Entity<InputState>,
+    pub(crate) search_content_input: Entity<InputState>,
+    pub(crate) modal_text_input: Entity<InputState>,
+    pub(crate) quick_filter_input: Entity<InputState>,
+    pub(crate) quick_filter_visible: bool,
+    pub(crate) settings_ui_font_input: Entity<InputState>,
+    pub(crate) settings_list_font_input: Entity<InputState>,
+    pub(crate) settings_everything_input: Entity<InputState>,
+    pub(crate) settings_terminal_input: Entity<InputState>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl Focusable for RustCommanderWorkspace {
@@ -133,7 +154,7 @@ impl Focusable for RustCommanderWorkspace {
 impl RustCommanderWorkspace {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        config: AppConfig,
+        mut config: AppConfig,
         paths: PortablePaths,
         hotlist: HotlistConfig,
         keymap: KeymapConfig,
@@ -146,6 +167,9 @@ impl RustCommanderWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        config.clamp_metrics();
+        sync_component_theme(config.theme, Some(window), cx);
+
         let default_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
         let fallback_left = VfsPath::Local(initial_left.unwrap_or_else(|| default_dir.clone()));
         let fallback_right = VfsPath::Local(initial_right.unwrap_or(default_dir));
@@ -194,10 +218,131 @@ impl RustCommanderWorkspace {
             });
         }
 
+        let locale = config.locale;
+        let search_root_input = cx.new(|cx| InputState::new(window, cx));
+        let search_name_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t(locale, TextKey::SearchNamePlaceholder))
+        });
+        let search_content_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t(locale, TextKey::SearchContentPlaceholder))
+        });
+        let modal_text_input = cx.new(|cx| InputState::new(window, cx));
+        let quick_filter_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t(locale, TextKey::QuickFilterPlaceholder))
+        });
+        let settings_ui_font_input = cx.new(|cx| InputState::new(window, cx));
+        let settings_list_font_input = cx.new(|cx| InputState::new(window, cx));
+        let settings_everything_input = cx.new(|cx| InputState::new(window, cx));
+        let settings_terminal_input = cx.new(|cx| InputState::new(window, cx));
+
+        let mut subs = Vec::new();
+        subs.push(cx.subscribe_in(
+            &modal_text_input,
+            window,
+            |this, _state, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.submit_modal(window, cx);
+                    cx.notify();
+                }
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &search_name_input,
+            window,
+            |this, _state, ev: &InputEvent, _window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.start_search_from_inputs(cx);
+                    cx.notify();
+                }
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &search_content_input,
+            window,
+            |this, _state, ev: &InputEvent, _window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.start_search_from_inputs(cx);
+                    cx.notify();
+                }
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &search_root_input,
+            window,
+            |this, _state, ev: &InputEvent, _window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.start_search_from_inputs(cx);
+                    cx.notify();
+                }
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &quick_filter_input,
+            window,
+            |this, state, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => {
+                    let q = state.read(cx).value().to_string();
+                    this.model.active_pane_mut().set_quick_filter(q);
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.quick_filter_visible = false;
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                }
+                _ => {}
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &settings_ui_font_input,
+            window,
+            |this, state, ev: &InputEvent, _window, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    let v = state.read(cx).value().trim().to_string();
+                    if !v.is_empty() {
+                        this.config.ui_font_family = v;
+                        cx.notify();
+                    }
+                }
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &settings_list_font_input,
+            window,
+            |this, state, ev: &InputEvent, _window, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    let v = state.read(cx).value().trim().to_string();
+                    if !v.is_empty() {
+                        this.config.list_font_family = v;
+                        cx.notify();
+                    }
+                }
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &settings_everything_input,
+            window,
+            |this, state, ev: &InputEvent, _window, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    let v = state.read(cx).value().trim().to_string();
+                    this.config.everything_instance = if v.is_empty() { None } else { Some(v) };
+                }
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &settings_terminal_input,
+            window,
+            |this, state, ev: &InputEvent, _window, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    let v = state.read(cx).value().trim().to_string();
+                    this.config.custom_terminal = if v.is_empty() { None } else { Some(v) };
+                }
+            },
+        ));
+
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
 
-        // Wake the GPUI view immediately whenever any background worker emits a message.
         let async_rx = msg_rx.clone();
         cx.spawn(async move |this, cx| {
             while let Ok(msg) = async_rx.recv_async().await {
@@ -238,6 +383,17 @@ impl RustCommanderWorkspace {
             item_click_consumed_pos: None,
             last_empty_click: None,
             last_item_click: None,
+            search_root_input,
+            search_name_input,
+            search_content_input,
+            modal_text_input,
+            quick_filter_input,
+            quick_filter_visible: false,
+            settings_ui_font_input,
+            settings_list_font_input,
+            settings_everything_input,
+            settings_terminal_input,
+            _subscriptions: subs,
         };
 
         this.refresh_drives();
@@ -311,23 +467,42 @@ impl RustCommanderWorkspace {
                     self.reload_pane(PaneId::Right);
                 }
             },
+            UiMessage::SearchEngineInfo { used_everything } => {
+                if let ActiveModal::Search {
+                    used_everything: flag,
+                    ..
+                } = &mut self.modal
+                {
+                    *flag = Some(used_everything);
+                }
+            }
             UiMessage::Search(ev) => {
                 if let ActiveModal::Search {
-                    hits, searching, ..
+                    hits,
+                    searching,
+                    scanned,
+                    matched,
+                    error,
+                    ..
                 } = &mut self.modal
                 {
                     match ev {
                         SearchEvent::Hit(h) => {
-                            if hits.len() < 200 {
-                                hits.push(h);
-                            }
+                            hits.push(h);
+                            *matched = hits.len();
                         }
-                        SearchEvent::Done { scanned, matched } => {
+                        SearchEvent::Done {
+                            scanned: sc,
+                            matched: mc,
+                        } => {
                             *searching = false;
-                            self.status_note = format!("Search done: {matched} / {scanned}");
+                            *scanned = sc;
+                            *matched = mc;
+                            self.status_note = format!("Search done: {mc} / {sc}");
                         }
                         SearchEvent::Error(e) => {
                             *searching = false;
+                            *error = Some(e.clone());
                             self.status_note = e;
                         }
                     }
@@ -349,6 +524,58 @@ impl RustCommanderWorkspace {
         }
     }
 
+    pub(crate) fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.modal = ActiveModal::None;
+        window.focus(&self.focus_handle, cx);
+    }
+
+    fn any_input_focused(&self, window: &Window, cx: &App) -> bool {
+        self.search_root_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+            || self
+                .search_name_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .search_content_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .modal_text_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .quick_filter_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .settings_ui_font_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .settings_list_font_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .settings_everything_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .settings_terminal_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+    }
+
     fn refresh_drives(&self) {
         let tx = self.msg_tx.clone();
         self.rt.spawn_blocking(move || {
@@ -356,7 +583,7 @@ impl RustCommanderWorkspace {
         });
     }
 
-    fn sync_watched_dirs(&mut self) {
+    pub(crate) fn sync_watched_dirs(&mut self) {
         let mut dirs = Vec::new();
         if let Some(p) = self.model.left.current_path().as_local() {
             dirs.push(p.to_path_buf());
@@ -371,7 +598,7 @@ impl RustCommanderWorkspace {
         }
     }
 
-    fn reload_pane(&mut self, pane: PaneId) {
+    pub(crate) fn reload_pane(&mut self, pane: PaneId) {
         let state = self.model.pane_mut(pane);
         state.is_loading = true;
         let expected_path = state.current_path().clone();
@@ -393,7 +620,7 @@ impl RustCommanderWorkspace {
         });
     }
 
-    fn navigate_pane(&mut self, pane: PaneId, target: VfsPath) {
+    pub(crate) fn navigate_pane(&mut self, pane: PaneId, target: VfsPath) {
         self.model.active = pane;
         let state = self.model.pane_mut(pane);
         state.tabs.navigate(target);
@@ -404,7 +631,7 @@ impl RustCommanderWorkspace {
         self.persist_state();
     }
 
-    fn navigate_up(&mut self, pane: PaneId) {
+    pub(crate) fn navigate_up(&mut self, pane: PaneId) {
         self.model.active = pane;
         if self
             .model
@@ -432,7 +659,7 @@ impl RustCommanderWorkspace {
         }
     }
 
-    fn persist_state(&self) {
+    pub(crate) fn persist_state(&self) {
         if !self.persist_enabled {
             return;
         }
@@ -447,7 +674,12 @@ impl RustCommanderWorkspace {
         let _ = atomic_write_toml(&self.paths.hotlist_file(), &self.hotlist);
     }
 
-    fn start_transfer(&mut self, kind: TransferKind, sources: Vec<PathBuf>, dst_dir: PathBuf) {
+    pub(crate) fn start_transfer(
+        &mut self,
+        kind: TransferKind,
+        sources: Vec<PathBuf>,
+        dst_dir: PathBuf,
+    ) {
         if sources.is_empty() {
             return;
         }
@@ -479,7 +711,7 @@ impl RustCommanderWorkspace {
             ctrl,
         ));
         let tx = self.msg_tx.clone();
-        self.rt.spawn_blocking(move || {
+        std::thread::spawn(move || {
             while let Ok(ev) = rx.recv() {
                 if tx.send(UiMessage::Transfer(ev)).is_err() {
                     break;
@@ -528,7 +760,7 @@ impl RustCommanderWorkspace {
         }
     }
 
-    fn copy_or_cut_clipboard(&mut self, op: ClipboardOp) {
+    pub(crate) fn copy_or_cut_clipboard(&mut self, op: ClipboardOp) {
         let paths = self.model.active_pane().effective_selection();
         if paths.is_empty() {
             return;
@@ -539,7 +771,7 @@ impl RustCommanderWorkspace {
         }
     }
 
-    fn paste_clipboard(&mut self) {
+    pub(crate) fn paste_clipboard(&mut self) {
         let Some(dst_dir) = self
             .model
             .active_pane()
@@ -572,7 +804,7 @@ impl RustCommanderWorkspace {
         self.start_transfer(kind, files.paths, dst_dir);
     }
 
-    fn delete_selected(&mut self, permanent: bool) {
+    pub(crate) fn delete_selected(&mut self, permanent: bool) {
         let paths = self.model.active_pane().effective_selection();
         if paths.is_empty() {
             return;
@@ -595,38 +827,329 @@ impl RustCommanderWorkspace {
         }
     }
 
-    fn open_rename_modal(&mut self, pane: PaneId, entry: &FileEntry) {
-        let range = rename_stem_range(&entry.name, entry.is_dir());
+    pub(crate) fn open_rename_modal(
+        &mut self,
+        pane: PaneId,
+        entry: &FileEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = entry.name.clone();
+        let range = rename_stem_range(&name, entry.is_dir());
+        self.modal_text_input.update(cx, |s, cx| {
+            s.set_value(name, window, cx);
+            s.set_selected_range(range.start..range.end, cx);
+            s.focus(window, cx);
+        });
         self.modal = ActiveModal::Rename {
             pane,
             target_path: entry.path.clone(),
             is_dir: entry.is_dir(),
-            text: entry.name.clone(),
-            selected_range: Some((range.start, range.end)),
+            stem_selected: true,
         };
     }
 
-    fn open_new_item_modal(&mut self, pane: PaneId, is_dir: bool) {
-        self.modal = ActiveModal::NewItem {
-            pane,
-            is_dir,
-            text: String::new(),
-        };
+    pub(crate) fn open_new_item_modal(
+        &mut self,
+        pane: PaneId,
+        is_dir: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.modal_text_input.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.focus(window, cx);
+        });
+        self.modal = ActiveModal::NewItem { pane, is_dir };
     }
 
-    fn open_address_bar(&mut self, pane: PaneId) {
+    pub(crate) fn open_address_bar(
+        &mut self,
+        pane: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let text = self.model.pane(pane).current_path().display_path();
-        self.modal = ActiveModal::AddressBar { pane, text };
+        self.modal_text_input.update(cx, |s, cx| {
+            s.set_value(text, window, cx);
+            s.select_all(window, cx);
+            s.focus(window, cx);
+        });
+        self.modal = ActiveModal::AddressBar { pane };
     }
 
-    fn open_global_search(&mut self) {
+    pub(crate) fn open_tab_alias_modal(
+        &mut self,
+        pane: PaneId,
+        tab_index: usize,
+        alias: String,
+        color: TabColor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.modal_text_input.update(cx, |s, cx| {
+            s.set_value(alias, window, cx);
+            s.select_all(window, cx);
+            s.focus(window, cx);
+        });
+        self.modal = ActiveModal::TabAlias {
+            pane,
+            tab_index,
+            color,
+        };
+    }
+
+    pub(crate) fn open_settings_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ui_f = self.config.ui_font_family.clone();
+        let list_f = self.config.list_font_family.clone();
+        let ev_inst = self.config.everything_instance.clone().unwrap_or_default();
+        let term = self.config.custom_terminal.clone().unwrap_or_default();
+        self.settings_ui_font_input
+            .update(cx, |s, cx| s.set_value(ui_f, window, cx));
+        self.settings_list_font_input
+            .update(cx, |s, cx| s.set_value(list_f, window, cx));
+        self.settings_everything_input
+            .update(cx, |s, cx| s.set_value(ev_inst, window, cx));
+        self.settings_terminal_input
+            .update(cx, |s, cx| s.set_value(term, window, cx));
+        self.modal = ActiveModal::Settings { active_tab: 0 };
+    }
+
+    pub(crate) fn open_global_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let root_str = self
+            .model
+            .active_pane()
+            .current_path()
+            .as_local()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.search_root_input
+            .update(cx, |s, cx| s.set_value(root_str, window, cx));
+        self.search_name_input
+            .update(cx, |s, cx| s.focus(window, cx));
         self.modal = ActiveModal::Search {
-            query: String::new(),
-            content_query: String::new(),
-            active_field: 0,
             hits: Vec::new(),
             searching: false,
+            scanned: 0,
+            matched: 0,
+            case_sensitive: false,
+            use_regex: false,
+            include_subdirs: true,
+            used_everything: None,
+            error: None,
         };
+    }
+
+    pub(crate) fn start_search_from_inputs(&mut self, cx: &mut Context<Self>) {
+        let root_raw = self.search_root_input.read(cx).value().trim().to_string();
+        let name_query = self.search_name_input.read(cx).value().to_string();
+        let content_query = self.search_content_input.read(cx).value().to_string();
+        let (case_sensitive, use_regex, include_subdirs) = match &self.modal {
+            ActiveModal::Search {
+                case_sensitive,
+                use_regex,
+                include_subdirs,
+                ..
+            } => (*case_sensitive, *use_regex, *include_subdirs),
+            _ => (false, false, true),
+        };
+        if let Some(prev) = self.search_cancel.take() {
+            prev.store(true, Ordering::Relaxed);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.search_cancel = Some(cancel.clone());
+
+        let root = if root_raw.is_empty() {
+            self.model
+                .active_pane()
+                .current_path()
+                .as_local()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/"))
+        } else {
+            PathBuf::from(root_raw)
+        };
+
+        let everything_instance = self.config.everything_instance.clone();
+        let tx = self.msg_tx.clone();
+        let q = SearchQuery {
+            root,
+            name_pattern: name_query.clone(),
+            content_pattern: if content_query.trim().is_empty() {
+                None
+            } else {
+                Some(content_query)
+            },
+            use_regex,
+            case_sensitive,
+            include_subdirs,
+            max_results: 3_000,
+        };
+
+        self.modal = ActiveModal::Search {
+            hits: Vec::new(),
+            searching: true,
+            scanned: 0,
+            matched: 0,
+            case_sensitive,
+            use_regex,
+            include_subdirs,
+            used_everything: None,
+            error: None,
+        };
+
+        std::thread::spawn(move || {
+            let can_use_everything = q.content_pattern.is_none()
+                && !q.use_regex
+                && !name_query.trim().is_empty()
+                && !name_query.contains('*')
+                && !name_query.contains('?');
+            if can_use_everything {
+                if let Some(found) = EverythingClient::probe_and_search(
+                    &name_query,
+                    everything_instance.as_deref(),
+                    3_000,
+                ) {
+                    let _ = tx.send(UiMessage::SearchEngineInfo {
+                        used_everything: true,
+                    });
+                    let count = found.len();
+                    for p in found {
+                        if cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if let Ok(entry) = LocalFs::stat_sync(&p) {
+                            let _ = tx.send(UiMessage::Search(SearchEvent::Hit(SearchHit {
+                                entry,
+                                matched_line: None,
+                                matched_preview: None,
+                            })));
+                        }
+                    }
+                    let _ = tx.send(UiMessage::Search(SearchEvent::Done {
+                        scanned: count,
+                        matched: count,
+                    }));
+                    return;
+                }
+            }
+            let _ = tx.send(UiMessage::SearchEngineInfo {
+                used_everything: false,
+            });
+            let rx = BuiltinSearchEngine::spawn(q, cancel);
+            while let Ok(ev) = rx.recv() {
+                if tx.send(UiMessage::Search(ev)).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    pub(crate) fn stop_search(&mut self) {
+        if let Some(cancel) = self.search_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        if let ActiveModal::Search { searching, .. } = &mut self.modal {
+            *searching = false;
+        }
+    }
+
+    pub(crate) fn feed_search_to_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let ActiveModal::Search { hits, .. } = &self.modal {
+            let query = self.search_name_input.read(cx).value().to_string();
+            let id = format!("search-{}", uuid::Uuid::new_v4());
+            let title = if query.is_empty() {
+                "Results".into()
+            } else {
+                format!("Search: {query}")
+            };
+            let entries = hits_to_virtual_entries(hits.clone());
+            self.virtual_lists.insert(&id, entries);
+            self.close_modal(window, cx);
+            self.navigate_pane(self.model.active, VfsPath::VirtualList { id, title });
+        }
+    }
+
+    pub(crate) fn submit_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let value = self.modal_text_input.read(cx).value().trim().to_string();
+        let modal = std::mem::replace(&mut self.modal, ActiveModal::None);
+        match modal {
+            ActiveModal::Rename {
+                pane, target_path, ..
+            } => {
+                if !value.is_empty() {
+                    if let Some(parent) = target_path.parent() {
+                        match std::fs::rename(&target_path, parent.join(&value)) {
+                            Ok(()) => {
+                                self.model.pane_mut(pane).pending_cursor_name = Some(value);
+                                self.reload_pane(pane);
+                            }
+                            Err(e) => self.status_note = e.to_string(),
+                        }
+                    }
+                }
+                window.focus(&self.focus_handle, cx);
+            }
+            ActiveModal::NewItem { pane, is_dir } => {
+                if !value.is_empty() {
+                    if let Some(base) = self.model.pane(pane).current_path().as_local() {
+                        let target = base.join(&value);
+                        let res = if is_dir {
+                            std::fs::create_dir(&target)
+                        } else {
+                            std::fs::OpenOptions::new()
+                                .write(true)
+                                .create_new(true)
+                                .open(&target)
+                                .map(|_| ())
+                        };
+                        match res {
+                            Ok(()) => {
+                                self.model.pane_mut(pane).pending_cursor_name = Some(value);
+                                self.reload_pane(pane);
+                            }
+                            Err(e) => self.status_note = e.to_string(),
+                        }
+                    }
+                }
+                window.focus(&self.focus_handle, cx);
+            }
+            ActiveModal::AddressBar { pane } => {
+                if !value.is_empty() {
+                    let p = PathBuf::from(&value);
+                    if p.exists() {
+                        self.navigate_pane(pane, VfsPath::Local(p));
+                    } else {
+                        self.status_note = format!("Path not found: {value}");
+                    }
+                }
+                window.focus(&self.focus_handle, cx);
+            }
+            ActiveModal::TabAlias {
+                pane,
+                tab_index,
+                color,
+            } => {
+                if let Some(tab_id) = self
+                    .model
+                    .pane(pane)
+                    .tabs
+                    .tabs()
+                    .get(tab_index)
+                    .map(|t| t.id)
+                {
+                    if let Some(tab) = self.model.pane_mut(pane).tabs.tab_by_id_mut(tab_id) {
+                        tab.alias = if value.is_empty() { None } else { Some(value) };
+                        tab.color = color;
+                    }
+                    self.persist_state();
+                }
+                window.focus(&self.focus_handle, cx);
+            }
+            other => {
+                self.modal = other;
+            }
+        }
     }
 
     fn open_cursor_entry(&mut self, pane: PaneId) {
@@ -645,309 +1168,6 @@ impl RustCommanderWorkspace {
             let size = calculate_folder_size(path.clone(), Arc::new(AtomicBool::new(false))).await;
             let _ = tx.send(UiMessage::FolderSizeReady { pane, path, size });
         });
-    }
-
-    fn submit_modal(&mut self) {
-        let modal = std::mem::replace(&mut self.modal, ActiveModal::None);
-        match modal {
-            ActiveModal::Rename {
-                pane,
-                target_path,
-                text,
-                ..
-            } => {
-                let trimmed = text.trim();
-                if !trimmed.is_empty() {
-                    if let Some(parent) = target_path.parent() {
-                        let new_path = parent.join(trimmed);
-                        match std::fs::rename(&target_path, &new_path) {
-                            Ok(()) => {
-                                self.model.pane_mut(pane).pending_cursor_name =
-                                    Some(trimmed.to_string());
-                                self.reload_pane(pane);
-                            }
-                            Err(e) => self.status_note = e.to_string(),
-                        }
-                    }
-                }
-            }
-            ActiveModal::NewItem { pane, is_dir, text } => {
-                let trimmed = text.trim();
-                if !trimmed.is_empty() {
-                    if let Some(base) = self.model.pane(pane).current_path().as_local() {
-                        let target = base.join(trimmed);
-                        let res = if is_dir {
-                            std::fs::create_dir(&target)
-                        } else {
-                            std::fs::OpenOptions::new()
-                                .write(true)
-                                .create_new(true)
-                                .open(&target)
-                                .map(|_| ())
-                        };
-                        match res {
-                            Ok(()) => {
-                                self.model.pane_mut(pane).pending_cursor_name =
-                                    Some(trimmed.to_string());
-                                self.reload_pane(pane);
-                            }
-                            Err(e) => self.status_note = e.to_string(),
-                        }
-                    }
-                }
-            }
-            ActiveModal::AddressBar { pane, text } => {
-                let trimmed = text.trim();
-                if !trimmed.is_empty() {
-                    let p = PathBuf::from(trimmed);
-                    if p.exists() {
-                        self.navigate_pane(pane, VfsPath::Local(p));
-                    } else {
-                        self.status_note = format!("Path not found: {trimmed}");
-                    }
-                }
-            }
-            ActiveModal::TabAlias {
-                pane,
-                tab_index,
-                text,
-                color,
-            } => {
-                if let Some(tab_id) = self
-                    .model
-                    .pane(pane)
-                    .tabs
-                    .tabs()
-                    .get(tab_index)
-                    .map(|t| t.id)
-                {
-                    if let Some(tab) = self.model.pane_mut(pane).tabs.tab_by_id_mut(tab_id) {
-                        let trimmed = text.trim();
-                        tab.alias = if trimmed.is_empty() {
-                            None
-                        } else {
-                            Some(trimmed.to_string())
-                        };
-                        tab.color = color;
-                    }
-                    self.persist_state();
-                }
-            }
-            ActiveModal::Search {
-                query,
-                content_query,
-                ..
-            } => {
-                self.run_global_search(query, content_query);
-            }
-            other => {
-                self.modal = other;
-            }
-        }
-    }
-
-    fn handle_modal_key(&mut self, ev: &gpui::KeyDownEvent, cx: &mut Context<Self>) -> bool {
-        if matches!(self.modal, ActiveModal::None) {
-            return false;
-        }
-        let key = ev.keystroke.key.as_str();
-        let m = &ev.keystroke.modifiers;
-
-        if key == "escape" {
-            self.modal = ActiveModal::None;
-            return true;
-        }
-        if key == "enter" {
-            self.submit_modal();
-            return true;
-        }
-
-        // Special F2 toggle inside Rename modal: stem <-> full filename selection.
-        if key == "f2" {
-            if let ActiveModal::Rename {
-                is_dir,
-                text,
-                selected_range,
-                ..
-            } = &mut self.modal
-            {
-                let stem = rename_stem_range(text, *is_dir);
-                *selected_range = if *selected_range == Some((stem.start, stem.end)) {
-                    Some((0, text.len()))
-                } else {
-                    Some((stem.start, stem.end))
-                };
-                return true;
-            }
-        }
-
-        if key == "tab" {
-            if let ActiveModal::Search { active_field, .. } = &mut self.modal {
-                *active_field = 1 - *active_field;
-                return true;
-            }
-        }
-
-        let paste_text = if m.control && key == "v" {
-            cx.read_from_clipboard().and_then(|item| item.text())
-        } else {
-            None
-        };
-
-        let edit_text = |text: &mut String, sel: &mut Option<(usize, usize)>| {
-            if let Some(p) = &paste_text {
-                if let Some((a, b)) = sel.take() {
-                    if a <= b && b <= text.len() {
-                        text.replace_range(a..b, p);
-                    } else {
-                        text.push_str(p);
-                    }
-                } else {
-                    text.push_str(p);
-                }
-            } else if key == "backspace" {
-                if let Some((a, b)) = sel.take() {
-                    if a <= b && b <= text.len() {
-                        text.replace_range(a..b, "");
-                    }
-                } else {
-                    text.pop();
-                }
-            } else if !m.control && !m.alt {
-                let inserted = ev.keystroke.key_char.as_deref().or_else(|| {
-                    if key.len() == 1 {
-                        Some(key)
-                    } else {
-                        None
-                    }
-                });
-                if let Some(ch) = inserted {
-                    if let Some((a, b)) = sel.take() {
-                        if a <= b && b <= text.len() {
-                            text.replace_range(a..b, ch);
-                            return;
-                        }
-                    }
-                    text.push_str(ch);
-                }
-            }
-        };
-
-        match &mut self.modal {
-            ActiveModal::Rename {
-                text,
-                selected_range,
-                ..
-            } => {
-                edit_text(text, selected_range);
-                true
-            }
-            ActiveModal::NewItem { text, .. }
-            | ActiveModal::AddressBar { text, .. }
-            | ActiveModal::TabAlias { text, .. } => {
-                let mut none = None;
-                edit_text(text, &mut none);
-                true
-            }
-            ActiveModal::Search {
-                query,
-                content_query,
-                active_field,
-                ..
-            } => {
-                let mut none = None;
-                if *active_field == 0 {
-                    edit_text(query, &mut none);
-                } else {
-                    edit_text(content_query, &mut none);
-                }
-                true
-            }
-            _ => false,
-        }
-    }
-
-    fn run_global_search(&mut self, name_query: String, content_query: String) {
-        if let Some(prev) = self.search_cancel.take() {
-            prev.store(true, Ordering::Relaxed);
-        }
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.search_cancel = Some(cancel.clone());
-        let root = self
-            .model
-            .active_pane()
-            .current_path()
-            .as_local()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/"));
-
-        let everything_instance = self.config.everything_instance.clone();
-        let tx = self.msg_tx.clone();
-        let q = SearchQuery {
-            root,
-            name_pattern: name_query.clone(),
-            content_pattern: if content_query.trim().is_empty() {
-                None
-            } else {
-                Some(content_query.clone())
-            },
-            use_regex: false,
-            case_sensitive: false,
-            max_results: 2_000,
-        };
-        self.modal = ActiveModal::Search {
-            query: name_query.clone(),
-            content_query,
-            active_field: 0,
-            hits: Vec::new(),
-            searching: true,
-        };
-
-        self.rt.spawn_blocking(move || {
-            if q.content_pattern.is_none() && !name_query.trim().is_empty() {
-                if let Some(found) = EverythingClient::probe_and_search(
-                    &name_query,
-                    everything_instance.as_deref(),
-                    2_000,
-                ) {
-                    let count = found.len();
-                    for p in found.into_iter().take(200) {
-                        if let Ok(entry) = LocalFs::stat_sync(&p) {
-                            let _ = tx.send(UiMessage::Search(SearchEvent::Hit(SearchHit {
-                                entry,
-                                matched_line: None,
-                            })));
-                        }
-                    }
-                    let _ = tx.send(UiMessage::Search(SearchEvent::Done {
-                        scanned: count,
-                        matched: count,
-                    }));
-                    return;
-                }
-            }
-            let rx = BuiltinSearchEngine::spawn(q, cancel);
-            while let Ok(ev) = rx.recv() {
-                if tx.send(UiMessage::Search(ev)).is_err() {
-                    break;
-                }
-            }
-        });
-    }
-
-    fn feed_search_to_panel(&mut self) {
-        if let ActiveModal::Search { query, hits, .. } = &self.modal {
-            let id = format!("search-{}", uuid::Uuid::new_v4());
-            let title = if query.is_empty() {
-                "Results".into()
-            } else {
-                format!("Search: {query}")
-            };
-            let entries = hits_to_virtual_entries(hits.clone());
-            self.virtual_lists.insert(&id, entries);
-            self.modal = ActiveModal::None;
-            self.navigate_pane(self.model.active, VfsPath::VirtualList { id, title });
-        }
     }
 
     fn handle_empty_space_mouse_down(
@@ -991,23 +1211,24 @@ impl RustCommanderWorkspace {
 
     fn render_sidebar(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let locale = self.config.locale;
+        let ui_fs = self.config.ui_font_size;
         let drives = self.drives.clone();
         let hotlist = self.hotlist.items.clone();
 
         div()
             .flex()
             .flex_col()
-            .w(px(180.0))
+            .w(px(184.0))
             .h_full()
             .p(px(6.0))
-            .gap(px(4.0))
+            .gap(px(3.0))
             .bg(pal.bg_header)
             .border_r_1()
             .border_color(pal.border)
             .overflow_hidden()
             .child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(ui_fs - 1.0))
                     .text_color(pal.text_muted)
                     .px(px(4.0))
                     .child(t(locale, TextKey::DrivesSection)),
@@ -1016,13 +1237,22 @@ impl RustCommanderWorkspace {
                 let p = d.path.clone();
                 div()
                     .id(SharedString::from(format!("sb-drv-{i}")))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
                     .px(px(6.0))
                     .py(px(3.0))
                     .rounded(px(3.0))
                     .hover(|s| s.bg(pal.bg_row_hover))
                     .cursor_pointer()
-                    .text_size(px(12.0))
+                    .text_size(px(ui_fs))
                     .text_color(pal.text_primary)
+                    .child(
+                        Icon::new(IconName::HardDrive)
+                            .size(px(ui_fs))
+                            .text_color(pal.text_secondary),
+                    )
                     .child(SharedString::from(d.label))
                     .on_mouse_down(
                         MouseButton::Left,
@@ -1035,7 +1265,7 @@ impl RustCommanderWorkspace {
             .child(
                 div()
                     .mt(px(8.0))
-                    .text_size(px(11.0))
+                    .text_size(px(ui_fs - 1.0))
                     .text_color(pal.text_muted)
                     .px(px(4.0))
                     .child(t(locale, TextKey::HotlistSection)),
@@ -1044,13 +1274,22 @@ impl RustCommanderWorkspace {
                 let p = item.path.clone();
                 div()
                     .id(SharedString::from(format!("sb-hl-{i}")))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
                     .px(px(6.0))
                     .py(px(3.0))
                     .rounded(px(3.0))
                     .hover(|s| s.bg(pal.bg_row_hover))
                     .cursor_pointer()
-                    .text_size(px(12.0))
+                    .text_size(px(ui_fs))
                     .text_color(pal.text_primary)
+                    .child(
+                        Icon::new(IconName::Folder)
+                            .size(px(ui_fs))
+                            .text_color(pal.folder_icon),
+                    )
                     .child(SharedString::from(item.title))
                     .on_mouse_down(
                         MouseButton::Left,
@@ -1073,6 +1312,10 @@ impl RustCommanderWorkspace {
         let hit_mode = self.config.hit_test_mode;
         let ext_mode = self.config.ext_column_mode;
         let row_h = self.config.row_height;
+        let ui_fs = self.config.ui_font_size;
+        let list_fs = self.config.list_font_size;
+        let list_font = SharedString::from(self.config.list_font_family.clone());
+        let icon_sz = (list_fs + 2.0).min(row_h - 4.0).max(12.0);
 
         let state = self.model.pane(pane);
         let tabs_snapshot = state.tabs.tabs().to_vec();
@@ -1093,7 +1336,7 @@ impl RustCommanderWorkspace {
             .flex_row()
             .items_center()
             .w_full()
-            .h(px(28.0))
+            .h(px((ui_fs + 16.0).max(28.0)))
             .bg(pal.bg_tab_inactive)
             .border_b_1()
             .border_color(pal.border)
@@ -1103,7 +1346,8 @@ impl RustCommanderWorkspace {
             let is_cur = idx == active_tab_idx;
             let tab_id = tab.id;
             let drop_dir = tab.current_path.as_local().map(PathBuf::from);
-            let title = format!("{}{}", tab_lock_badge(tab.lock_mode), tab.display_title());
+            let title = tab.display_title();
+            let lock_mode = tab.lock_mode;
             let dot_color = tab_color_hsla(tab.color);
 
             let mut item = div()
@@ -1121,7 +1365,7 @@ impl RustCommanderWorkspace {
                 })
                 .border_r_1()
                 .border_color(pal.border)
-                .text_size(px(12.0))
+                .text_size(px(ui_fs))
                 .text_color(if is_cur {
                     pal.text_primary
                 } else {
@@ -1173,6 +1417,28 @@ impl RustCommanderWorkspace {
             if let Some(c) = dot_color {
                 item = item.child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(c));
             }
+            if lock_mode.is_locked() {
+                let lock_color = if lock_mode == TabLockMode::Locked {
+                    pal.warning
+                } else {
+                    pal.accent
+                };
+                item = item.child(
+                    Icon::new(IconName::Lock)
+                        .size(px((ui_fs - 1.0).max(10.0)))
+                        .text_color(lock_color),
+                );
+                if lock_mode == TabLockMode::LockedAllowDirChange {
+                    item = item.child(
+                        div()
+                            .text_size(px(ui_fs - 2.0))
+                            .text_color(pal.accent)
+                            .child("*"),
+                    );
+                }
+            } else {
+                let _ = tab_lock_badge(lock_mode);
+            }
             item = item.child(SharedString::from(title));
             tab_bar = tab_bar.child(item);
         }
@@ -1198,14 +1464,14 @@ impl RustCommanderWorkspace {
                 ),
         );
 
-        // Breadcrumb bar (+ clickable trailing space to open editable address bar)
+        // Breadcrumb bar
         let mut bread = div()
             .flex()
             .flex_row()
             .items_center()
             .gap(px(2.0))
             .w_full()
-            .h(px(26.0))
+            .h(px((ui_fs + 14.0).max(26.0)))
             .px(px(6.0))
             .bg(if is_active {
                 pal.bg_header_active
@@ -1222,7 +1488,7 @@ impl RustCommanderWorkspace {
             if i > 0 {
                 bread = bread.child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(px(ui_fs - 1.0))
                         .text_color(pal.text_muted)
                         .child(">"),
                 );
@@ -1232,7 +1498,7 @@ impl RustCommanderWorkspace {
                     .id(SharedString::from(format!("bc-{pane:?}-{i}")))
                     .px(px(4.0))
                     .rounded(px(3.0))
-                    .text_size(px(12.0))
+                    .text_size(px(ui_fs))
                     .text_color(pal.text_primary)
                     .hover(|s| s.bg(pal.bg_button_hover))
                     .cursor_pointer()
@@ -1268,8 +1534,8 @@ impl RustCommanderWorkspace {
                 .cursor_text()
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, _ev, _w, cx| {
-                        this.open_address_bar(pane);
+                    cx.listener(move |this, _ev, window, cx| {
+                        this.open_address_bar(pane, window, cx);
                         cx.notify();
                     }),
                 ),
@@ -1281,12 +1547,13 @@ impl RustCommanderWorkspace {
             .flex_row()
             .items_center()
             .w_full()
-            .h(px(24.0))
+            .h(px((list_fs + 11.0).max(24.0)))
             .px(px(8.0))
+            .font_family(list_font.clone())
             .bg(pal.bg_header)
             .border_b_1()
             .border_color(pal.border)
-            .text_size(px(11.0))
+            .text_size(px((list_fs - 1.5).max(10.0)))
             .text_color(pal.text_secondary)
             .child(
                 div()
@@ -1321,7 +1588,7 @@ impl RustCommanderWorkspace {
             .child(
                 div()
                     .id(SharedString::from(format!("hdr-size-{pane:?}")))
-                    .w(px(84.0))
+                    .w(px(86.0))
                     .text_right()
                     .cursor_pointer()
                     .on_mouse_down(
@@ -1336,7 +1603,7 @@ impl RustCommanderWorkspace {
             .child(
                 div()
                     .id(SharedString::from(format!("hdr-mod-{pane:?}")))
-                    .w(px(124.0))
+                    .w(px(126.0))
                     .pl(px(8.0))
                     .cursor_pointer()
                     .on_mouse_down(
@@ -1355,6 +1622,7 @@ impl RustCommanderWorkspace {
         let list_sizes = folder_sizes;
         let pane_drop_dir = cur_vfs.as_local().map(PathBuf::from);
         let entity = cx.entity().clone();
+        let row_font = list_font;
 
         let list = uniform_list(
             SharedString::from(format!("list-{pane:?}")),
@@ -1375,11 +1643,13 @@ impl RustCommanderWorkspace {
                                 .flex()
                                 .flex_row()
                                 .items_center()
+                                .gap(px(6.0))
                                 .w_full()
                                 .h(px(row_h))
                                 .px(px(8.0))
+                                .font_family(row_font.clone())
                                 .bg(bg)
-                                .text_size(px(13.0))
+                                .text_size(px(list_fs))
                                 .text_color(pal.text_secondary)
                                 .hover(|s| s.bg(pal.bg_row_hover))
                                 .on_mouse_down(MouseButton::Left, move |ev, _w, cx| {
@@ -1406,7 +1676,12 @@ impl RustCommanderWorkspace {
                                         cx.notify();
                                     });
                                 })
-                                .child("[..]")
+                                .child(
+                                    Icon::new(IconName::ArrowUp)
+                                        .size(px(icon_sz - 1.0))
+                                        .text_color(pal.text_muted),
+                                )
+                                .child("..")
                                 .into_any_element(),
                         );
                         continue;
@@ -1422,7 +1697,12 @@ impl RustCommanderWorkspace {
                     } else {
                         bg
                     };
-                    let icon = if entry.is_dir() { "[D]" } else { "   " };
+                    let icon_name = entry_icon_name(entry);
+                    let icon_color = if entry.is_dir() {
+                        pal.folder_icon
+                    } else {
+                        pal.file_icon
+                    };
                     let display_name =
                         if ext_mode == ExtensionColumnMode::Separate && !entry.is_dir() {
                             entry.stem.clone()
@@ -1464,7 +1744,7 @@ impl RustCommanderWorkspace {
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(4.0))
+                        .gap(px(6.0))
                         .cursor_pointer()
                         .on_mouse_down(MouseButton::Left, move |ev, _w, cx| {
                             let path_c = path_click.clone();
@@ -1509,20 +1789,17 @@ impl RustCommanderWorkspace {
                             cx.new(|_| payload.clone())
                         })
                         .child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(if is_dir { pal.warning } else { pal.text_muted })
-                                .child(icon),
+                            Icon::new(icon_name)
+                                .size(px(icon_sz))
+                                .text_color(icon_color),
                         )
                         .child(
                             div()
-                                .text_size(px(13.0))
+                                .text_size(px(list_fs))
                                 .text_color(pal.text_primary)
                                 .child(SharedString::from(display_name)),
                         );
 
-                    // DOpus/XYplorer NameOnly mode: do NOT consume trailing clicks so they
-                    // bubble to `list_area` where double-clicking anywhere navigates up.
                     let trailing_zone = div()
                         .id(SharedString::from(format!("tr-{pane:?}-{idx}")))
                         .flex_1()
@@ -1537,6 +1814,7 @@ impl RustCommanderWorkspace {
                             .w_full()
                             .h(px(row_h))
                             .px(px(8.0))
+                            .font_family(row_font.clone())
                             .bg(row_bg)
                             .hover(|s| s.bg(pal.bg_row_hover))
                             .when(hit_mode == HitTestMode::FullRow, |d| {
@@ -1625,24 +1903,24 @@ impl RustCommanderWorkspace {
                                 d.child(
                                     div()
                                         .w(px(64.0))
-                                        .text_size(px(12.0))
+                                        .text_size(px((list_fs - 1.0).max(10.0)))
                                         .text_color(pal.text_secondary)
                                         .child(SharedString::from(entry.extension.clone())),
                                 )
                             })
                             .child(
                                 div()
-                                    .w(px(84.0))
+                                    .w(px(86.0))
                                     .text_right()
-                                    .text_size(px(12.0))
+                                    .text_size(px((list_fs - 1.0).max(10.0)))
                                     .text_color(pal.text_secondary)
                                     .child(SharedString::from(size_str)),
                             )
                             .child(
                                 div()
-                                    .w(px(124.0))
+                                    .w(px(126.0))
                                     .pl(px(8.0))
-                                    .text_size(px(11.0))
+                                    .text_size(px((list_fs - 1.5).max(10.0)))
                                     .text_color(pal.text_muted)
                                     .child(SharedString::from(mod_str)),
                             )
@@ -1677,6 +1955,9 @@ impl RustCommanderWorkspace {
             )
             .child(list)
             .child(overscroll);
+
+        let show_qf = is_active && self.quick_filter_visible;
+        let qf_input = self.quick_filter_input.clone();
 
         div()
             .flex()
@@ -1728,12 +2009,23 @@ impl RustCommanderWorkspace {
                         .px(px(8.0))
                         .py(px(3.0))
                         .bg(pal.danger)
-                        .text_size(px(11.0))
+                        .text_size(px(ui_fs - 1.0))
                         .text_color(pal.text_primary)
                         .child(SharedString::from(err)),
                 )
             })
-            .when(!filter_text.is_empty() || loading, |d| {
+            .when(show_qf, |d| {
+                d.child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(4.0))
+                        .bg(pal.bg_header)
+                        .border_t_1()
+                        .border_color(pal.border)
+                        .child(Input::new(&qf_input).cleanable(true)),
+                )
+            })
+            .when(!show_qf && (!filter_text.is_empty() || loading), |d| {
                 let text = if loading {
                     "Loading...".to_string()
                 } else {
@@ -1744,1005 +2036,18 @@ impl RustCommanderWorkspace {
                         .px(px(8.0))
                         .py(px(2.0))
                         .bg(pal.bg_header)
-                        .text_size(px(11.0))
+                        .text_size(px(ui_fs - 1.0))
                         .text_color(pal.accent)
                         .child(SharedString::from(text)),
                 )
             })
     }
-
-    fn render_modal(
-        &mut self,
-        window: &Window,
-        pal: Palette,
-        cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement> {
-        let locale = self.config.locale;
-        match self.modal.clone() {
-            ActiveModal::None => None,
-            ActiveModal::Conflict {
-                info,
-                respond,
-                apply_to_all,
-            } => {
-                let make_btn =
-                    |label: &'static str, choice: ConflictChoice, cx: &mut Context<Self>| {
-                        let r = respond.clone();
-                        div()
-                            .id(SharedString::from(format!("cf-{choice:?}")))
-                            .px(px(10.0))
-                            .py(px(4.0))
-                            .rounded(px(4.0))
-                            .bg(pal.bg_button)
-                            .hover(|s| s.bg(pal.bg_button_hover))
-                            .cursor_pointer()
-                            .text_size(px(12.0))
-                            .text_color(pal.text_primary)
-                            .child(label)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _ev, _w, cx| {
-                                    let _ = r.send(ConflictDecision {
-                                        choice,
-                                        apply_to_all,
-                                    });
-                                    this.modal = ActiveModal::None;
-                                    cx.notify();
-                                }),
-                            )
-                    };
-                Some(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(gpui::hsla(0.0, 0.0, 0.0, 0.5))
-                        .child(
-                            div()
-                                .w(px(500.0))
-                                .p(px(16.0))
-                                .rounded(px(8.0))
-                                .bg(pal.bg_panel)
-                                .border_1()
-                                .border_color(pal.border_active)
-                                .flex()
-                                .flex_col()
-                                .gap(px(10.0))
-                                .child(
-                                    div()
-                                        .text_size(px(14.0))
-                                        .text_color(pal.text_primary)
-                                        .child(t(locale, TextKey::ConflictTitle)),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .text_color(pal.text_secondary)
-                                        .child(SharedString::from(format!(
-                                            "{} ({}, {})\n-> {} ({}, {})",
-                                            info.source.display(),
-                                            format_size(info.src_size),
-                                            format_modified(info.src_modified),
-                                            info.destination.display(),
-                                            format_size(info.dst_size),
-                                            format_modified(info.dst_modified),
-                                        ))),
-                                )
-                                .child(
-                                    div()
-                                        .id("cf-all")
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .cursor_pointer()
-                                        .text_size(px(12.0))
-                                        .text_color(pal.text_primary)
-                                        .child(if apply_to_all { "[x]" } else { "[ ]" })
-                                        .child(t(locale, TextKey::ApplyToAll))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _ev, _w, cx| {
-                                                if let ActiveModal::Conflict {
-                                                    apply_to_all, ..
-                                                } = &mut this.modal
-                                                {
-                                                    *apply_to_all = !*apply_to_all;
-                                                }
-                                                cx.notify();
-                                            }),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .gap(px(6.0))
-                                        .child(make_btn(
-                                            t(locale, TextKey::Overwrite),
-                                            ConflictChoice::Overwrite,
-                                            cx,
-                                        ))
-                                        .child(make_btn(
-                                            t(locale, TextKey::Skip),
-                                            ConflictChoice::Skip,
-                                            cx,
-                                        ))
-                                        .child(make_btn(
-                                            t(locale, TextKey::AutoRename),
-                                            ConflictChoice::AutoRename,
-                                            cx,
-                                        ))
-                                        .child(make_btn(
-                                            t(locale, TextKey::OverwriteIfNewer),
-                                            ConflictChoice::OverwriteIfNewer,
-                                            cx,
-                                        ))
-                                        .child(make_btn(
-                                            t(locale, TextKey::Cancel),
-                                            ConflictChoice::Cancel,
-                                            cx,
-                                        )),
-                                ),
-                        ),
-                )
-            }
-            ActiveModal::Rename { text, .. }
-            | ActiveModal::NewItem { text, .. }
-            | ActiveModal::AddressBar { text, .. } => {
-                let title_key = match &self.modal {
-                    ActiveModal::Rename { .. } => TextKey::RenameTitle,
-                    ActiveModal::NewItem { is_dir: true, .. } => TextKey::NewFolderTitle,
-                    ActiveModal::NewItem { is_dir: false, .. } => TextKey::NewFileTitle,
-                    _ => TextKey::AddressBarTitle,
-                };
-                Some(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(gpui::hsla(0.0, 0.0, 0.0, 0.45))
-                        .child(
-                            div()
-                                .w(px(460.0))
-                                .p(px(14.0))
-                                .rounded(px(8.0))
-                                .bg(pal.bg_panel)
-                                .border_1()
-                                .border_color(pal.border_active)
-                                .flex()
-                                .flex_col()
-                                .gap(px(10.0))
-                                .child(
-                                    div()
-                                        .text_size(px(13.0))
-                                        .text_color(pal.text_primary)
-                                        .child(t(locale, title_key)),
-                                )
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .px(px(8.0))
-                                        .py(px(6.0))
-                                        .rounded(px(4.0))
-                                        .bg(pal.bg_header)
-                                        .border_1()
-                                        .border_color(pal.accent)
-                                        .text_size(px(13.0))
-                                        .text_color(pal.text_primary)
-                                        .child(SharedString::from(format!("{text}|"))),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .gap(px(8.0))
-                                        .child(
-                                            div()
-                                                .id("mdl-ok")
-                                                .px(px(12.0))
-                                                .py(px(4.0))
-                                                .rounded(px(4.0))
-                                                .bg(pal.accent)
-                                                .cursor_pointer()
-                                                .text_size(px(12.0))
-                                                .text_color(pal.text_primary)
-                                                .child(t(locale, TextKey::Confirm))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _ev, _w, cx| {
-                                                        this.submit_modal();
-                                                        cx.notify();
-                                                    }),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("mdl-cancel")
-                                                .px(px(12.0))
-                                                .py(px(4.0))
-                                                .cursor_pointer()
-                                                .text_size(px(12.0))
-                                                .text_color(pal.text_secondary)
-                                                .child(t(locale, TextKey::Cancel))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _ev, _w, cx| {
-                                                        this.modal = ActiveModal::None;
-                                                        cx.notify();
-                                                    }),
-                                                ),
-                                        ),
-                                ),
-                        ),
-                )
-            }
-            ActiveModal::TabAlias { text, color, .. } => {
-                let colors = [
-                    TabColor::None,
-                    TabColor::Blue,
-                    TabColor::Green,
-                    TabColor::Amber,
-                    TabColor::Red,
-                    TabColor::Purple,
-                    TabColor::Teal,
-                ];
-                Some(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(gpui::hsla(0.0, 0.0, 0.0, 0.45))
-                        .child(
-                            div()
-                                .w(px(380.0))
-                                .p(px(14.0))
-                                .rounded(px(8.0))
-                                .bg(pal.bg_panel)
-                                .border_1()
-                                .border_color(pal.border_active)
-                                .flex()
-                                .flex_col()
-                                .gap(px(10.0))
-                                .child(
-                                    div()
-                                        .text_size(px(13.0))
-                                        .text_color(pal.text_primary)
-                                        .child(t(locale, TextKey::TabAliasTitle)),
-                                )
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .px(px(8.0))
-                                        .py(px(6.0))
-                                        .rounded(px(4.0))
-                                        .bg(pal.bg_header)
-                                        .border_1()
-                                        .border_color(pal.accent)
-                                        .text_size(px(13.0))
-                                        .text_color(pal.text_primary)
-                                        .child(SharedString::from(format!("{text}|"))),
-                                )
-                                .child(div().flex().flex_row().gap(px(8.0)).children(
-                                    colors.into_iter().map(|c| {
-                                        let is_sel = c == color;
-                                        let sw = tab_color_hsla(c).unwrap_or(pal.text_muted);
-                                        div()
-                                            .id(SharedString::from(format!("tc-{c:?}")))
-                                            .w(px(20.0))
-                                            .h(px(20.0))
-                                            .rounded_full()
-                                            .bg(sw)
-                                            .when(is_sel, |d| {
-                                                d.border_2().border_color(pal.text_primary)
-                                            })
-                                            .cursor_pointer()
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _ev, _w, cx| {
-                                                    if let ActiveModal::TabAlias {
-                                                        color: cur,
-                                                        ..
-                                                    } = &mut this.modal
-                                                    {
-                                                        *cur = c;
-                                                    }
-                                                    cx.notify();
-                                                }),
-                                            )
-                                    }),
-                                ))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .gap(px(8.0))
-                                        .child(
-                                            div()
-                                                .id("ta-ok")
-                                                .px(px(12.0))
-                                                .py(px(4.0))
-                                                .rounded(px(4.0))
-                                                .bg(pal.accent)
-                                                .cursor_pointer()
-                                                .text_size(px(12.0))
-                                                .text_color(pal.text_primary)
-                                                .child(t(locale, TextKey::Confirm))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _ev, _w, cx| {
-                                                        this.submit_modal();
-                                                        cx.notify();
-                                                    }),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("ta-cancel")
-                                                .px(px(12.0))
-                                                .py(px(4.0))
-                                                .cursor_pointer()
-                                                .text_size(px(12.0))
-                                                .text_color(pal.text_secondary)
-                                                .child(t(locale, TextKey::Cancel))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _ev, _w, cx| {
-                                                        this.modal = ActiveModal::None;
-                                                        cx.notify();
-                                                    }),
-                                                ),
-                                        ),
-                                ),
-                        ),
-                )
-            }
-            ActiveModal::ContextMenu {
-                pane,
-                target,
-                tab_index,
-                position,
-            } => {
-                let vp = window.viewport_size();
-                let menu_w = 250.0_f32;
-                let est_h = if target.is_some() {
-                    260.0_f32
-                } else {
-                    165.0_f32
-                };
-                let x = f32::from(position.x)
-                    .min((f32::from(vp.width) - menu_w - 8.0).max(8.0))
-                    .max(8.0);
-                let y = f32::from(position.y)
-                    .min((f32::from(vp.height) - est_h - 8.0).max(8.0))
-                    .max(8.0);
-                Some(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _ev, _w, cx| {
-                                this.modal = ActiveModal::None;
-                                cx.notify();
-                            }),
-                        )
-                        .child(
-                            div()
-                                .absolute()
-                                .left(px(x))
-                                .top(px(y))
-                                .w(px(menu_w))
-                                .p(px(6.0))
-                                .rounded(px(6.0))
-                                .bg(pal.bg_panel)
-                                .border_1()
-                                .border_color(pal.border)
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .when_some(tab_index, |d, t_idx| {
-                                    let cur_alias = self
-                                        .model
-                                        .pane(pane)
-                                        .tabs
-                                        .tabs()
-                                        .get(t_idx)
-                                        .and_then(|t| t.alias.clone())
-                                        .unwrap_or_default();
-                                    let cur_color = self
-                                        .model
-                                        .pane(pane)
-                                        .tabs
-                                        .tabs()
-                                        .get(t_idx)
-                                        .map(|t| t.color)
-                                        .unwrap_or(TabColor::None);
-                                    d.child(menu_item(
-                                        "ctx-lock",
-                                        t(locale, TextKey::BtnLockTab),
-                                        pal,
-                                        cx.listener(move |this, _ev, _w, cx| {
-                                            if let Some(id) = this
-                                                .model
-                                                .pane(pane)
-                                                .tabs
-                                                .tabs()
-                                                .get(t_idx)
-                                                .map(|t| t.id)
-                                            {
-                                                if let Some(tm) =
-                                                    this.model.pane_mut(pane).tabs.tab_by_id_mut(id)
-                                                {
-                                                    tm.set_lock_mode(TabLockMode::Locked);
-                                                    tm.color = TabColor::Amber;
-                                                }
-                                            }
-                                            this.modal = ActiveModal::None;
-                                            this.reload_pane(pane);
-                                            this.sync_watched_dirs();
-                                            this.persist_state();
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(menu_item(
-                                        "ctx-lock-allow",
-                                        t(locale, TextKey::BtnLockAllowDir),
-                                        pal,
-                                        cx.listener(move |this, _ev, _w, cx| {
-                                            if let Some(id) = this
-                                                .model
-                                                .pane(pane)
-                                                .tabs
-                                                .tabs()
-                                                .get(t_idx)
-                                                .map(|t| t.id)
-                                            {
-                                                if let Some(tm) =
-                                                    this.model.pane_mut(pane).tabs.tab_by_id_mut(id)
-                                                {
-                                                    tm.set_lock_mode(
-                                                        TabLockMode::LockedAllowDirChange,
-                                                    );
-                                                    tm.color = TabColor::Blue;
-                                                }
-                                            }
-                                            this.modal = ActiveModal::None;
-                                            this.reload_pane(pane);
-                                            this.sync_watched_dirs();
-                                            this.persist_state();
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(menu_item(
-                                        "ctx-unlock",
-                                        t(locale, TextKey::BtnUnlockTab),
-                                        pal,
-                                        cx.listener(move |this, _ev, _w, cx| {
-                                            if let Some(id) = this
-                                                .model
-                                                .pane(pane)
-                                                .tabs
-                                                .tabs()
-                                                .get(t_idx)
-                                                .map(|t| t.id)
-                                            {
-                                                if let Some(tm) =
-                                                    this.model.pane_mut(pane).tabs.tab_by_id_mut(id)
-                                                {
-                                                    tm.set_lock_mode(TabLockMode::Unlocked);
-                                                    tm.color = TabColor::None;
-                                                }
-                                            }
-                                            this.modal = ActiveModal::None;
-                                            this.persist_state();
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(menu_item(
-                                        "ctx-alias",
-                                        t(locale, TextKey::BtnSetAlias),
-                                        pal,
-                                        cx.listener(move |this, _ev, _w, cx| {
-                                            this.modal = ActiveModal::TabAlias {
-                                                pane,
-                                                tab_index: t_idx,
-                                                text: cur_alias.clone(),
-                                                color: cur_color,
-                                            };
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(menu_item(
-                                        "ctx-close-tab",
-                                        t(locale, TextKey::BtnCloseTab),
-                                        pal,
-                                        cx.listener(move |this, _ev, _w, cx| {
-                                            if let TabCloseResult::Closed(_) =
-                                                this.model.pane_mut(pane).tabs.close_tab(t_idx)
-                                            {
-                                                this.reload_pane(pane);
-                                                this.persist_state();
-                                            }
-                                            this.modal = ActiveModal::None;
-                                            cx.notify();
-                                        }),
-                                    ))
-                                })
-                                .when_some(target, |d, path| {
-                                    let p_open = path.clone();
-                                    let p_ren = path.clone();
-                                    let p_copy = path.clone();
-                                    let p_term = path.clone();
-                                    let p_rev = path.clone();
-                                    let p_sys = path.clone();
-                                    d.child(menu_item(
-                                        "ctx-open",
-                                        t(locale, TextKey::BtnOpen),
-                                        pal,
-                                        cx.listener(move |this, _ev, _w, cx| {
-                                            if p_open.is_dir() {
-                                                this.navigate_pane(
-                                                    pane,
-                                                    VfsPath::Local(p_open.clone()),
-                                                );
-                                            } else {
-                                                let _ = open_default(&p_open);
-                                            }
-                                            this.modal = ActiveModal::None;
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(menu_item(
-                                        "ctx-clip-copy",
-                                        t(locale, TextKey::BtnCopy),
-                                        pal,
-                                        cx.listener(|this, _ev, _w, cx| {
-                                            this.copy_or_cut_clipboard(ClipboardOp::Copy);
-                                            this.modal = ActiveModal::None;
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(menu_item(
-                                        "ctx-clip-cut",
-                                        t(locale, TextKey::BtnCut),
-                                        pal,
-                                        cx.listener(|this, _ev, _w, cx| {
-                                            this.copy_or_cut_clipboard(ClipboardOp::Cut);
-                                            this.modal = ActiveModal::None;
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(menu_item(
-                                        "ctx-clip-paste",
-                                        t(locale, TextKey::BtnPaste),
-                                        pal,
-                                        cx.listener(|this, _ev, _w, cx| {
-                                            this.paste_clipboard();
-                                            this.modal = ActiveModal::None;
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(menu_item(
-                                        "ctx-ren",
-                                        t(locale, TextKey::BtnRename),
-                                        pal,
-                                        cx.listener(move |this, _ev, _w, cx| {
-                                            if let Ok(entry) = LocalFs::stat_sync(&p_ren) {
-                                                this.open_rename_modal(pane, &entry);
-                                            } else {
-                                                this.modal = ActiveModal::None;
-                                            }
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(menu_item(
-                                        "ctx-del",
-                                        t(locale, TextKey::BtnDelete),
-                                        pal,
-                                        cx.listener(|this, _ev, _w, cx| {
-                                            this.delete_selected(false);
-                                            this.modal = ActiveModal::None;
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(menu_item(
-                                        "ctx-copy-path",
-                                        t(locale, TextKey::BtnCopyPath),
-                                        pal,
-                                        cx.listener(move |this, _ev, _w, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                p_copy.to_string_lossy().into_owned(),
-                                            ));
-                                            this.status_note = "Path copied".into();
-                                            this.modal = ActiveModal::None;
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(menu_item(
-                                        "ctx-term",
-                                        t(locale, TextKey::BtnOpenTerminal),
-                                        pal,
-                                        cx.listener(move |this, _ev, _w, cx| {
-                                            let dir = if p_term.is_dir() {
-                                                p_term.as_path()
-                                            } else {
-                                                p_term.parent().unwrap_or(&p_term)
-                                            };
-                                            let _ = open_terminal_at(
-                                                dir,
-                                                this.config.custom_terminal.as_deref(),
-                                            );
-                                            this.modal = ActiveModal::None;
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(menu_item(
-                                        "ctx-reveal",
-                                        t(locale, TextKey::BtnSystemMenu),
-                                        pal,
-                                        cx.listener(move |this, _ev, _w, cx| {
-                                            let _ = reveal_in_system_explorer(&p_rev);
-                                            #[cfg(windows)]
-                                            {
-                                                let _ = rc_platform::show_native_context_menu(
-                                                    0,
-                                                    &[p_sys.clone()],
-                                                    0,
-                                                    0,
-                                                );
-                                            }
-                                            let _ = &p_sys;
-                                            this.modal = ActiveModal::None;
-                                            cx.notify();
-                                        }),
-                                    ))
-                                }),
-                        ),
-                )
-            }
-            ActiveModal::RightDragMenu {
-                sources,
-                target_dir,
-            } => {
-                let s1 = sources.clone();
-                let d1 = target_dir.clone();
-                let s2 = sources;
-                let d2 = target_dir;
-                Some(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(gpui::hsla(0.0, 0.0, 0.0, 0.35))
-                        .child(
-                            div()
-                                .w(px(220.0))
-                                .p(px(8.0))
-                                .rounded(px(6.0))
-                                .bg(pal.bg_panel)
-                                .border_1()
-                                .border_color(pal.border_active)
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.0))
-                                .child(menu_item(
-                                    "rd-copy",
-                                    t(locale, TextKey::BtnCopy),
-                                    pal,
-                                    cx.listener(move |this, _ev, _w, cx| {
-                                        this.start_transfer(
-                                            TransferKind::Copy,
-                                            s1.clone(),
-                                            d1.clone(),
-                                        );
-                                        this.modal = ActiveModal::None;
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(menu_item(
-                                    "rd-move",
-                                    t(locale, TextKey::BtnMove),
-                                    pal,
-                                    cx.listener(move |this, _ev, _w, cx| {
-                                        this.start_transfer(
-                                            TransferKind::Move,
-                                            s2.clone(),
-                                            d2.clone(),
-                                        );
-                                        this.modal = ActiveModal::None;
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(menu_item(
-                                    "rd-cancel",
-                                    t(locale, TextKey::Cancel),
-                                    pal,
-                                    cx.listener(|this, _ev, _w, cx| {
-                                        this.modal = ActiveModal::None;
-                                        cx.notify();
-                                    }),
-                                )),
-                        ),
-                )
-            }
-            ActiveModal::Hotlist => Some(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(gpui::hsla(0.0, 0.0, 0.0, 0.35))
-                    .child(
-                        div()
-                            .w(px(420.0))
-                            .p(px(14.0))
-                            .rounded(px(8.0))
-                            .bg(pal.bg_panel)
-                            .border_1()
-                            .border_color(pal.border_active)
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .text_size(px(14.0))
-                                    .text_color(pal.text_primary)
-                                    .child(t(locale, TextKey::BtnHotlist)),
-                            )
-                            .children(self.hotlist.items.iter().enumerate().map(|(i, item)| {
-                                let p = item.path.clone();
-                                div()
-                                    .id(SharedString::from(format!("hl-{i}")))
-                                    .px(px(8.0))
-                                    .py(px(4.0))
-                                    .hover(|s| s.bg(pal.bg_row_hover))
-                                    .cursor_pointer()
-                                    .text_size(px(12.0))
-                                    .text_color(pal.text_primary)
-                                    .child(SharedString::from(format!(
-                                        "{}  —  {}",
-                                        item.title,
-                                        p.display()
-                                    )))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _ev, _w, cx| {
-                                            this.navigate_pane(
-                                                this.model.active,
-                                                VfsPath::Local(p.clone()),
-                                            );
-                                            this.modal = ActiveModal::None;
-                                            cx.notify();
-                                        }),
-                                    )
-                            }))
-                            .child(menu_item(
-                                "hl-add",
-                                "+ Add current directory",
-                                pal,
-                                cx.listener(|this, _ev, _w, cx| {
-                                    if let Some(p) =
-                                        this.model.active_pane().current_path().as_local()
-                                    {
-                                        let title =
-                                            this.model.active_pane().current_path().display_name();
-                                        this.hotlist.add(title, p.to_path_buf());
-                                        this.persist_state();
-                                    }
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(menu_item(
-                                "hl-close",
-                                t(locale, TextKey::Cancel),
-                                pal,
-                                cx.listener(|this, _ev, _w, cx| {
-                                    this.modal = ActiveModal::None;
-                                    cx.notify();
-                                }),
-                            )),
-                    ),
-            ),
-            ActiveModal::Search {
-                query,
-                content_query,
-                active_field,
-                hits,
-                searching,
-            } => Some(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(gpui::hsla(0.0, 0.0, 0.0, 0.45))
-                    .child(
-                        div()
-                            .w(px(580.0))
-                            .max_h(px(480.0))
-                            .p(px(14.0))
-                            .rounded(px(8.0))
-                            .bg(pal.bg_panel)
-                            .border_1()
-                            .border_color(pal.border_active)
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .text_size(px(14.0))
-                                    .text_color(pal.text_primary)
-                                    .child(format!(
-                                        "{} ({} hits{})",
-                                        t(locale, TextKey::BtnSearch),
-                                        hits.len(),
-                                        if searching { "..." } else { "" }
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .id("srch-f-name")
-                                    .px(px(8.0))
-                                    .py(px(5.0))
-                                    .rounded(px(4.0))
-                                    .bg(pal.bg_header)
-                                    .border_1()
-                                    .border_color(if active_field == 0 {
-                                        pal.accent
-                                    } else {
-                                        pal.border
-                                    })
-                                    .text_size(px(12.0))
-                                    .text_color(pal.text_primary)
-                                    .child(SharedString::from(format!(
-                                        "{}: {query}{}",
-                                        t(locale, TextKey::NameLabel),
-                                        if active_field == 0 { "|" } else { "" }
-                                    )))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _ev, _w, cx| {
-                                            if let ActiveModal::Search { active_field, .. } =
-                                                &mut this.modal
-                                            {
-                                                *active_field = 0;
-                                            }
-                                            cx.notify();
-                                        }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("srch-f-content")
-                                    .px(px(8.0))
-                                    .py(px(5.0))
-                                    .rounded(px(4.0))
-                                    .bg(pal.bg_header)
-                                    .border_1()
-                                    .border_color(if active_field == 1 {
-                                        pal.accent
-                                    } else {
-                                        pal.border
-                                    })
-                                    .text_size(px(12.0))
-                                    .text_color(pal.text_primary)
-                                    .child(SharedString::from(format!(
-                                        "{}: {content_query}{}",
-                                        t(locale, TextKey::ContentLabel),
-                                        if active_field == 1 { "|" } else { "" }
-                                    )))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _ev, _w, cx| {
-                                            if let ActiveModal::Search { active_field, .. } =
-                                                &mut this.modal
-                                            {
-                                                *active_field = 1;
-                                            }
-                                            cx.notify();
-                                        }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .max_h(px(220.0))
-                                    .overflow_hidden()
-                                    .children(hits.into_iter().take(12).enumerate().map(
-                                        |(i, hit)| {
-                                            let p = hit.entry.path.clone();
-                                            let name = hit.entry.name.clone();
-                                            div()
-                                                .id(SharedString::from(format!("srch-hit-{i}")))
-                                                .px(px(6.0))
-                                                .py(px(3.0))
-                                                .hover(|s| s.bg(pal.bg_row_hover))
-                                                .cursor_pointer()
-                                                .text_size(px(11.0))
-                                                .text_color(pal.text_secondary)
-                                                .child(SharedString::from(format!(
-                                                    "{}",
-                                                    p.display()
-                                                )))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _ev, _w, cx| {
-                                                        if let Some(parent) = p.parent() {
-                                                            this.model
-                                                                .active_pane_mut()
-                                                                .pending_cursor_name =
-                                                                Some(name.clone());
-                                                            this.navigate_pane(
-                                                                this.model.active,
-                                                                VfsPath::Local(
-                                                                    parent.to_path_buf(),
-                                                                ),
-                                                            );
-                                                        }
-                                                        this.modal = ActiveModal::None;
-                                                        cx.notify();
-                                                    }),
-                                                )
-                                        },
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .gap(px(6.0))
-                                    .child(menu_item(
-                                        "srch-run",
-                                        t(locale, TextKey::BtnSearch),
-                                        pal,
-                                        cx.listener(move |this, _ev, _w, cx| {
-                                            this.run_global_search(
-                                                query.clone(),
-                                                content_query.clone(),
-                                            );
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(menu_item(
-                                        "srch-feed",
-                                        t(locale, TextKey::FeedToListbox),
-                                        pal,
-                                        cx.listener(|this, _ev, _w, cx| {
-                                            this.feed_search_to_panel();
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(menu_item(
-                                        "srch-close",
-                                        t(locale, TextKey::Cancel),
-                                        pal,
-                                        cx.listener(|this, _ev, _w, cx| {
-                                            this.modal = ActiveModal::None;
-                                            cx.notify();
-                                        }),
-                                    )),
-                            ),
-                    ),
-            ),
-        }
-    }
 }
 
-fn menu_item(
+pub(crate) fn menu_item(
     id: &'static str,
     label: &'static str,
+    ui_fs: f32,
     pal: Palette,
     handler: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
@@ -2753,7 +2058,7 @@ fn menu_item(
         .rounded(px(4.0))
         .hover(|s| s.bg(pal.bg_row_hover))
         .cursor_pointer()
-        .text_size(px(12.0))
+        .text_size(px(ui_fs))
         .text_color(pal.text_primary)
         .child(label)
         .on_mouse_down(MouseButton::Left, handler)
@@ -2762,13 +2067,19 @@ fn menu_item(
 fn toolbar_btn(
     id: &'static str,
     label: &'static str,
+    icon: Option<IconName>,
     active: bool,
+    ui_fs: f32,
     pal: Palette,
     handler: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
         .id(id)
-        .px(px(7.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .px(px(8.0))
         .py(px(3.0))
         .rounded(px(4.0))
         .bg(if active {
@@ -2778,8 +2089,15 @@ fn toolbar_btn(
         })
         .hover(|s| s.bg(pal.bg_button_hover))
         .cursor_pointer()
-        .text_size(px(11.0))
+        .text_size(px((ui_fs - 0.5).max(10.5)))
         .text_color(pal.text_primary)
+        .when_some(icon, |d, ic| {
+            d.child(
+                Icon::new(ic)
+                    .size(px((ui_fs + 1.0).max(12.0)))
+                    .text_color(pal.text_secondary),
+            )
+        })
         .child(label)
         .on_mouse_down(MouseButton::Left, handler)
 }
@@ -2789,6 +2107,8 @@ impl Render for RustCommanderWorkspace {
         self.drain_messages();
         let pal = Palette::for_mode(self.config.theme);
         let locale = self.config.locale;
+        let ui_fs = self.config.ui_font_size;
+        let ui_font = SharedString::from(self.config.ui_font_family.clone());
 
         let mut drives_row = div().flex().flex_row().items_center().gap(px(4.0));
         for (i, d) in self.drives.clone().into_iter().enumerate() {
@@ -2796,14 +2116,23 @@ impl Render for RustCommanderWorkspace {
             drives_row = drives_row.child(
                 div()
                     .id(SharedString::from(format!("drv-{i}")))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
                     .px(px(7.0))
-                    .py(px(3.0))
+                    .py(px(2.0))
                     .rounded(px(4.0))
                     .bg(pal.bg_button)
                     .hover(|s| s.bg(pal.bg_button_hover))
                     .cursor_pointer()
-                    .text_size(px(11.0))
+                    .text_size(px((ui_fs - 0.5).max(10.5)))
                     .text_color(pal.text_primary)
+                    .child(
+                        Icon::new(IconName::HardDrive)
+                            .size(px((ui_fs).max(11.0)))
+                            .text_color(pal.text_secondary),
+                    )
                     .child(SharedString::from(d.label))
                     .on_mouse_down(
                         MouseButton::Left,
@@ -2826,7 +2155,7 @@ impl Render for RustCommanderWorkspace {
             .items_center()
             .justify_start()
             .w_full()
-            .h(px(30.0))
+            .h(px((ui_fs + 20.0).max(32.0)))
             .px(px(8.0))
             .gap(px(4.0))
             .bg(pal.bg_header)
@@ -2835,7 +2164,9 @@ impl Render for RustCommanderWorkspace {
             .child(toolbar_btn(
                 "act-side",
                 t(locale, TextKey::BtnSidebar),
+                Some(IconName::PanelLeft),
                 show_sidebar,
+                ui_fs,
                 pal,
                 cx.listener(|this, _ev, _w, cx| {
                     this.config.show_sidebar = !this.config.show_sidebar;
@@ -2846,7 +2177,9 @@ impl Render for RustCommanderWorkspace {
             .child(toolbar_btn(
                 "act-hotlist",
                 t(locale, TextKey::BtnHotlist),
+                Some(IconName::Star),
                 false,
+                ui_fs,
                 pal,
                 cx.listener(|this, _ev, _w, cx| {
                     this.modal = ActiveModal::Hotlist;
@@ -2856,17 +2189,21 @@ impl Render for RustCommanderWorkspace {
             .child(toolbar_btn(
                 "act-search",
                 t(locale, TextKey::BtnSearch),
+                Some(IconName::Search),
                 false,
+                ui_fs,
                 pal,
-                cx.listener(|this, _ev, _w, cx| {
-                    this.open_global_search();
+                cx.listener(|this, _ev, window, cx| {
+                    this.open_global_search(window, cx);
                     cx.notify();
                 }),
             ))
             .child(toolbar_btn(
                 "act-hidden",
                 t(locale, TextKey::BtnToggleHidden),
+                None,
                 show_hidden,
+                ui_fs,
                 pal,
                 cx.listener(|this, _ev, _w, cx| {
                     let v = !this.config.show_hidden;
@@ -2882,7 +2219,9 @@ impl Render for RustCommanderWorkspace {
             .child(toolbar_btn(
                 "act-ext",
                 t(locale, TextKey::BtnExtMode),
+                None,
                 ext_separate,
+                ui_fs,
                 pal,
                 cx.listener(|this, _ev, _w, cx| {
                     this.config.ext_column_mode = match this.config.ext_column_mode {
@@ -2896,7 +2235,9 @@ impl Render for RustCommanderWorkspace {
             .child(toolbar_btn(
                 "act-hit",
                 t(locale, TextKey::BtnHitMode),
+                None,
                 name_only,
+                ui_fs,
                 pal,
                 cx.listener(|this, _ev, _w, cx| {
                     this.config.hit_test_mode = match this.config.hit_test_mode {
@@ -2910,7 +2251,9 @@ impl Render for RustCommanderWorkspace {
             .child(toolbar_btn(
                 "act-split",
                 t(locale, TextKey::BtnSplitLayout),
+                Some(IconName::Columns2),
                 false,
+                ui_fs,
                 pal,
                 cx.listener(|this, _ev, _w, cx| {
                     this.model.cycle_split();
@@ -2922,13 +2265,16 @@ impl Render for RustCommanderWorkspace {
             .child(toolbar_btn(
                 "act-theme",
                 t(locale, TextKey::BtnTheme),
+                None,
                 false,
+                ui_fs,
                 pal,
-                cx.listener(|this, _ev, _w, cx| {
+                cx.listener(|this, _ev, window, cx| {
                     this.config.theme = match this.config.theme {
                         ThemeMode::Dark => ThemeMode::Light,
                         ThemeMode::Light => ThemeMode::Dark,
                     };
+                    sync_component_theme(this.config.theme, Some(window), cx);
                     this.persist_state();
                     cx.notify();
                 }),
@@ -2936,7 +2282,9 @@ impl Render for RustCommanderWorkspace {
             .child(toolbar_btn(
                 "act-lang",
                 t(locale, TextKey::BtnLang),
+                None,
                 false,
+                ui_fs,
                 pal,
                 cx.listener(|this, _ev, _w, cx| {
                     this.config.locale = match this.config.locale {
@@ -2944,6 +2292,18 @@ impl Render for RustCommanderWorkspace {
                         Locale::EnUs => Locale::ZhCn,
                     };
                     this.persist_state();
+                    cx.notify();
+                }),
+            ))
+            .child(toolbar_btn(
+                "act-settings",
+                t(locale, TextKey::BtnSettings),
+                Some(IconName::Settings),
+                matches!(self.modal, ActiveModal::Settings { .. }),
+                ui_fs,
+                pal,
+                cx.listener(|this, _ev, window, cx| {
+                    this.open_settings_modal(window, cx);
                     cx.notify();
                 }),
             ));
@@ -2954,7 +2314,7 @@ impl Render for RustCommanderWorkspace {
             .items_center()
             .justify_start()
             .w_full()
-            .h(px(26.0))
+            .h(px((ui_fs + 16.0).max(26.0)))
             .px(px(8.0))
             .bg(pal.bg_window)
             .border_b_1()
@@ -3020,12 +2380,12 @@ impl Render for RustCommanderWorkspace {
             .items_center()
             .justify_between()
             .w_full()
-            .h(px(26.0))
+            .h(px((ui_fs + 14.0).max(26.0)))
             .px(px(10.0))
             .bg(pal.bg_header)
             .border_t_1()
             .border_color(pal.border)
-            .text_size(px(11.0))
+            .text_size(px((ui_fs - 1.0).max(10.5)))
             .text_color(pal.text_secondary)
             .child(SharedString::from(status_left));
 
@@ -3097,20 +2457,66 @@ impl Render for RustCommanderWorkspace {
             .flex()
             .flex_col()
             .size_full()
+            .font_family(ui_font)
             .bg(pal.bg_window)
             .on_modifiers_changed(
                 cx.listener(|this, ev: &gpui::ModifiersChangedEvent, _w, _cx| {
                     this.active_modifiers = ev.modifiers;
                 }),
             )
-            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _w, cx| {
+            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
                 this.active_modifiers = ev.keystroke.modifiers;
-                if this.handle_modal_key(ev, cx) {
+                let key = ev.keystroke.key.as_str();
+                let m = &ev.keystroke.modifiers;
+
+                if key == "escape" {
+                    if !matches!(this.modal, ActiveModal::None) {
+                        this.stop_search();
+                        this.close_modal(window, cx);
+                    } else if this.quick_filter_visible {
+                        this.quick_filter_visible = false;
+                        this.quick_filter_input
+                            .update(cx, |s, cx| s.set_value("", window, cx));
+                        this.model.active_pane_mut().set_quick_filter(String::new());
+                        window.focus(&this.focus_handle, cx);
+                    } else {
+                        this.model.active_pane_mut().set_quick_filter(String::new());
+                        this.model.active_pane_mut().clear_selection();
+                    }
                     cx.notify();
                     return;
                 }
-                let key = ev.keystroke.key.as_str();
-                let m = &ev.keystroke.modifiers;
+
+                // Special F2 toggle inside Rename modal: stem <-> full filename selection.
+                if key == "f2" {
+                    if let ActiveModal::Rename {
+                        is_dir,
+                        stem_selected,
+                        ..
+                    } = &mut this.modal
+                    {
+                        let toggle = !*stem_selected;
+                        *stem_selected = toggle;
+                        let is_dir = *is_dir;
+                        this.modal_text_input.update(cx, |s, cx| {
+                            let val = s.value().to_string();
+                            if toggle {
+                                let r = rename_stem_range(&val, is_dir);
+                                s.set_selected_range(r.start..r.end, cx);
+                            } else {
+                                s.set_selected_range(0..val.len(), cx);
+                            }
+                        });
+                        cx.notify();
+                        return;
+                    }
+                }
+
+                // Let native IME Input widgets handle all keys when focused or when a modal is open.
+                if this.any_input_focused(window, cx) || !matches!(this.modal, ActiveModal::None) {
+                    return;
+                }
+
                 let pane = this.model.active;
                 if key == "tab" {
                     this.model.switch_active();
@@ -3143,10 +2549,10 @@ impl Render for RustCommanderWorkspace {
                     }
                 } else if key == "f2" {
                     if let Some(entry) = this.model.pane(pane).cursor_entry().cloned() {
-                        this.open_rename_modal(pane, &entry);
+                        this.open_rename_modal(pane, &entry, window, cx);
                     }
                 } else if key == "f4" && m.shift {
-                    this.open_new_item_modal(pane, false);
+                    this.open_new_item_modal(pane, false, window, cx);
                 } else if key == "f5" && !m.control {
                     let srcs = this.model.active_pane().effective_selection();
                     if let Some(dst) = this
@@ -3170,12 +2576,9 @@ impl Render for RustCommanderWorkspace {
                         this.start_transfer(TransferKind::Move, srcs, dst);
                     }
                 } else if key == "f7" {
-                    this.open_new_item_modal(pane, true);
+                    this.open_new_item_modal(pane, true, window, cx);
                 } else if key == "delete" {
                     this.delete_selected(m.shift);
-                } else if key == "escape" {
-                    this.model.pane_mut(pane).set_quick_filter(String::new());
-                    this.model.pane_mut(pane).clear_selection();
                 } else if m.alt && key == "left" {
                     this.go_back(pane);
                 } else if m.alt && key == "right" {
@@ -3192,6 +2595,17 @@ impl Render for RustCommanderWorkspace {
                             this.navigate_pane(PaneId::Right, VfsPath::Local(entry.path));
                         }
                     }
+                } else if m.control && key == "," {
+                    this.open_settings_modal(window, cx);
+                } else if m.control && key == "f" && !m.shift || key == "/" && !m.control {
+                    this.quick_filter_visible = true;
+                    let cur_q = this.model.pane(pane).quick_filter.clone();
+                    this.quick_filter_input.update(cx, |s, cx| {
+                        s.set_value(cur_q, window, cx);
+                        s.focus(window, cx);
+                    });
+                } else if m.control && key == "f" && m.shift {
+                    this.open_global_search(window, cx);
                 } else if m.control && key == "a" {
                     this.model.pane_mut(pane).select_all();
                 } else if m.control && key == "c" {
@@ -3203,7 +2617,7 @@ impl Render for RustCommanderWorkspace {
                 } else if m.control && key == "d" {
                     this.modal = ActiveModal::Hotlist;
                 } else if m.control && key == "l" {
-                    this.open_address_bar(pane);
+                    this.open_address_bar(pane, window, cx);
                 } else if m.control && key == "r" && !m.shift {
                     this.reload_pane(pane);
                 } else if m.control && key == "r" && m.shift {
@@ -3231,8 +2645,6 @@ impl Render for RustCommanderWorkspace {
                     {
                         this.reload_pane(pane);
                     }
-                } else if m.control && key == "f" && m.shift {
-                    this.open_global_search();
                 } else if !m.control && !m.alt && key.len() == 1 {
                     let mut q = this.model.pane(pane).quick_filter.clone();
                     q.push_str(key);

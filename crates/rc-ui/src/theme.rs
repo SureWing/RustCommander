@@ -1,5 +1,13 @@
-use gpui::{rgb, Hsla};
+use gpui::{rgb, App, Hsla, Window};
 use rc_core::{TabColor, ThemeMode};
+
+pub fn sync_component_theme(mode: ThemeMode, window: Option<&mut Window>, cx: &mut App) {
+    let gc_mode = match mode {
+        ThemeMode::Dark => gpui_component::theme::ThemeMode::Dark,
+        ThemeMode::Light => gpui_component::theme::ThemeMode::Light,
+    };
+    gpui_component::theme::Theme::change(gc_mode, window, cx);
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
@@ -26,6 +34,8 @@ pub struct Palette {
     pub danger: Hsla,
     pub warning: Hsla,
     pub success: Hsla,
+    pub folder_icon: Hsla,
+    pub file_icon: Hsla,
 }
 
 impl Palette {
@@ -55,6 +65,8 @@ impl Palette {
                 danger: rgb(0xe05d6f).into(),
                 warning: rgb(0xe3b341).into(),
                 success: rgb(0x3fb950).into(),
+                folder_icon: rgb(0xe8b34b).into(),
+                file_icon: rgb(0x8b949e).into(),
             },
             ThemeMode::Light => Self {
                 bg_window: rgb(0xf1f3f6).into(),
@@ -80,6 +92,8 @@ impl Palette {
                 danger: rgb(0xc93b4b).into(),
                 warning: rgb(0xb47b00).into(),
                 success: rgb(0x1a7f37).into(),
+                folder_icon: rgb(0xd98a1c).into(),
+                file_icon: rgb(0x64748b).into(),
             },
         }
     }

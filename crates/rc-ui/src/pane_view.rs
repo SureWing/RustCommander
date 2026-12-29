@@ -3,8 +3,9 @@ use std::path::PathBuf;
 use gpui::{
     div, prelude::*, px, rgb, App, Context, MouseButton, Pixels, Point, SharedString, Window,
 };
+use gpui_kit_assets::IconName;
 use rc_core::{PaneId, TabId, TabLockMode};
-use rc_vfs::VfsPath;
+use rc_vfs::{FileEntry, VfsPath};
 
 /// Payload carried during intra-app dual-pane drag-and-drop.
 #[derive(Debug, Clone)]
@@ -136,6 +137,26 @@ pub fn breadcrumb_segments(vfs: &VfsPath) -> Vec<(String, PathBuf)> {
 pub struct TabDropZone {
     pub pane: PaneId,
     pub tab_id: TabId,
+}
+
+pub fn entry_icon_name(entry: &FileEntry) -> IconName {
+    if entry.is_dir() {
+        return IconName::Folder;
+    }
+    match entry.extension.to_ascii_lowercase().as_str() {
+        "rs" | "py" | "js" | "ts" | "tsx" | "jsx" | "c" | "cpp" | "h" | "hpp" | "go" | "java"
+        | "json" | "toml" | "yaml" | "yml" | "html" | "css" | "sh" | "ps1" | "bat" | "sql"
+        | "xml" | "ini" | "cfg" => IconName::FileCode,
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "ico" | "tiff" | "avif" => {
+            IconName::FileImage
+        }
+        "zip" | "7z" | "rar" | "tar" | "gz" | "xz" | "bz2" | "zst" => IconName::FileArchive,
+        "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" => IconName::FileMusic,
+        "txt" | "md" | "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "csv" | "log" => {
+            IconName::FileText
+        }
+        _ => IconName::File,
+    }
 }
 
 pub fn init_pane_helpers(_cx: &mut App) {}

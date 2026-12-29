@@ -23,6 +23,7 @@ rc-ui = { path = "crates/rc-ui" }
 gpui = "=0.3.0"
 gpui_platform = "=0.3.0"
 gpui-component = "1.2"
+gpui-kit-assets = "1.2"
 raw-window-handle = "0.6"
 
 # Core / async / serialization

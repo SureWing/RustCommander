@@ -1,3 +1,4 @@
+pub mod modals;
 pub mod pane_view;
 pub mod theme;
 pub mod workspace_view;
