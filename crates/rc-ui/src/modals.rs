@@ -3,16 +3,21 @@ use gpui::{
 };
 use gpui_component::input::Input;
 use gpui_component::Icon;
+use gpui_kit_assets::IconName;
 use rc_core::{
     t, AppConfig, ConflictChoice, ConflictDecision, ExtensionColumnMode, HitTestMode, Locale,
-    PaneId, SplitLayout, TabCloseResult, TabColor, TabLockMode, TextKey, ThemeMode, TransferKind,
+    PaneId, SortDirection, SortField, SplitLayout, TabCloseResult, TabColor, TabLockMode, TextKey,
+    ThemeMode, TransferKind,
 };
 use rc_platform::{open_default, open_terminal_at, reveal_in_system_explorer, ClipboardOp};
 use rc_vfs::{LocalFs, VfsPath};
 
 use crate::pane_view::{entry_icon_name, format_modified, format_size};
 use crate::theme::{sync_component_theme, tab_color_hsla, Palette};
-use crate::workspace_view::{menu_item, ActiveModal, RustCommanderWorkspace};
+use crate::workspace_view::{
+    ctx_divider, ctx_menu_item, delete_shortcut, menu_item, primary_shortcut, ActiveModal,
+    ContextMenuKind, RustCommanderWorkspace,
+};
 
 fn pill_btn(
     id: SharedString,
@@ -199,6 +204,13 @@ impl RustCommanderWorkspace {
                         .items_center()
                         .justify_center()
                         .bg(gpui::hsla(0.0, 0.0, 0.0, 0.45))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, window, cx| {
+                                this.close_modal(window, cx);
+                                cx.notify();
+                            }),
+                        )
                         .child(
                             div()
                                 .w(px(460.0))
@@ -210,6 +222,9 @@ impl RustCommanderWorkspace {
                                 .flex()
                                 .flex_col()
                                 .gap(px(10.0))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
                                 .child(
                                     div()
                                         .text_size(px(ui_fs + 1.0))
@@ -250,7 +265,6 @@ impl RustCommanderWorkspace {
             }
             ActiveModal::TabAlias { color, .. } => {
                 let colors = [
-                    TabColor::None,
                     TabColor::Blue,
                     TabColor::Green,
                     TabColor::Amber,
@@ -267,9 +281,16 @@ impl RustCommanderWorkspace {
                         .items_center()
                         .justify_center()
                         .bg(gpui::hsla(0.0, 0.0, 0.0, 0.45))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, window, cx| {
+                                this.close_modal(window, cx);
+                                cx.notify();
+                            }),
+                        )
                         .child(
                             div()
-                                .w(px(390.0))
+                                .w(px(410.0))
                                 .p(px(14.0))
                                 .rounded(px(8.0))
                                 .bg(pal.bg_panel)
@@ -278,6 +299,9 @@ impl RustCommanderWorkspace {
                                 .flex()
                                 .flex_col()
                                 .gap(px(10.0))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
                                 .child(
                                     div()
                                         .text_size(px(ui_fs + 1.0))
@@ -285,35 +309,71 @@ impl RustCommanderWorkspace {
                                         .child(t(locale, TextKey::TabAliasTitle)),
                                 )
                                 .child(Input::new(&input).cleanable(true))
-                                .child(div().flex().flex_row().gap(px(8.0)).children(
-                                    colors.into_iter().map(|c| {
-                                        let is_sel = c == color;
-                                        let sw = tab_color_hsla(c).unwrap_or(pal.text_muted);
-                                        div()
-                                            .id(SharedString::from(format!("tc-{c:?}")))
-                                            .w(px(20.0))
-                                            .h(px(20.0))
-                                            .rounded_full()
-                                            .bg(sw)
-                                            .when(is_sel, |d| {
-                                                d.border_2().border_color(pal.text_primary)
-                                            })
-                                            .cursor_pointer()
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _ev, _w, cx| {
-                                                    if let ActiveModal::TabAlias {
-                                                        color: cur,
-                                                        ..
-                                                    } = &mut this.modal
-                                                    {
-                                                        *cur = c;
-                                                    }
-                                                    cx.notify();
-                                                }),
-                                            )
-                                    }),
-                                ))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .id("tc-None")
+                                                .px(px(8.0))
+                                                .py(px(2.0))
+                                                .rounded(px(999.0))
+                                                .bg(pal.bg_button)
+                                                .border_2()
+                                                .border_color(if color == TabColor::None {
+                                                    pal.accent
+                                                } else {
+                                                    pal.border
+                                                })
+                                                .text_size(px((ui_fs - 1.0).max(10.0)))
+                                                .text_color(pal.text_primary)
+                                                .cursor_pointer()
+                                                .child(t(locale, TextKey::ColorNone))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _ev, _w, cx| {
+                                                        if let ActiveModal::TabAlias {
+                                                            color: cur,
+                                                            ..
+                                                        } = &mut this.modal
+                                                        {
+                                                            *cur = TabColor::None;
+                                                        }
+                                                        cx.notify();
+                                                    }),
+                                                ),
+                                        )
+                                        .children(colors.into_iter().map(|c| {
+                                            let is_sel = c == color;
+                                            let sw = tab_color_hsla(c).unwrap_or(pal.text_muted);
+                                            div()
+                                                .id(SharedString::from(format!("tc-{c:?}")))
+                                                .w(px(20.0))
+                                                .h(px(20.0))
+                                                .rounded_full()
+                                                .bg(sw)
+                                                .when(is_sel, |d| {
+                                                    d.border_2().border_color(pal.text_primary)
+                                                })
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _ev, _w, cx| {
+                                                        if let ActiveModal::TabAlias {
+                                                            color: cur,
+                                                            ..
+                                                        } = &mut this.modal
+                                                        {
+                                                            *cur = c;
+                                                        }
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                        })),
+                                )
                                 .child(
                                     div()
                                         .flex()
@@ -348,21 +408,40 @@ impl RustCommanderWorkspace {
             ActiveModal::Settings { active_tab } => {
                 let ui_f_in = self.settings_ui_font_input.clone();
                 let list_f_in = self.settings_list_font_input.clone();
+                #[cfg(windows)]
                 let ev_in = self.settings_everything_input.clone();
                 let term_in = self.settings_terminal_input.clone();
 
-                let ui_presets = [
-                    "Microsoft YaHei UI",
-                    "Segoe UI",
-                    "PingFang SC",
-                    "Noto Sans CJK SC",
-                ];
-                let list_presets = [
-                    "Microsoft YaHei UI",
-                    "Consolas",
-                    "JetBrains Mono",
-                    "Segoe UI",
-                ];
+                #[cfg(target_os = "macos")]
+                let (ui_presets, list_presets) = (
+                    [
+                        "PingFang SC",
+                        "Hiragino Sans GB",
+                        "Helvetica Neue",
+                        "SF Pro Text",
+                    ],
+                    ["PingFang SC", "Menlo", "JetBrains Mono", "Hiragino Sans GB"],
+                );
+                #[cfg(windows)]
+                let (ui_presets, list_presets) = (
+                    [
+                        "Microsoft YaHei UI",
+                        "Segoe UI",
+                        "SimHei",
+                        "Noto Sans CJK SC",
+                    ],
+                    [
+                        "Microsoft YaHei UI",
+                        "Consolas",
+                        "JetBrains Mono",
+                        "Segoe UI",
+                    ],
+                );
+                #[cfg(not(any(windows, target_os = "macos")))]
+                let (ui_presets, list_presets) = (
+                    ["Noto Sans CJK SC", "Sans", "Ubuntu", "Cantarell"],
+                    ["Noto Sans CJK SC", "JetBrains Mono", "Monospace", "Sans"],
+                );
 
                 let content = match active_tab {
                     0 => div()
@@ -848,11 +927,10 @@ impl RustCommanderWorkspace {
                                     }),
                                 )),
                         ),
-                    _ => div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(10.0))
-                        .child(
+                    _ => {
+                        let tools = div().flex().flex_col().gap(px(10.0));
+                        #[cfg(windows)]
+                        let tools = tools.child(
                             div()
                                 .flex()
                                 .flex_col()
@@ -864,8 +942,8 @@ impl RustCommanderWorkspace {
                                         .child(t(locale, TextKey::SettingsEverythingInstance)),
                                 )
                                 .child(Input::new(&ev_in).cleanable(true)),
-                        )
-                        .child(
+                        );
+                        tools.child(
                             div()
                                 .flex()
                                 .flex_col()
@@ -877,7 +955,8 @@ impl RustCommanderWorkspace {
                                         .child(t(locale, TextKey::SettingsCustomTerminal)),
                                 )
                                 .child(Input::new(&term_in).cleanable(true)),
-                        ),
+                        )
+                    }
                 };
 
                 Some(
@@ -888,6 +967,13 @@ impl RustCommanderWorkspace {
                         .items_center()
                         .justify_center()
                         .bg(gpui::hsla(0.0, 0.0, 0.0, 0.45))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, window, cx| {
+                                this.close_modal(window, cx);
+                                cx.notify();
+                            }),
+                        )
                         .child(
                             div()
                                 .w(px(620.0))
@@ -899,6 +985,9 @@ impl RustCommanderWorkspace {
                                 .flex()
                                 .flex_col()
                                 .gap(px(12.0))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
                                 .child(
                                     div()
                                         .text_size(px(ui_fs + 3.0))
@@ -1019,16 +1108,16 @@ impl RustCommanderWorkspace {
             }
             ActiveModal::ContextMenu {
                 pane,
-                target,
-                tab_index,
+                kind,
                 position,
             } => {
                 let vp = window.viewport_size();
-                let menu_w = 240.0_f32;
-                let est_h = if target.is_some() {
-                    280.0_f32
-                } else {
-                    170.0_f32
+                let menu_w = 276.0_f32;
+                let est_h = match &kind {
+                    ContextMenuKind::Item { is_dir: true, .. } => 450.0_f32,
+                    ContextMenuKind::Item { is_dir: false, .. } => 390.0_f32,
+                    ContextMenuKind::BlankArea => 340.0_f32,
+                    ContextMenuKind::Tab { .. } => 290.0_f32,
                 };
                 let x = f32::from(position.x)
                     .min((f32::from(vp.width) - menu_w - 8.0).max(8.0))
@@ -1036,306 +1125,746 @@ impl RustCommanderWorkspace {
                 let y = f32::from(position.y)
                     .min((f32::from(vp.height) - est_h - 8.0).max(8.0))
                     .max(8.0);
-                Some(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _ev, window, cx| {
-                                this.close_modal(window, cx);
-                                cx.notify();
-                            }),
-                        )
-                        .child(
-                            div()
-                                .absolute()
-                                .left(px(x))
-                                .top(px(y))
-                                .w(px(menu_w))
-                                .p(px(6.0))
-                                .rounded(px(6.0))
-                                .bg(pal.bg_panel)
-                                .border_1()
-                                .border_color(pal.border)
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .when_some(tab_index, |d, t_idx| {
-                                    let cur_alias = self
-                                        .model
-                                        .pane(pane)
-                                        .tabs
-                                        .tabs()
-                                        .get(t_idx)
-                                        .and_then(|t| t.alias.clone())
-                                        .unwrap_or_default();
-                                    let cur_color = self
-                                        .model
-                                        .pane(pane)
-                                        .tabs
-                                        .tabs()
-                                        .get(t_idx)
-                                        .map(|t| t.color)
-                                        .unwrap_or(TabColor::None);
-                                    d.child(menu_item(
-                                        "ctx-lock",
-                                        t(locale, TextKey::BtnLockTab),
-                                        ui_fs,
-                                        pal,
-                                        cx.listener(move |this, _ev, window, cx| {
-                                            if let Some(id) = this
-                                                .model
-                                                .pane(pane)
-                                                .tabs
-                                                .tabs()
-                                                .get(t_idx)
-                                                .map(|t| t.id)
-                                            {
-                                                if let Some(tm) =
-                                                    this.model.pane_mut(pane).tabs.tab_by_id_mut(id)
-                                                {
-                                                    tm.set_lock_mode(TabLockMode::Locked);
-                                                    tm.color = TabColor::Amber;
-                                                }
-                                            }
-                                            this.close_modal(window, cx);
-                                            this.reload_pane(pane);
-                                            this.sync_watched_dirs();
-                                            this.persist_state();
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(menu_item(
-                                        "ctx-lock-allow",
-                                        t(locale, TextKey::BtnLockAllowDir),
-                                        ui_fs,
-                                        pal,
-                                        cx.listener(move |this, _ev, window, cx| {
-                                            if let Some(id) = this
-                                                .model
-                                                .pane(pane)
-                                                .tabs
-                                                .tabs()
-                                                .get(t_idx)
-                                                .map(|t| t.id)
-                                            {
-                                                if let Some(tm) =
-                                                    this.model.pane_mut(pane).tabs.tab_by_id_mut(id)
-                                                {
-                                                    tm.set_lock_mode(
-                                                        TabLockMode::LockedAllowDirChange,
-                                                    );
-                                                    tm.color = TabColor::Blue;
-                                                }
-                                            }
-                                            this.close_modal(window, cx);
-                                            this.reload_pane(pane);
-                                            this.sync_watched_dirs();
-                                            this.persist_state();
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(menu_item(
-                                        "ctx-unlock",
-                                        t(locale, TextKey::BtnUnlockTab),
-                                        ui_fs,
-                                        pal,
-                                        cx.listener(move |this, _ev, window, cx| {
-                                            if let Some(id) = this
-                                                .model
-                                                .pane(pane)
-                                                .tabs
-                                                .tabs()
-                                                .get(t_idx)
-                                                .map(|t| t.id)
-                                            {
-                                                if let Some(tm) =
-                                                    this.model.pane_mut(pane).tabs.tab_by_id_mut(id)
-                                                {
-                                                    tm.set_lock_mode(TabLockMode::Unlocked);
-                                                    tm.color = TabColor::None;
-                                                }
-                                            }
-                                            this.close_modal(window, cx);
-                                            this.persist_state();
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(menu_item(
-                                        "ctx-alias",
-                                        t(locale, TextKey::BtnSetAlias),
-                                        ui_fs,
-                                        pal,
-                                        cx.listener(move |this, _ev, window, cx| {
-                                            this.open_tab_alias_modal(
-                                                pane,
-                                                t_idx,
-                                                cur_alias.clone(),
-                                                cur_color,
-                                                window,
-                                                cx,
-                                            );
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(menu_item(
-                                        "ctx-close-tab",
-                                        t(locale, TextKey::BtnCloseTab),
-                                        ui_fs,
-                                        pal,
-                                        cx.listener(move |this, _ev, window, cx| {
-                                            if let TabCloseResult::Closed(_) =
-                                                this.model.pane_mut(pane).tabs.close_tab(t_idx)
-                                            {
-                                                this.reload_pane(pane);
-                                                this.persist_state();
-                                            }
-                                            this.close_modal(window, cx);
-                                            cx.notify();
-                                        }),
-                                    ))
-                                })
-                                .when_some(target, |d, path| {
-                                    let p_open = path.clone();
-                                    let p_ren = path.clone();
-                                    let p_copy = path.clone();
-                                    let p_term = path.clone();
-                                    let p_rev = path.clone();
-                                    let p_sys = path.clone();
-                                    d.child(menu_item(
-                                        "ctx-open",
-                                        t(locale, TextKey::BtnOpen),
-                                        ui_fs,
-                                        pal,
-                                        cx.listener(move |this, _ev, window, cx| {
-                                            if p_open.is_dir() {
-                                                this.navigate_pane(
-                                                    pane,
-                                                    VfsPath::Local(p_open.clone()),
-                                                );
-                                            } else {
-                                                let _ = open_default(&p_open);
-                                            }
-                                            this.close_modal(window, cx);
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(menu_item(
-                                        "ctx-clip-copy",
-                                        t(locale, TextKey::BtnCopy),
-                                        ui_fs,
-                                        pal,
-                                        cx.listener(|this, _ev, window, cx| {
-                                            this.copy_or_cut_clipboard(ClipboardOp::Copy);
-                                            this.close_modal(window, cx);
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(menu_item(
-                                        "ctx-clip-cut",
-                                        t(locale, TextKey::BtnCut),
-                                        ui_fs,
-                                        pal,
-                                        cx.listener(|this, _ev, window, cx| {
-                                            this.copy_or_cut_clipboard(ClipboardOp::Cut);
-                                            this.close_modal(window, cx);
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(menu_item(
-                                        "ctx-clip-paste",
-                                        t(locale, TextKey::BtnPaste),
-                                        ui_fs,
-                                        pal,
-                                        cx.listener(|this, _ev, window, cx| {
-                                            this.paste_clipboard();
-                                            this.close_modal(window, cx);
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(menu_item(
-                                        "ctx-ren",
-                                        t(locale, TextKey::BtnRename),
-                                        ui_fs,
-                                        pal,
-                                        cx.listener(move |this, _ev, window, cx| {
-                                            if let Ok(entry) = LocalFs::stat_sync(&p_ren) {
-                                                this.open_rename_modal(pane, &entry, window, cx);
-                                            } else {
-                                                this.close_modal(window, cx);
-                                            }
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(menu_item(
-                                        "ctx-del",
-                                        t(locale, TextKey::BtnDelete),
-                                        ui_fs,
-                                        pal,
-                                        cx.listener(|this, _ev, window, cx| {
-                                            this.delete_selected(false);
-                                            this.close_modal(window, cx);
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(menu_item(
-                                        "ctx-copy-path",
-                                        t(locale, TextKey::BtnCopyPath),
-                                        ui_fs,
-                                        pal,
-                                        cx.listener(move |this, _ev, window, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                p_copy.to_string_lossy().into_owned(),
-                                            ));
-                                            this.status_note = "Path copied".into();
-                                            this.close_modal(window, cx);
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(menu_item(
-                                        "ctx-term",
-                                        t(locale, TextKey::BtnOpenTerminal),
-                                        ui_fs,
-                                        pal,
-                                        cx.listener(move |this, _ev, window, cx| {
-                                            let dir = if p_term.is_dir() {
-                                                p_term.as_path()
-                                            } else {
-                                                p_term.parent().unwrap_or(&p_term)
-                                            };
-                                            let _ = open_terminal_at(
-                                                dir,
-                                                this.config.custom_terminal.as_deref(),
-                                            );
-                                            this.close_modal(window, cx);
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(menu_item(
-                                        "ctx-reveal",
-                                        t(locale, TextKey::BtnSystemMenu),
-                                        ui_fs,
-                                        pal,
-                                        cx.listener(move |this, _ev, window, cx| {
-                                            let _ = reveal_in_system_explorer(&p_rev);
-                                            #[cfg(windows)]
-                                            {
-                                                let _ = rc_platform::show_native_context_menu(
-                                                    0,
-                                                    &[p_sys.clone()],
-                                                    0,
-                                                    0,
-                                                );
-                                            }
-                                            let _ = &p_sys;
-                                            this.close_modal(window, cx);
-                                            cx.notify();
-                                        }),
-                                    ))
+
+                #[cfg(windows)]
+                let reveal_key = TextKey::CtxRevealInExplorer;
+                #[cfg(target_os = "macos")]
+                let reveal_key = TextKey::CtxRevealInFinder;
+                #[cfg(all(unix, not(target_os = "macos")))]
+                let reveal_key = TextKey::CtxOpenInFileManager;
+
+                let menu_card = div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(menu_w))
+                    .p(px(6.0))
+                    .rounded(px(8.0))
+                    .bg(pal.bg_panel)
+                    .border_1()
+                    .border_color(pal.border)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+
+                let menu_card = match kind {
+                    ContextMenuKind::Tab { tab_index: t_idx } => {
+                        let tab_opt = self.model.pane(pane).tabs.tabs().get(t_idx);
+                        let cur_alias = tab_opt.and_then(|t| t.alias.clone()).unwrap_or_default();
+                        let cur_color = tab_opt.map(|t| t.color).unwrap_or(TabColor::None);
+                        let cur_lock = tab_opt
+                            .map(|t| t.lock_mode)
+                            .unwrap_or(TabLockMode::Unlocked);
+                        menu_card
+                            .child(ctx_menu_item(
+                                "ctx-lock",
+                                Some(IconName::Lock),
+                                t(locale, TextKey::BtnLockTab),
+                                None,
+                                cur_lock == TabLockMode::Locked,
+                                ui_fs,
+                                pal,
+                                cx.listener(move |this, _ev, window, cx| {
+                                    if let Some(id) =
+                                        this.model.pane(pane).tabs.tabs().get(t_idx).map(|t| t.id)
+                                    {
+                                        if let Some(tm) =
+                                            this.model.pane_mut(pane).tabs.tab_by_id_mut(id)
+                                        {
+                                            tm.set_lock_mode(TabLockMode::Locked);
+                                        }
+                                    }
+                                    this.close_modal(window, cx);
+                                    this.reload_pane(pane);
+                                    this.sync_watched_dirs();
+                                    this.persist_state();
+                                    cx.notify();
                                 }),
-                        ),
-                )
+                            ))
+                            .child(ctx_menu_item(
+                                "ctx-lock-allow",
+                                Some(IconName::LockOpen),
+                                t(locale, TextKey::BtnLockAllowDir),
+                                None,
+                                cur_lock == TabLockMode::LockedAllowDirChange,
+                                ui_fs,
+                                pal,
+                                cx.listener(move |this, _ev, window, cx| {
+                                    if let Some(id) =
+                                        this.model.pane(pane).tabs.tabs().get(t_idx).map(|t| t.id)
+                                    {
+                                        if let Some(tm) =
+                                            this.model.pane_mut(pane).tabs.tab_by_id_mut(id)
+                                        {
+                                            tm.set_lock_mode(TabLockMode::LockedAllowDirChange);
+                                        }
+                                    }
+                                    this.close_modal(window, cx);
+                                    this.reload_pane(pane);
+                                    this.sync_watched_dirs();
+                                    this.persist_state();
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(ctx_menu_item(
+                                "ctx-unlock",
+                                Some(IconName::LockOpen),
+                                t(locale, TextKey::BtnUnlockTab),
+                                None,
+                                cur_lock == TabLockMode::Unlocked,
+                                ui_fs,
+                                pal,
+                                cx.listener(move |this, _ev, window, cx| {
+                                    if let Some(id) =
+                                        this.model.pane(pane).tabs.tabs().get(t_idx).map(|t| t.id)
+                                    {
+                                        if let Some(tm) =
+                                            this.model.pane_mut(pane).tabs.tab_by_id_mut(id)
+                                        {
+                                            tm.set_lock_mode(TabLockMode::Unlocked);
+                                        }
+                                    }
+                                    this.close_modal(window, cx);
+                                    this.persist_state();
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(ctx_divider(pal))
+                            .child(ctx_menu_item(
+                                "ctx-alias",
+                                Some(IconName::Palette),
+                                t(locale, TextKey::BtnSetAlias),
+                                None,
+                                false,
+                                ui_fs,
+                                pal,
+                                cx.listener(move |this, _ev, window, cx| {
+                                    this.open_tab_alias_modal(
+                                        pane,
+                                        t_idx,
+                                        cur_alias.clone(),
+                                        cur_color,
+                                        window,
+                                        cx,
+                                    );
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(ctx_menu_item(
+                                "ctx-new-tab",
+                                Some(IconName::Plus),
+                                t(locale, TextKey::CtxNewTab),
+                                Some(primary_shortcut("T")),
+                                false,
+                                ui_fs,
+                                pal,
+                                cx.listener(move |this, _ev, window, cx| {
+                                    let p = this.model.pane(pane).current_path().clone();
+                                    this.model.pane_mut(pane).tabs.open_tab(p, true);
+                                    this.persist_state();
+                                    this.close_modal(window, cx);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(ctx_menu_item(
+                                "ctx-dup-tab",
+                                Some(IconName::CopyPlus),
+                                t(locale, TextKey::CtxDuplicateTab),
+                                None,
+                                false,
+                                ui_fs,
+                                pal,
+                                cx.listener(move |this, _ev, window, cx| {
+                                    this.model.pane_mut(pane).tabs.duplicate_tab(t_idx);
+                                    this.reload_pane(pane);
+                                    this.persist_state();
+                                    this.close_modal(window, cx);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(ctx_divider(pal))
+                            .child(ctx_menu_item(
+                                "ctx-close-tab",
+                                Some(IconName::X),
+                                t(locale, TextKey::BtnCloseTab),
+                                Some(primary_shortcut("W")),
+                                false,
+                                ui_fs,
+                                pal,
+                                cx.listener(move |this, _ev, window, cx| {
+                                    if let TabCloseResult::Closed(_) =
+                                        this.model.pane_mut(pane).tabs.close_tab(t_idx)
+                                    {
+                                        this.reload_pane(pane);
+                                        this.persist_state();
+                                    }
+                                    this.close_modal(window, cx);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(ctx_menu_item(
+                                "ctx-close-other-tabs",
+                                None,
+                                t(locale, TextKey::CtxCloseOtherTabs),
+                                None,
+                                false,
+                                ui_fs,
+                                pal,
+                                cx.listener(move |this, _ev, window, cx| {
+                                    if this.model.pane_mut(pane).tabs.close_other_tabs(t_idx) > 0 {
+                                        this.reload_pane(pane);
+                                        this.persist_state();
+                                    }
+                                    this.close_modal(window, cx);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(ctx_menu_item(
+                                "ctx-close-right-tabs",
+                                None,
+                                t(locale, TextKey::CtxCloseTabsRight),
+                                None,
+                                false,
+                                ui_fs,
+                                pal,
+                                cx.listener(move |this, _ev, window, cx| {
+                                    if this.model.pane_mut(pane).tabs.close_tabs_to_right(t_idx) > 0
+                                    {
+                                        this.reload_pane(pane);
+                                        this.persist_state();
+                                    }
+                                    this.close_modal(window, cx);
+                                    cx.notify();
+                                }),
+                            ))
+                    }
+                    ContextMenuKind::Item {
+                        target: path,
+                        is_dir,
+                    } => {
+                        let p_open = path.clone();
+                        let p_newtab = path.clone();
+                        let p_opp = path.clone();
+                        let p_ren = path.clone();
+                        let p_copy = path.clone();
+                        let p_term = path.clone();
+                        let p_rev = path.clone();
+                        #[cfg(windows)]
+                        let p_props = path.clone();
+                        let _ = &path;
+
+                        menu_card
+                            .child(ctx_menu_item(
+                                "ctx-open",
+                                Some(if is_dir {
+                                    IconName::FolderOpen
+                                } else {
+                                    IconName::ExternalLink
+                                }),
+                                t(locale, TextKey::CtxOpen),
+                                Some(SharedString::from("Enter")),
+                                false,
+                                ui_fs,
+                                pal,
+                                cx.listener(move |this, _ev, window, cx| {
+                                    if is_dir {
+                                        this.navigate_pane(pane, VfsPath::Local(p_open.clone()));
+                                    } else {
+                                        let _ = open_default(&p_open);
+                                    }
+                                    this.close_modal(window, cx);
+                                    cx.notify();
+                                }),
+                            ))
+                            .when(is_dir, |d| {
+                                d.child(ctx_menu_item(
+                                    "ctx-open-newtab",
+                                    Some(IconName::Plus),
+                                    t(locale, TextKey::CtxOpenInNewTab),
+                                    None,
+                                    false,
+                                    ui_fs,
+                                    pal,
+                                    cx.listener(move |this, _ev, window, cx| {
+                                        this.model
+                                            .pane_mut(pane)
+                                            .tabs
+                                            .open_tab(VfsPath::Local(p_newtab.clone()), true);
+                                        this.reload_pane(pane);
+                                        this.sync_watched_dirs();
+                                        this.persist_state();
+                                        this.close_modal(window, cx);
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(ctx_menu_item(
+                                    "ctx-open-opp",
+                                    Some(IconName::PanelRight),
+                                    t(locale, TextKey::CtxOpenInOppositePane),
+                                    None,
+                                    false,
+                                    ui_fs,
+                                    pal,
+                                    cx.listener(move |this, _ev, window, cx| {
+                                        this.navigate_pane(
+                                            pane.opposite(),
+                                            VfsPath::Local(p_opp.clone()),
+                                        );
+                                        this.close_modal(window, cx);
+                                        cx.notify();
+                                    }),
+                                ))
+                            })
+                            .child(ctx_divider(pal))
+                            .child(ctx_menu_item(
+                                "ctx-f5-copy",
+                                Some(IconName::Copy),
+                                t(locale, TextKey::CtxCopyToOpposite),
+                                Some(SharedString::from("F5")),
+                                false,
+                                ui_fs,
+                                pal,
+                                cx.listener(move |this, _ev, window, cx| {
+                                    let srcs = this.model.pane(pane).effective_selection();
+                                    if let Some(dst) = this
+                                        .model
+                                        .pane(pane.opposite())
+                                        .current_path()
+                                        .as_local()
+                                        .map(std::path::PathBuf::from)
+                                    {
+                                        this.start_transfer(TransferKind::Copy, srcs, dst);
+                                    }
+                                    this.close_modal(window, cx);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(ctx_menu_item(
+                                "ctx-f6-move",
+                                Some(IconName::ArrowRight),
+                                t(locale, TextKey::CtxMoveToOpposite),
+                                Some(SharedString::from("F6")),
+                                false,
+                                ui_fs,
+                                pal,
+                                cx.listener(move |this, _ev, window, cx| {
+                                    let srcs = this.model.pane(pane).effective_selection();
+                                    if let Some(dst) = this
+                                        .model
+                                        .pane(pane.opposite())
+                                        .current_path()
+                                        .as_local()
+                                        .map(std::path::PathBuf::from)
+                                    {
+                                        this.start_transfer(TransferKind::Move, srcs, dst);
+                                    }
+                                    this.close_modal(window, cx);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(ctx_divider(pal))
+                            .child(ctx_menu_item(
+                                "ctx-clip-copy",
+                                Some(IconName::Copy),
+                                t(locale, TextKey::CtxClipCopy),
+                                Some(primary_shortcut("C")),
+                                false,
+                                ui_fs,
+                                pal,
+                                cx.listener(|this, _ev, window, cx| {
+                                    this.copy_or_cut_clipboard(ClipboardOp::Copy);
+                                    this.close_modal(window, cx);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(ctx_menu_item(
+                                "ctx-clip-cut",
+                                Some(IconName::Scissors),
+                                t(locale, TextKey::CtxClipCut),
+                                Some(primary_shortcut("X")),
+                                false,
+                                ui_fs,
+                                pal,
+                                cx.listener(|this, _ev, window, cx| {
+                                    this.copy_or_cut_clipboard(ClipboardOp::Cut);
+                                    this.close_modal(window, cx);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(ctx_menu_item(
+                                "ctx-clip-paste",
+                                Some(IconName::ClipboardPaste),
+                                t(locale, TextKey::CtxClipPaste),
+                                Some(primary_shortcut("V")),
+                                false,
+                                ui_fs,
+                                pal,
+                                cx.listener(|this, _ev, window, cx| {
+                                    this.paste_clipboard();
+                                    this.close_modal(window, cx);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(ctx_divider(pal))
+                            .child(ctx_menu_item(
+                                "ctx-ren",
+                                Some(IconName::Pencil),
+                                t(locale, TextKey::CtxRename),
+                                Some(SharedString::from("F2")),
+                                false,
+                                ui_fs,
+                                pal,
+                                cx.listener(move |this, _ev, window, cx| {
+                                    if let Ok(entry) = LocalFs::stat_sync(&p_ren) {
+                                        this.open_rename_modal(pane, &entry, window, cx);
+                                    } else {
+                                        this.close_modal(window, cx);
+                                    }
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(ctx_menu_item(
+                                "ctx-del",
+                                Some(IconName::Trash),
+                                t(locale, TextKey::CtxDelete),
+                                Some(delete_shortcut()),
+                                false,
+                                ui_fs,
+                                pal,
+                                cx.listener(|this, _ev, window, cx| {
+                                    this.delete_selected(false);
+                                    this.close_modal(window, cx);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(ctx_divider(pal))
+                            .child(ctx_menu_item(
+                                "ctx-copy-path",
+                                Some(IconName::Clipboard),
+                                t(locale, TextKey::BtnCopyPath),
+                                None,
+                                false,
+                                ui_fs,
+                                pal,
+                                cx.listener(move |this, _ev, window, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        p_copy.to_string_lossy().into_owned(),
+                                    ));
+                                    this.status_note = t(locale, TextKey::StatusPathCopied).into();
+                                    this.close_modal(window, cx);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(ctx_menu_item(
+                                "ctx-term",
+                                Some(IconName::SquareTerminal),
+                                t(locale, TextKey::BtnOpenTerminal),
+                                None,
+                                false,
+                                ui_fs,
+                                pal,
+                                cx.listener(move |this, _ev, window, cx| {
+                                    let dir = if p_term.is_dir() {
+                                        p_term.as_path()
+                                    } else {
+                                        p_term.parent().unwrap_or(&p_term)
+                                    };
+                                    let _ = open_terminal_at(
+                                        dir,
+                                        this.config.custom_terminal.as_deref(),
+                                    );
+                                    this.close_modal(window, cx);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(ctx_menu_item(
+                                "ctx-reveal",
+                                Some(IconName::ExternalLink),
+                                t(locale, reveal_key),
+                                None,
+                                false,
+                                ui_fs,
+                                pal,
+                                cx.listener(move |this, _ev, window, cx| {
+                                    let _ = reveal_in_system_explorer(&p_rev);
+                                    this.close_modal(window, cx);
+                                    cx.notify();
+                                }),
+                            ))
+                            .when(cfg!(windows), |d| {
+                                #[cfg(windows)]
+                                {
+                                    d.child(ctx_menu_item(
+                                        "ctx-props",
+                                        Some(IconName::Info),
+                                        t(locale, TextKey::CtxProperties),
+                                        None,
+                                        false,
+                                        ui_fs,
+                                        pal,
+                                        cx.listener(move |this, _ev, window, cx| {
+                                            let _ = rc_platform::show_native_context_menu(
+                                                0,
+                                                &[p_props.clone()],
+                                                0,
+                                                0,
+                                            );
+                                            this.close_modal(window, cx);
+                                            cx.notify();
+                                        }),
+                                    ))
+                                }
+                                #[cfg(not(windows))]
+                                {
+                                    d
+                                }
+                            })
+                    }
+                    ContextMenuKind::BlankArea => {
+                        let cur_sort = self.model.pane(pane).sort_spec;
+                        let sort_btn =
+                            |id: &'static str,
+                             label: &'static str,
+                             field: SortField,
+                             cx: &mut Context<Self>| {
+                                let active = cur_sort.field == field;
+                                let text = if active {
+                                    let arrow = if cur_sort.direction == SortDirection::Asc {
+                                        "↑"
+                                    } else {
+                                        "↓"
+                                    };
+                                    format!("{label}{arrow}")
+                                } else {
+                                    label.to_string()
+                                };
+                                div()
+                                    .id(id)
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(if active {
+                                        pal.bg_button_active
+                                    } else {
+                                        pal.bg_button
+                                    })
+                                    .hover(|s| s.bg(pal.bg_button_hover))
+                                    .cursor_pointer()
+                                    .text_size(px((ui_fs - 1.5).max(10.0)))
+                                    .text_color(pal.text_primary)
+                                    .child(SharedString::from(text))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _ev, _w, cx| {
+                                            this.sort_by(pane, field);
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                        }),
+                                    )
+                            };
+                        let sort_row = div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px((ui_fs - 1.5).max(10.0)))
+                                    .text_color(pal.text_muted)
+                                    .child(t(locale, TextKey::CtxSortLabel)),
+                            )
+                            .child(sort_btn(
+                                "ctx-s-name",
+                                t(locale, TextKey::ColName),
+                                SortField::Name,
+                                cx,
+                            ))
+                            .child(sort_btn(
+                                "ctx-s-ext",
+                                t(locale, TextKey::ColExt),
+                                SortField::Extension,
+                                cx,
+                            ))
+                            .child(sort_btn(
+                                "ctx-s-size",
+                                t(locale, TextKey::ColSize),
+                                SortField::Size,
+                                cx,
+                            ))
+                            .child(sort_btn(
+                                "ctx-s-mod",
+                                t(locale, TextKey::ColModified),
+                                SortField::Modified,
+                                cx,
+                            ));
+
+                        menu_card
+                            .child(ctx_menu_item(
+                                "ctx-new-dir",
+                                Some(IconName::FolderPlus),
+                                t(locale, TextKey::CtxNewFolder),
+                                Some(SharedString::from("F7")),
+                                false,
+                                ui_fs,
+                                pal,
+                                cx.listener(move |this, _ev, window, cx| {
+                                    this.open_new_item_modal(pane, true, window, cx);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(ctx_menu_item(
+                                "ctx-new-file",
+                                Some(IconName::FilePlus),
+                                t(locale, TextKey::CtxNewFile),
+                                Some(SharedString::from("Shift+F4")),
+                                false,
+                                ui_fs,
+                                pal,
+                                cx.listener(move |this, _ev, window, cx| {
+                                    this.open_new_item_modal(pane, false, window, cx);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(ctx_menu_item(
+                                "ctx-blank-paste",
+                                Some(IconName::ClipboardPaste),
+                                t(locale, TextKey::CtxClipPaste),
+                                Some(primary_shortcut("V")),
+                                false,
+                                ui_fs,
+                                pal,
+                                cx.listener(move |this, _ev, window, cx| {
+                                    this.model.active = pane;
+                                    this.paste_clipboard();
+                                    this.close_modal(window, cx);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(ctx_divider(pal))
+                            .child(ctx_menu_item(
+                                "ctx-refresh",
+                                Some(IconName::RefreshCw),
+                                t(locale, TextKey::CtxRefresh),
+                                Some(primary_shortcut("R")),
+                                false,
+                                ui_fs,
+                                pal,
+                                cx.listener(move |this, _ev, window, cx| {
+                                    this.reload_pane(pane);
+                                    this.close_modal(window, cx);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(sort_row)
+                            .child(ctx_menu_item(
+                                "ctx-hidden",
+                                Some(IconName::Eye),
+                                t(locale, TextKey::CtxShowHidden),
+                                Some(primary_shortcut("H")),
+                                self.config.show_hidden,
+                                ui_fs,
+                                pal,
+                                cx.listener(|this, _ev, window, cx| {
+                                    let v = !this.config.show_hidden;
+                                    this.config.show_hidden = v;
+                                    this.model.left.show_hidden = v;
+                                    this.model.right.show_hidden = v;
+                                    this.reload_pane(PaneId::Left);
+                                    this.reload_pane(PaneId::Right);
+                                    this.persist_state();
+                                    this.close_modal(window, cx);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(ctx_divider(pal))
+                            .child(ctx_menu_item(
+                                "ctx-copy-dir",
+                                Some(IconName::Clipboard),
+                                t(locale, TextKey::CtxCopyCurrentPath),
+                                None,
+                                false,
+                                ui_fs,
+                                pal,
+                                cx.listener(move |this, _ev, window, cx| {
+                                    if let Some(p) = this.model.pane(pane).current_path().as_local()
+                                    {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            p.to_string_lossy().into_owned(),
+                                        ));
+                                        this.status_note =
+                                            t(locale, TextKey::StatusPathCopied).into();
+                                    }
+                                    this.close_modal(window, cx);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(ctx_menu_item(
+                                "ctx-blank-term",
+                                Some(IconName::SquareTerminal),
+                                t(locale, TextKey::BtnOpenTerminal),
+                                None,
+                                false,
+                                ui_fs,
+                                pal,
+                                cx.listener(move |this, _ev, window, cx| {
+                                    if let Some(p) = this.model.pane(pane).current_path().as_local()
+                                    {
+                                        let _ = open_terminal_at(
+                                            p,
+                                            this.config.custom_terminal.as_deref(),
+                                        );
+                                    }
+                                    this.close_modal(window, cx);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(ctx_menu_item(
+                                "ctx-blank-reveal",
+                                Some(IconName::ExternalLink),
+                                t(locale, reveal_key),
+                                None,
+                                false,
+                                ui_fs,
+                                pal,
+                                cx.listener(move |this, _ev, window, cx| {
+                                    if let Some(p) = this.model.pane(pane).current_path().as_local()
+                                    {
+                                        let _ = reveal_in_system_explorer(p);
+                                    }
+                                    this.close_modal(window, cx);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(ctx_menu_item(
+                                "ctx-blank-hotlist",
+                                Some(IconName::Star),
+                                t(locale, TextKey::CtxAddToHotlist),
+                                None,
+                                false,
+                                ui_fs,
+                                pal,
+                                cx.listener(move |this, _ev, window, cx| {
+                                    if let Some(p) = this.model.pane(pane).current_path().as_local()
+                                    {
+                                        let title =
+                                            this.model.pane(pane).current_path().display_name();
+                                        this.hotlist.add(title, p.to_path_buf());
+                                        this.status_note =
+                                            t(locale, TextKey::StatusHotlistAdded).into();
+                                        this.persist_state();
+                                    }
+                                    this.close_modal(window, cx);
+                                    cx.notify();
+                                }),
+                            ))
+                    }
+                };
+                Some(menu_card)
             }
             ActiveModal::RightDragMenu {
                 sources,
@@ -1415,9 +1944,16 @@ impl RustCommanderWorkspace {
                     .items_center()
                     .justify_center()
                     .bg(gpui::hsla(0.0, 0.0, 0.0, 0.35))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, window, cx| {
+                            this.close_modal(window, cx);
+                            cx.notify();
+                        }),
+                    )
                     .child(
                         div()
-                            .w(px(440.0))
+                            .w(px(460.0))
                             .p(px(14.0))
                             .rounded(px(8.0))
                             .bg(pal.bg_panel)
@@ -1426,6 +1962,9 @@ impl RustCommanderWorkspace {
                             .flex()
                             .flex_col()
                             .gap(px(6.0))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
                             .child(
                                 div()
                                     .text_size(px(ui_fs + 2.0))
@@ -1435,42 +1974,75 @@ impl RustCommanderWorkspace {
                             .children(self.hotlist.items.iter().enumerate().map(|(i, item)| {
                                 let p = item.path.clone();
                                 div()
-                                    .id(SharedString::from(format!("hl-{i}")))
-                                    .px(px(8.0))
-                                    .py(px(4.0))
-                                    .hover(|s| s.bg(pal.bg_row_hover))
-                                    .cursor_pointer()
-                                    .text_size(px(ui_fs))
-                                    .text_color(pal.text_primary)
-                                    .child(SharedString::from(format!(
-                                        "{}  —  {}",
-                                        item.title,
-                                        p.display()
-                                    )))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _ev, window, cx| {
-                                            this.navigate_pane(
-                                                this.model.active,
-                                                VfsPath::Local(p.clone()),
-                                            );
-                                            this.close_modal(window, cx);
-                                            cx.notify();
-                                        }),
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("hl-{i}")))
+                                            .flex_1()
+                                            .px(px(8.0))
+                                            .py(px(4.0))
+                                            .rounded(px(4.0))
+                                            .hover(|s| s.bg(pal.bg_row_hover))
+                                            .cursor_pointer()
+                                            .text_size(px(ui_fs))
+                                            .text_color(pal.text_primary)
+                                            .overflow_hidden()
+                                            .child(SharedString::from(format!(
+                                                "{}  —  {}",
+                                                item.title,
+                                                p.display()
+                                            )))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _ev, window, cx| {
+                                                    this.navigate_pane(
+                                                        this.model.active,
+                                                        VfsPath::Local(p.clone()),
+                                                    );
+                                                    this.close_modal(window, cx);
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("hl-del-{i}")))
+                                            .p(px(4.0))
+                                            .rounded(px(4.0))
+                                            .hover(|s| s.bg(pal.bg_row_hover))
+                                            .cursor_pointer()
+                                            .child(
+                                                Icon::new(IconName::Trash)
+                                                    .size(px((ui_fs).max(12.0)))
+                                                    .text_color(pal.text_muted),
+                                            )
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _ev, _w, cx| {
+                                                    this.hotlist.remove(i);
+                                                    this.persist_state();
+                                                    cx.notify();
+                                                }),
+                                            ),
                                     )
                             }))
                             .child(menu_item(
                                 "hl-add",
-                                "+ Add current directory",
+                                t(locale, TextKey::HotlistAddCurrent),
                                 ui_fs,
                                 pal,
-                                cx.listener(|this, _ev, _w, cx| {
+                                cx.listener(move |this, _ev, _w, cx| {
                                     if let Some(p) =
                                         this.model.active_pane().current_path().as_local()
                                     {
                                         let title =
                                             this.model.active_pane().current_path().display_name();
                                         this.hotlist.add(title, p.to_path_buf());
+                                        this.status_note =
+                                            t(locale, TextKey::StatusHotlistAdded).into();
                                         this.persist_state();
                                     }
                                     cx.notify();
@@ -1509,14 +2081,22 @@ impl RustCommanderWorkspace {
                     .as_local()
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                let drive_root_str = self
-                    .model
-                    .active_pane()
-                    .current_path()
-                    .as_local()
-                    .and_then(|p| p.ancestors().last())
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| cur_dir_str.clone());
+                #[cfg(windows)]
+                let (scope2_label, scope2_str) = (
+                    t(locale, TextKey::SearchScopeDrive),
+                    self.model
+                        .active_pane()
+                        .current_path()
+                        .as_local()
+                        .and_then(|p| p.ancestors().last())
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| cur_dir_str.clone()),
+                );
+                #[cfg(not(windows))]
+                let (scope2_label, scope2_str) = (
+                    t(locale, TextKey::SearchScopeHome),
+                    std::env::var("HOME").unwrap_or_else(|_| cur_dir_str.clone()),
+                );
 
                 let engine_badge = match used_everything {
                     Some(true) => t(locale, TextKey::SearchUsingEverything),
@@ -1691,12 +2271,12 @@ impl RustCommanderWorkspace {
                                         ))
                                         .child(pill_btn(
                                             "srch-drv".into(),
-                                            t(locale, TextKey::SearchScopeDrive),
+                                            scope2_label,
                                             false,
                                             ui_fs - 0.5,
                                             pal,
                                             cx.listener(move |this, _ev, window, cx| {
-                                                let s = drive_root_str.clone();
+                                                let s = scope2_str.clone();
                                                 this.search_root_input.update(cx, |st, cx| {
                                                     st.set_value(s, window, cx)
                                                 });

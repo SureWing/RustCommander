@@ -306,6 +306,62 @@ impl PaneTabManager {
         TabCloseResult::Closed(id)
     }
 
+    pub fn duplicate_tab(&mut self, index: usize) -> Option<TabId> {
+        let path = self.tabs.get(index)?.current_path.clone();
+        let id = TabId(self.next_id);
+        self.next_id += 1;
+        let insert_at = (index + 1).min(self.tabs.len());
+        self.tabs.insert(insert_at, TabState::new(id, path));
+        self.active_index = insert_at;
+        Some(id)
+    }
+
+    /// Close all unlocked tabs except `keep_index`. Locked tabs are preserved.
+    pub fn close_other_tabs(&mut self, keep_index: usize) -> usize {
+        if keep_index >= self.tabs.len() {
+            return 0;
+        }
+        let keep_id = self.tabs[keep_index].id;
+        let mut kept = Vec::with_capacity(self.tabs.len());
+        let mut closed = 0usize;
+        for (i, tab) in self.tabs.drain(..).enumerate() {
+            if i == keep_index || tab.lock_mode.is_locked() {
+                kept.push(tab);
+            } else {
+                self.closed_history.push(tab);
+                closed += 1;
+            }
+        }
+        self.tabs = kept;
+        self.active_index = self.tabs.iter().position(|t| t.id == keep_id).unwrap_or(0);
+        closed
+    }
+
+    /// Close all unlocked tabs to the right of `from_index`. Locked tabs are preserved.
+    pub fn close_tabs_to_right(&mut self, from_index: usize) -> usize {
+        if from_index >= self.tabs.len() {
+            return 0;
+        }
+        let active_id = self.tabs[self.active_index].id;
+        let mut kept = Vec::with_capacity(self.tabs.len());
+        let mut closed = 0usize;
+        for (i, tab) in self.tabs.drain(..).enumerate() {
+            if i <= from_index || tab.lock_mode.is_locked() {
+                kept.push(tab);
+            } else {
+                self.closed_history.push(tab);
+                closed += 1;
+            }
+        }
+        self.tabs = kept;
+        self.active_index = self
+            .tabs
+            .iter()
+            .position(|t| t.id == active_id)
+            .unwrap_or_else(|| from_index.min(self.tabs.len() - 1));
+        closed
+    }
+
     pub fn reopen_closed_tab(&mut self) -> Option<TabId> {
         let mut tab = self.closed_history.pop()?;
         let id = TabId(self.next_id);
@@ -481,5 +537,37 @@ mod tests {
         assert_eq!(mgr.tabs().len(), 2);
         assert_eq!(mgr.tabs()[0].current_path, root);
         assert_eq!(mgr.active_tab().current_path, VfsPath::Drives);
+    }
+
+    #[test]
+    fn duplicate_and_bulk_close_preserve_locked_tabs() {
+        let mut mgr = PaneTabManager::new(VfsPath::Local("/a".into()));
+        mgr.active_tab_mut().set_lock_mode(TabLockMode::Locked);
+        mgr.open_tab(VfsPath::Local("/b".into()), true);
+        mgr.open_tab(VfsPath::Local("/c".into()), true);
+        mgr.active_tab_mut()
+            .set_lock_mode(TabLockMode::LockedAllowDirChange);
+        mgr.open_tab(VfsPath::Local("/d".into()), true);
+
+        // Duplicate /b at index 1 -> inserted at index 2.
+        let dup_id = mgr.duplicate_tab(1).unwrap();
+        assert_eq!(mgr.tabs().len(), 5);
+        assert_eq!(mgr.tabs()[2].id, dup_id);
+        assert_eq!(mgr.tabs()[2].current_path, VfsPath::Local("/b".into()));
+        assert_eq!(mgr.active_index(), 2);
+
+        // Close tabs to right of index 1 -> closes dup (/b) and /d, keeps locked /c.
+        assert_eq!(mgr.close_tabs_to_right(1), 2);
+        assert_eq!(mgr.tabs().len(), 3);
+        assert_eq!(mgr.tabs()[0].current_path, VfsPath::Local("/a".into()));
+        assert_eq!(mgr.tabs()[1].current_path, VfsPath::Local("/b".into()));
+        assert_eq!(mgr.tabs()[2].current_path, VfsPath::Local("/c".into()));
+
+        // Close other tabs keeping index 0 (/a) -> closes /b, preserves locked /c.
+        assert_eq!(mgr.close_other_tabs(0), 1);
+        assert_eq!(mgr.tabs().len(), 2);
+        assert_eq!(mgr.tabs()[0].current_path, VfsPath::Local("/a".into()));
+        assert_eq!(mgr.tabs()[1].current_path, VfsPath::Local("/c".into()));
+        assert_eq!(mgr.active_index(), 0);
     }
 }

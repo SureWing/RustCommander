@@ -225,6 +225,62 @@ impl PortablePaths {
         })?;
         Ok(())
     }
+
+    /// Prefer portable sibling `config/` & `logs/`; if unwritable (e.g. read-only `.dmg` or
+    /// `/Applications`), automatically fall back to the OS user data directory.
+    pub fn ensure_writable(self) -> Self {
+        self.ensure_writable_with_fallback(platform_user_data_dir())
+    }
+
+    pub fn ensure_writable_with_fallback(self, fallback_base: PathBuf) -> Self {
+        if self.ensure_dirs().is_ok() {
+            let probe = self.config_dir.join(".rc_write_probe");
+            if fs::write(&probe, b"ok").is_ok() {
+                let _ = fs::remove_file(&probe);
+                return self;
+            }
+        }
+        let fallback = Self {
+            config_dir: fallback_base.join("config"),
+            logs_dir: fallback_base.join("logs"),
+            base_dir: fallback_base,
+        };
+        let _ = fallback.ensure_dirs();
+        fallback
+    }
+}
+
+fn platform_user_data_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            return home
+                .join("Library")
+                .join("Application Support")
+                .join("RustCommander");
+        }
+        std::env::temp_dir().join("RustCommander")
+    }
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) {
+            return appdata.join("RustCommander");
+        }
+        if let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+            return home.join(".rust-commander");
+        }
+        std::env::temp_dir().join("RustCommander")
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from) {
+            return xdg.join("rust-commander");
+        }
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            return home.join(".config").join("rust-commander");
+        }
+        std::env::temp_dir().join("rust-commander")
+    }
 }
 
 fn sidecar_path(path: &Path, ext: &str) -> PathBuf {
@@ -364,5 +420,24 @@ hit_test_mode = "name_only"
         let mut cfg: AppConfig = toml::from_str(v2_toml).unwrap();
         assert!(!cfg.migrate_if_needed());
         assert_eq!(cfg.hit_test_mode, HitTestMode::NameOnly);
+    }
+
+    #[test]
+    fn ensure_writable_falls_back_when_base_is_unwritable() {
+        let dir = tempfile::tempdir().unwrap();
+        // Use a regular file as base_dir so creating `config/` fails on all OSes (even as root).
+        let file_as_base = dir.path().join("readonly_blocker");
+        fs::write(&file_as_base, b"x").unwrap();
+        let fallback_base = dir.path().join("fallback");
+
+        let blocked = PortablePaths {
+            config_dir: file_as_base.join("config"),
+            logs_dir: file_as_base.join("logs"),
+            base_dir: file_as_base,
+        };
+        let resolved = blocked.ensure_writable_with_fallback(fallback_base.clone());
+        assert_eq!(resolved.base_dir, fallback_base);
+        assert!(resolved.config_dir.is_dir());
+        assert!(resolved.logs_dir.is_dir());
     }
 }

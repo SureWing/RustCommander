@@ -282,13 +282,114 @@ fn read_clipboard_linux() -> Result<Option<ClipboardFiles>, PlatformError> {
 }
 
 #[cfg(target_os = "macos")]
-fn write_clipboard_macos(_files: &ClipboardFiles) -> Result<(), PlatformError> {
-    Err(PlatformError::Unsupported(
-        "macOS file clipboard write queued for Phase 1.1",
-    ))
+fn macos_clipboard_state() -> &'static std::sync::Mutex<Option<(ClipboardOp, Vec<PathBuf>, i64)>> {
+    static STATE: std::sync::OnceLock<std::sync::Mutex<Option<(ClipboardOp, Vec<PathBuf>, i64)>>> =
+        std::sync::OnceLock::new();
+    STATE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+#[cfg(target_os = "macos")]
+fn write_clipboard_macos(files: &ClipboardFiles) -> Result<(), PlatformError> {
+    use std::process::Command;
+
+    if files.paths.is_empty() {
+        return Ok(());
+    }
+    let script = r#"ObjC.import("AppKit");
+function run(argv) {
+  var pb = $.NSPasteboard.generalPasteboard;
+  pb.clearContents;
+  var arr = $.NSMutableArray.array;
+  for (var i = 0; i < argv.length; i++) {
+    arr.addObject($.NSURL.fileURLWithPath($(argv[i])));
+  }
+  pb.writeObjects(arr);
+  return String(pb.changeCount);
+}"#;
+    let mut cmd = Command::new("osascript");
+    cmd.args(["-l", "JavaScript", "-e", script, "--"]);
+    for p in &files.paths {
+        cmd.arg(p.as_os_str());
+    }
+    let change_count = cmd
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .parse::<i64>()
+                .ok()
+        })
+        .unwrap_or(0);
+    if let Ok(mut guard) = macos_clipboard_state().lock() {
+        *guard = Some((files.op, files.paths.clone(), change_count));
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
 fn read_clipboard_macos() -> Result<Option<ClipboardFiles>, PlatformError> {
+    use std::process::Command;
+
+    let script = r#"ObjC.import("AppKit");
+function run() {
+  var pb = $.NSPasteboard.generalPasteboard;
+  var out = [String(pb.changeCount)];
+  var opts = $({NSPasteboardURLReadingFileURLsOnlyKey: true});
+  var objs = pb.readObjectsForClassesOptions($([$.NSURL]), opts);
+  if (objs) {
+    var count = objs.count;
+    for (var i = 0; i < count; i++) {
+      var u = objs.objectAtIndex(i);
+      if (u && u.isFileURL) {
+        out.push(ObjC.unwrap(u.path));
+      }
+    }
+  }
+  return out.join("\n");
+}"#;
+    let out = Command::new("osascript")
+        .args(["-l", "JavaScript", "-e", script])
+        .output()
+        .ok()
+        .filter(|o| o.status.success());
+    if let Some(output) = out {
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut lines = text.lines();
+        let change_count = lines
+            .next()
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .unwrap_or(-1);
+        let paths: Vec<PathBuf> = lines
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .collect();
+        if !paths.is_empty() {
+            let mut op = ClipboardOp::Copy;
+            if let Ok(guard) = macos_clipboard_state().lock() {
+                if let Some((stored_op, _, stored_cc)) = guard.as_ref() {
+                    if *stored_cc != 0
+                        && *stored_cc == change_count
+                        && *stored_op == ClipboardOp::Cut
+                    {
+                        op = ClipboardOp::Cut;
+                    }
+                }
+            }
+            return Ok(Some(ClipboardFiles { op, paths }));
+        }
+    }
+    if let Ok(guard) = macos_clipboard_state().lock() {
+        if let Some((op, paths, _)) = guard.as_ref() {
+            if !paths.is_empty() {
+                return Ok(Some(ClipboardFiles {
+                    op: *op,
+                    paths: paths.clone(),
+                }));
+            }
+        }
+    }
     Ok(None)
 }

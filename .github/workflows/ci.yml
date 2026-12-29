@@ -102,10 +102,21 @@ jobs:
           codesign --verify --verbose=2 "$APP_DIR"
           cp README.md LICENSE-MIT LICENSE-APACHE dist/RustCommander/
           ditto -c -k --keepParent dist/RustCommander RustCommander-macos-universal-portable.zip
+          mkdir -p dmg_stage
+          ditto "$APP_DIR" dmg_stage/RustCommander.app
+          ln -s /Applications dmg_stage/Applications
+          codesign --verify --verbose=2 dmg_stage/RustCommander.app
+          hdiutil create \
+            -volname "RustCommander" \
+            -srcfolder dmg_stage \
+            -ov -format UDZO \
+            RustCommander-macos-universal.dmg
       - uses: actions/upload-artifact@v4
         with:
-          name: RustCommander-macos-universal-portable
-          path: RustCommander-macos-universal-portable.zip
+          name: RustCommander-macos-universal
+          path: |
+            RustCommander-macos-universal-portable.zip
+            RustCommander-macos-universal.dmg
 
   release:
     needs: [test-core, build-windows, build-linux, build-macos]

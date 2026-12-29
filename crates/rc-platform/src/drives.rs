@@ -92,22 +92,50 @@ fn list_drives_windows() -> Vec<DriveInfo> {
     out
 }
 
+#[cfg(unix)]
+fn unix_disk_space(path: &std::path::Path) -> (Option<u64>, Option<u64>) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(cstr) = CString::new(path.as_os_str().as_bytes()) else {
+        return (None, None);
+    };
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(cstr.as_ptr(), &mut st) };
+    if rc != 0 {
+        return (None, None);
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let block = if st.f_frsize > 0 {
+        st.f_frsize as u64
+    } else {
+        st.f_bsize as u64
+    };
+    #[allow(clippy::unnecessary_cast)]
+    let free = (st.f_bavail as u64).saturating_mul(block);
+    #[allow(clippy::unnecessary_cast)]
+    let total = (st.f_blocks as u64).saturating_mul(block);
+    (Some(free), Some(total))
+}
+
 #[cfg(all(unix, not(target_os = "macos")))]
 fn list_drives_linux() -> Vec<DriveInfo> {
+    let root_path = PathBuf::from("/");
+    let (root_free, root_total) = unix_disk_space(&root_path);
     let mut out = vec![DriveInfo {
         label: "/".to_string(),
-        path: PathBuf::from("/"),
+        path: root_path,
         kind: DriveKind::Root,
-        free_bytes: None,
-        total_bytes: None,
+        free_bytes: root_free,
+        total_bytes: root_total,
     }];
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let (free_bytes, total_bytes) = unix_disk_space(&home);
         out.push(DriveInfo {
             label: "Home".to_string(),
             path: home,
             kind: DriveKind::Fixed,
-            free_bytes: None,
-            total_bytes: None,
+            free_bytes,
+            total_bytes,
         });
     }
     if let Ok(mounts) = std::fs::read_to_string("/proc/mounts") {
@@ -127,12 +155,13 @@ fn list_drives_linux() -> Vec<DriveInfo> {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| mnt.to_string());
+                let (free_bytes, total_bytes) = unix_disk_space(&p);
                 out.push(DriveInfo {
                     label,
                     path: p,
                     kind: DriveKind::Removable,
-                    free_bytes: None,
-                    total_bytes: None,
+                    free_bytes,
+                    total_bytes,
                 });
             }
         }
@@ -142,22 +171,38 @@ fn list_drives_linux() -> Vec<DriveInfo> {
 
 #[cfg(target_os = "macos")]
 fn list_drives_macos() -> Vec<DriveInfo> {
+    let root_path = PathBuf::from("/");
+    let (root_free, root_total) = unix_disk_space(&root_path);
     let mut out = vec![DriveInfo {
         label: "/".to_string(),
-        path: PathBuf::from("/"),
+        path: root_path.clone(),
         kind: DriveKind::Root,
-        free_bytes: None,
-        total_bytes: None,
+        free_bytes: root_free,
+        total_bytes: root_total,
     }];
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let (free_bytes, total_bytes) = unix_disk_space(&home);
+        out.push(DriveInfo {
+            label: "Home".to_string(),
+            path: home,
+            kind: DriveKind::Fixed,
+            free_bytes,
+            total_bytes,
+        });
+    }
     if let Ok(rd) = std::fs::read_dir("/Volumes") {
         for entry in rd.flatten() {
             let p = entry.path();
+            if std::fs::canonicalize(&p).is_ok_and(|c| c == root_path) {
+                continue; // Skip symlink to `/` (e.g. Macintosh HD).
+            }
+            let (free_bytes, total_bytes) = unix_disk_space(&p);
             out.push(DriveInfo {
                 label: entry.file_name().to_string_lossy().into_owned(),
                 path: p,
                 kind: DriveKind::Fixed,
-                free_bytes: None,
-                total_bytes: None,
+                free_bytes,
+                total_bytes,
             });
         }
     }

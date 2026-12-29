@@ -76,7 +76,7 @@ fn init_portable_logging(paths: &PortablePaths) {
 fn main() {
     let cli = parse_args();
     let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("."));
-    let paths = PortablePaths::resolve(&exe_path, cli.config_dir);
+    let paths = PortablePaths::resolve(&exe_path, cli.config_dir).ensure_writable();
     init_portable_logging(&paths);
 
     // Single-instance enforcement unless `--new-window` is explicitly requested.
@@ -117,7 +117,7 @@ fn main() {
     let incoming_rx = instance_guard.as_mut().and_then(|g| g.take_incoming());
 
     gpui_platform::application()
-        .with_assets(gpui_kit_assets::Assets)
+        .with_assets(gpui_kit_assets::AllAssets)
         .run(move |cx| {
             cx.set_global(AppResources {
                 _rt: rt,
