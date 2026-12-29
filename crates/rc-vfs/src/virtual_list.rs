@@ -140,7 +140,10 @@ mod tests {
             )
             .await
             .unwrap();
+        #[cfg(unix)]
         assert_eq!(visible.len(), 2);
+        #[cfg(windows)]
+        assert_eq!(visible.len(), 3); // `.secret` is not hidden on Windows without FILE_ATTRIBUTE_HIDDEN.
 
         let all = fs
             .read_dir(

@@ -65,6 +65,7 @@ fn search_windows_ipc(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(windows))]
     use super::*;
 
     #[test]
