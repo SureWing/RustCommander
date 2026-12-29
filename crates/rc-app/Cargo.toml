@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["linux-gui"]
+linux-gui = ["gpui_platform/wayland", "gpui_platform/x11"]
+
 [[bin]]
 name = "rust-commander"
 path = "src/main.rs"
