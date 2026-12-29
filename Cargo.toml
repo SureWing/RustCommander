@@ -1,0 +1,44 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rc-vfs",
+    "crates/rc-core",
+    "crates/rc-platform",
+    "crates/rc-ui",
+    "crates/rc-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+rc-vfs = { path = "crates/rc-vfs" }
+rc-core = { path = "crates/rc-core" }
+rc-platform = { path = "crates/rc-platform" }
+rc-ui = { path = "crates/rc-ui" }
+
+# UI (strictly confined to rc-ui and rc-app)
+gpui = "=0.3.0"
+gpui_platform = "=0.3.0"
+gpui-component = "1.2"
+raw-window-handle = "0.6"
+
+# Core / async / serialization
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "fs", "sync", "time", "macros"] }
+flume = "0.12"
+bitflags = { version = "2", features = ["serde"] }
+pinyin = "0.11"
+ignore = "0.4"
+notify = "8"
+trash = "5"
+interprocess = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+regex = "1"
+uuid = { version = "1", features = ["v4"] }
+tempfile = "3"

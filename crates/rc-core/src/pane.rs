@@ -1,0 +1,472 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use rc_vfs::{split_name_ext, FileEntry, VfsPath};
+
+use crate::config::{Locale, SplitLayout};
+use crate::i18n::{t, TextKey};
+use crate::sort_filter::{sort_entries, QuickFilter, SortSpec};
+use crate::tabs::{PaneTabManager, TabId};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PaneId {
+    Left,
+    Right,
+}
+
+impl PaneId {
+    pub fn opposite(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DropTargetKind {
+    EmptyArea,
+    Subfolder(PathBuf),
+    TabHeader(TabId),
+    Breadcrumb(PathBuf),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DragModifiers {
+    pub shift: bool,
+    pub ctrl: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DragButton {
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DropIntent {
+    Copy(PathBuf),
+    Move(PathBuf),
+    ContextMenu(PathBuf),
+    Ignored,
+}
+
+/// Resolve the confirmed drag-and-drop semantics:
+/// - Right-drag -> always ContextMenu
+/// - Same-pane onto subfolder -> Move by default (`Ctrl` -> Copy)
+/// - Same-pane onto empty area -> Ignored
+/// - Cross-pane -> Copy by default (`Shift` -> Move)
+pub fn resolve_drop_intent(
+    source_pane: PaneId,
+    target_pane: PaneId,
+    target_dir: PathBuf,
+    target_kind: &DropTargetKind,
+    button: DragButton,
+    mods: DragModifiers,
+) -> DropIntent {
+    if source_pane == target_pane && matches!(target_kind, DropTargetKind::EmptyArea) {
+        return DropIntent::Ignored;
+    }
+    if button == DragButton::Right {
+        return DropIntent::ContextMenu(target_dir);
+    }
+    if source_pane == target_pane {
+        if mods.ctrl {
+            DropIntent::Copy(target_dir)
+        } else {
+            DropIntent::Move(target_dir)
+        }
+    } else if mods.shift {
+        DropIntent::Move(target_dir)
+    } else {
+        DropIntent::Copy(target_dir)
+    }
+}
+
+/// Generate a collision-free same-directory copy name (`foo - 副本.txt` / `foo - Copy.txt`).
+pub fn generate_copy_name(dir: &Path, original_name: &str, is_dir: bool, locale: Locale) -> String {
+    let suffix = t(locale, TextKey::CopySuffix);
+    let (stem, ext) = split_name_ext(original_name, is_dir);
+    let fmt_candidate = |n: usize| -> String {
+        let base = if n == 1 {
+            format!("{stem} - {suffix}")
+        } else {
+            format!("{stem} - {suffix} ({n})")
+        };
+        if ext.is_empty() {
+            base
+        } else {
+            format!("{base}.{ext}")
+        }
+    };
+
+    for n in 1..=10_000 {
+        let candidate = fmt_candidate(n);
+        if !dir.join(&candidate).exists() {
+            return candidate;
+        }
+    }
+    fmt_candidate(10_001)
+}
+
+#[derive(Debug, Clone)]
+pub struct PaneState {
+    pub tabs: PaneTabManager,
+    pub entries: Vec<FileEntry>,
+    pub visible_indices: Vec<usize>,
+    /// Keyboard cursor row within `visible_indices` (separated from `selected_paths`).
+    pub cursor_index: usize,
+    pub selected_paths: HashSet<PathBuf>,
+    pub quick_filter: String,
+    pub sort_spec: SortSpec,
+    pub show_hidden: bool,
+    pub folder_sizes: HashMap<PathBuf, u64>,
+    pub pending_cursor_name: Option<String>,
+    pub is_loading: bool,
+    pub last_error: Option<String>,
+}
+
+impl PaneState {
+    pub fn new(tabs: PaneTabManager, sort_spec: SortSpec, show_hidden: bool) -> Self {
+        Self {
+            tabs,
+            entries: Vec::new(),
+            visible_indices: Vec::new(),
+            cursor_index: 0,
+            selected_paths: HashSet::new(),
+            quick_filter: String::new(),
+            sort_spec,
+            show_hidden,
+            folder_sizes: HashMap::new(),
+            pending_cursor_name: None,
+            is_loading: false,
+            last_error: None,
+        }
+    }
+
+    pub fn current_path(&self) -> &VfsPath {
+        &self.tabs.active_tab().current_path
+    }
+
+    pub fn set_entries(&mut self, mut entries: Vec<FileEntry>) {
+        sort_entries(&mut entries, &self.sort_spec);
+        self.entries = entries;
+        self.selected_paths
+            .retain(|p| self.entries.iter().any(|e| &e.path == p));
+        self.rebuild_visible_indices();
+
+        if let Some(target_name) = self.pending_cursor_name.take() {
+            if let Some(pos) = self
+                .visible_indices
+                .iter()
+                .position(|&idx| self.entries[idx].name == target_name)
+            {
+                self.cursor_index = pos;
+                return;
+            }
+        }
+        if self.visible_indices.is_empty() {
+            self.cursor_index = 0;
+        } else {
+            self.cursor_index = self.cursor_index.min(self.visible_indices.len() - 1);
+        }
+    }
+
+    pub fn set_quick_filter(&mut self, query: String) {
+        self.quick_filter = query;
+        self.rebuild_visible_indices();
+        self.cursor_index = 0;
+    }
+
+    pub fn resort(&mut self, sort_spec: SortSpec) {
+        self.sort_spec = sort_spec;
+        let current_name = self.cursor_entry().map(|e| e.name.clone());
+        sort_entries(&mut self.entries, &self.sort_spec);
+        self.rebuild_visible_indices();
+        if let Some(name) = current_name {
+            if let Some(pos) = self
+                .visible_indices
+                .iter()
+                .position(|&idx| self.entries[idx].name == name)
+            {
+                self.cursor_index = pos;
+            }
+        }
+    }
+
+    pub fn rebuild_visible_indices(&mut self) {
+        self.visible_indices = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                (self.show_hidden || !e.is_hidden())
+                    && QuickFilter::matches(&e.name, &self.quick_filter)
+            })
+            .map(|(i, _)| i)
+            .collect();
+    }
+
+    pub fn visible_entries(&self) -> impl Iterator<Item = &FileEntry> {
+        self.visible_indices.iter().map(|&idx| &self.entries[idx])
+    }
+
+    pub fn visible_len(&self) -> usize {
+        self.visible_indices.len()
+    }
+
+    pub fn cursor_entry(&self) -> Option<&FileEntry> {
+        let &raw_idx = self.visible_indices.get(self.cursor_index)?;
+        self.entries.get(raw_idx)
+    }
+
+    pub fn move_cursor(&mut self, delta: isize) {
+        if self.visible_indices.is_empty() {
+            self.cursor_index = 0;
+            return;
+        }
+        let max = (self.visible_indices.len() - 1) as isize;
+        self.cursor_index = (self.cursor_index as isize + delta).clamp(0, max) as usize;
+    }
+
+    /// Spacebar behavior: toggle selection on cursor item and advance cursor (returns toggled dir if size needed).
+    pub fn toggle_select_and_advance(&mut self) -> Option<PathBuf> {
+        let entry = self.cursor_entry()?.clone();
+        let dir_to_measure = if self.selected_paths.contains(&entry.path) {
+            self.selected_paths.remove(&entry.path);
+            None
+        } else {
+            self.selected_paths.insert(entry.path.clone());
+            if entry.is_dir() {
+                Some(entry.path.clone())
+            } else {
+                None
+            }
+        };
+        self.move_cursor(1);
+        dir_to_measure
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selected_paths.clear();
+    }
+
+    pub fn select_all(&mut self) {
+        for &idx in &self.visible_indices {
+            self.selected_paths.insert(self.entries[idx].path.clone());
+        }
+    }
+
+    /// TC contract: operate on checked selection if non-empty, else fall back to cursor item.
+    pub fn effective_selection(&self) -> Vec<PathBuf> {
+        if !self.selected_paths.is_empty() {
+            self.entries
+                .iter()
+                .filter(|e| self.selected_paths.contains(&e.path))
+                .map(|e| e.path.clone())
+                .collect()
+        } else if let Some(entry) = self.cursor_entry() {
+            vec![entry.path.clone()]
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn navigate_up_with_restore(&mut self) -> Option<VfsPath> {
+        let (target, child_name) = self.tabs.navigate_up()?;
+        self.pending_cursor_name = Some(child_name);
+        self.quick_filter.clear();
+        self.selected_paths.clear();
+        Some(target)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DualPaneModel {
+    pub left: PaneState,
+    pub right: PaneState,
+    pub active: PaneId,
+    pub split: SplitLayout,
+}
+
+impl DualPaneModel {
+    pub fn new(left: PaneState, right: PaneState, split: SplitLayout) -> Self {
+        Self {
+            left,
+            right,
+            active: PaneId::Left,
+            split,
+        }
+    }
+
+    pub fn pane(&self, id: PaneId) -> &PaneState {
+        match id {
+            PaneId::Left => &self.left,
+            PaneId::Right => &self.right,
+        }
+    }
+
+    pub fn pane_mut(&mut self, id: PaneId) -> &mut PaneState {
+        match id {
+            PaneId::Left => &mut self.left,
+            PaneId::Right => &mut self.right,
+        }
+    }
+
+    pub fn active_pane(&self) -> &PaneState {
+        self.pane(self.active)
+    }
+
+    pub fn active_pane_mut(&mut self) -> &mut PaneState {
+        self.pane_mut(self.active)
+    }
+
+    pub fn opposite_pane(&self) -> &PaneState {
+        self.pane(self.active.opposite())
+    }
+
+    pub fn switch_active(&mut self) {
+        self.active = self.active.opposite();
+    }
+
+    pub fn cycle_split(&mut self) {
+        self.split = match self.split {
+            SplitLayout::Vertical => SplitLayout::Horizontal,
+            SplitLayout::Horizontal => SplitLayout::Single,
+            SplitLayout::Single => SplitLayout::Vertical,
+        };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rc_vfs::{EntryKind, FileFlags};
+
+    fn entry(name: &str, dir: bool) -> FileEntry {
+        FileEntry {
+            name: name.into(),
+            stem: name.into(),
+            extension: String::new(),
+            path: PathBuf::from(format!("/root/{name}")),
+            kind: if dir { EntryKind::Dir } else { EntryKind::File },
+            size: 10,
+            modified: None,
+            flags: FileFlags::empty(),
+        }
+    }
+
+    #[test]
+    fn drag_intent_matrix_matches_spec() {
+        let dst = PathBuf::from("/dst");
+        // Cross-pane default Copy, Shift -> Move
+        assert_eq!(
+            resolve_drop_intent(
+                PaneId::Left,
+                PaneId::Right,
+                dst.clone(),
+                &DropTargetKind::EmptyArea,
+                DragButton::Left,
+                DragModifiers::default(),
+            ),
+            DropIntent::Copy(dst.clone())
+        );
+        assert_eq!(
+            resolve_drop_intent(
+                PaneId::Left,
+                PaneId::Right,
+                dst.clone(),
+                &DropTargetKind::EmptyArea,
+                DragButton::Left,
+                DragModifiers {
+                    shift: true,
+                    ctrl: false,
+                },
+            ),
+            DropIntent::Move(dst.clone())
+        );
+        // Same-pane onto subfolder default Move, Ctrl -> Copy
+        let sub = DropTargetKind::Subfolder(dst.clone());
+        assert_eq!(
+            resolve_drop_intent(
+                PaneId::Left,
+                PaneId::Left,
+                dst.clone(),
+                &sub,
+                DragButton::Left,
+                DragModifiers::default(),
+            ),
+            DropIntent::Move(dst.clone())
+        );
+        assert_eq!(
+            resolve_drop_intent(
+                PaneId::Left,
+                PaneId::Left,
+                dst.clone(),
+                &sub,
+                DragButton::Left,
+                DragModifiers {
+                    shift: false,
+                    ctrl: true,
+                },
+            ),
+            DropIntent::Copy(dst.clone())
+        );
+        // Same-pane empty ignored, right-drag -> ContextMenu
+        assert_eq!(
+            resolve_drop_intent(
+                PaneId::Left,
+                PaneId::Left,
+                dst.clone(),
+                &DropTargetKind::EmptyArea,
+                DragButton::Left,
+                DragModifiers::default(),
+            ),
+            DropIntent::Ignored
+        );
+        assert_eq!(
+            resolve_drop_intent(
+                PaneId::Left,
+                PaneId::Right,
+                dst.clone(),
+                &sub,
+                DragButton::Right,
+                DragModifiers::default(),
+            ),
+            DropIntent::ContextMenu(dst)
+        );
+    }
+
+    #[test]
+    fn smart_cursor_restore_and_selection_separation() {
+        let mut pane = PaneState::new(
+            PaneTabManager::new(VfsPath::Local("/a/b/c".into())),
+            SortSpec::default(),
+            false,
+        );
+        let parent = pane.navigate_up_with_restore();
+        assert_eq!(parent, Some(VfsPath::Local("/a/b".into())));
+        pane.set_entries(vec![entry("a", true), entry("c", true), entry("d", true)]);
+        assert_eq!(pane.cursor_entry().unwrap().name, "c");
+
+        // Moving cursor does not affect selected_paths; Space toggles & advances.
+        let measured = pane.toggle_select_and_advance();
+        assert_eq!(measured, Some(PathBuf::from("/root/c")));
+        assert_eq!(pane.cursor_entry().unwrap().name, "d");
+        assert_eq!(pane.effective_selection(), vec![PathBuf::from("/root/c")]);
+    }
+
+    #[test]
+    fn copy_name_avoids_collisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = generate_copy_name(dir.path(), "note.txt", false, Locale::ZhCn);
+        assert_eq!(first, "note - 副本.txt");
+        std::fs::write(dir.path().join(&first), b"x").unwrap();
+        let second = generate_copy_name(dir.path(), "note.txt", false, Locale::ZhCn);
+        assert_eq!(second, "note - 副本 (2).txt");
+        assert_eq!(
+            generate_copy_name(dir.path(), "note.txt", false, Locale::EnUs),
+            "note - Copy.txt"
+        );
+    }
+}

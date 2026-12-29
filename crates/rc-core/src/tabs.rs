@@ -1,0 +1,345 @@
+use std::path::PathBuf;
+
+use rc_vfs::VfsPath;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TabId(pub u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TabLockMode {
+    #[default]
+    Unlocked,
+    /// Pure TC lock: clicking a subfolder spawns a new unlocked tab.
+    Locked,
+    /// TC "Locked, but directory changes allowed": clicking tab header snaps back to `locked_root`.
+    LockedAllowDirChange,
+}
+
+impl TabLockMode {
+    pub fn is_locked(self) -> bool {
+        !matches!(self, Self::Unlocked)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TabColor {
+    None,
+    Blue,
+    Green,
+    Amber,
+    Red,
+    Purple,
+    Teal,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TabState {
+    pub id: TabId,
+    pub current_path: VfsPath,
+    pub locked_root: Option<VfsPath>,
+    pub lock_mode: TabLockMode,
+    pub alias: Option<String>,
+    pub color: TabColor,
+    #[serde(skip)]
+    pub back_stack: Vec<VfsPath>,
+    #[serde(skip)]
+    pub forward_stack: Vec<VfsPath>,
+}
+
+impl TabState {
+    pub fn new(id: TabId, path: VfsPath) -> Self {
+        Self {
+            id,
+            current_path: path,
+            locked_root: None,
+            lock_mode: TabLockMode::Unlocked,
+            alias: None,
+            color: TabColor::None,
+            back_stack: Vec::new(),
+            forward_stack: Vec::new(),
+        }
+    }
+
+    pub fn display_title(&self) -> String {
+        if let Some(alias) = self.alias.as_deref().filter(|s| !s.is_empty()) {
+            return alias.to_string();
+        }
+        self.current_path.display_name()
+    }
+
+    pub fn effective_target_root(&self) -> &VfsPath {
+        self.locked_root.as_ref().unwrap_or(&self.current_path)
+    }
+
+    pub fn set_lock_mode(&mut self, mode: TabLockMode) {
+        self.lock_mode = mode;
+        if mode.is_locked() {
+            if self.locked_root.is_none() {
+                self.locked_root = Some(self.current_path.clone());
+            }
+        } else {
+            self.locked_root = None;
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TabCloseResult {
+    Closed(TabId),
+    BlockedLocked,
+    BlockedLastTab,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PersistedTabs {
+    pub left_active: usize,
+    pub right_active: usize,
+    pub left: Vec<TabState>,
+    pub right: Vec<TabState>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PaneTabManager {
+    tabs: Vec<TabState>,
+    active_index: usize,
+    next_id: u64,
+    closed_history: Vec<TabState>,
+}
+
+impl PaneTabManager {
+    pub fn new(initial_path: VfsPath) -> Self {
+        Self {
+            tabs: vec![TabState::new(TabId(1), initial_path)],
+            active_index: 0,
+            next_id: 2,
+            closed_history: Vec::new(),
+        }
+    }
+
+    pub fn from_persisted(mut tabs: Vec<TabState>, active_index: usize, fallback: VfsPath) -> Self {
+        if tabs.is_empty() {
+            return Self::new(fallback);
+        }
+        let mut max_id = 0u64;
+        for t in &mut tabs {
+            max_id = max_id.max(t.id.0);
+            // Reset LockedAllowDirChange tabs back to their locked root on startup.
+            if t.lock_mode.is_locked() {
+                if let Some(root) = t.locked_root.clone() {
+                    t.current_path = root;
+                } else {
+                    t.locked_root = Some(t.current_path.clone());
+                }
+            }
+            t.back_stack.clear();
+            t.forward_stack.clear();
+        }
+        let active = active_index.min(tabs.len() - 1);
+        Self {
+            tabs,
+            active_index: active,
+            next_id: max_id + 1,
+            closed_history: Vec::new(),
+        }
+    }
+
+    pub fn tabs(&self) -> &[TabState] {
+        &self.tabs
+    }
+
+    pub fn active_index(&self) -> usize {
+        self.active_index
+    }
+
+    pub fn active_tab(&self) -> &TabState {
+        &self.tabs[self.active_index]
+    }
+
+    pub fn active_tab_mut(&mut self) -> &mut TabState {
+        &mut self.tabs[self.active_index]
+    }
+
+    pub fn tab_by_id(&self, id: TabId) -> Option<&TabState> {
+        self.tabs.iter().find(|t| t.id == id)
+    }
+
+    pub fn tab_by_id_mut(&mut self, id: TabId) -> Option<&mut TabState> {
+        self.tabs.iter_mut().find(|t| t.id == id)
+    }
+
+    pub fn open_tab(&mut self, path: VfsPath, activate: bool) -> TabId {
+        let id = TabId(self.next_id);
+        self.next_id += 1;
+        self.tabs.push(TabState::new(id, path));
+        if activate {
+            self.active_index = self.tabs.len() - 1;
+        }
+        id
+    }
+
+    pub fn select_tab(&mut self, index: usize) -> bool {
+        if index < self.tabs.len() {
+            self.active_index = index;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Navigate respecting TC lock semantics. Returns the active TabId after navigation.
+    pub fn navigate(&mut self, target: VfsPath) -> TabId {
+        let current = &self.tabs[self.active_index];
+        if current.lock_mode == TabLockMode::Locked && current.current_path != target {
+            return self.open_tab(target, true);
+        }
+        let tab = &mut self.tabs[self.active_index];
+        if tab.current_path != target {
+            let prev = std::mem::replace(&mut tab.current_path, target);
+            tab.back_stack.push(prev);
+            tab.forward_stack.clear();
+        }
+        tab.id
+    }
+
+    /// Navigate directly to parent directory if local. Returns child name for cursor restore.
+    pub fn navigate_up(&mut self) -> Option<(VfsPath, String)> {
+        let cur_local = self.active_tab().current_path.as_local()?.to_path_buf();
+        let parent = cur_local.parent()?.to_path_buf();
+        let child_name = cur_local.file_name()?.to_string_lossy().into_owned();
+        let target = VfsPath::Local(parent);
+        self.navigate(target.clone());
+        Some((target, child_name))
+    }
+
+    /// Clicking the header of an active `LockedAllowDirChange` tab snaps back to `locked_root`.
+    pub fn click_tab_header(&mut self, index: usize) -> bool {
+        if index >= self.tabs.len() {
+            return false;
+        }
+        if index == self.active_index {
+            let tab = &mut self.tabs[index];
+            if tab.lock_mode == TabLockMode::LockedAllowDirChange {
+                if let Some(root) = tab.locked_root.clone() {
+                    if tab.current_path != root {
+                        let prev = std::mem::replace(&mut tab.current_path, root);
+                        tab.back_stack.push(prev);
+                        tab.forward_stack.clear();
+                        return true;
+                    }
+                }
+            }
+            false
+        } else {
+            self.active_index = index;
+            true
+        }
+    }
+
+    pub fn close_tab(&mut self, index: usize) -> TabCloseResult {
+        if index >= self.tabs.len() {
+            return TabCloseResult::BlockedLastTab;
+        }
+        if self.tabs[index].lock_mode.is_locked() {
+            return TabCloseResult::BlockedLocked;
+        }
+        if self.tabs.len() <= 1 {
+            return TabCloseResult::BlockedLastTab;
+        }
+        let removed = self.tabs.remove(index);
+        let id = removed.id;
+        self.closed_history.push(removed);
+        if self.active_index >= self.tabs.len() {
+            self.active_index = self.tabs.len() - 1;
+        } else if index < self.active_index {
+            self.active_index -= 1;
+        }
+        TabCloseResult::Closed(id)
+    }
+
+    pub fn reopen_closed_tab(&mut self) -> Option<TabId> {
+        let mut tab = self.closed_history.pop()?;
+        let id = TabId(self.next_id);
+        self.next_id += 1;
+        tab.id = id;
+        tab.lock_mode = TabLockMode::Unlocked;
+        tab.locked_root = None;
+        self.tabs.push(tab);
+        self.active_index = self.tabs.len() - 1;
+        Some(id)
+    }
+
+    pub fn go_back(&mut self) -> Option<VfsPath> {
+        let tab = self.active_tab_mut();
+        let prev = tab.back_stack.pop()?;
+        let cur = std::mem::replace(&mut tab.current_path, prev.clone());
+        tab.forward_stack.push(cur);
+        Some(prev)
+    }
+
+    pub fn go_forward(&mut self) -> Option<VfsPath> {
+        let tab = self.active_tab_mut();
+        let next = tab.forward_stack.pop()?;
+        let cur = std::mem::replace(&mut tab.current_path, next.clone());
+        tab.back_stack.push(cur);
+        Some(next)
+    }
+
+    pub fn target_path_for_tab(&self, id: TabId) -> Option<PathBuf> {
+        let tab = self.tab_by_id(id)?;
+        tab.current_path.as_local().map(PathBuf::from)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tc_locked_tab_spawns_new_tab_and_protects_close() {
+        let root = VfsPath::Local(PathBuf::from("/work"));
+        let sub = VfsPath::Local(PathBuf::from("/work/sub"));
+        let mut mgr = PaneTabManager::new(root.clone());
+        mgr.active_tab_mut().set_lock_mode(TabLockMode::Locked);
+
+        mgr.navigate(sub.clone());
+        assert_eq!(mgr.tabs().len(), 2);
+        assert_eq!(mgr.tabs()[0].current_path, root);
+        assert_eq!(mgr.active_tab().current_path, sub);
+        assert_eq!(mgr.close_tab(0), TabCloseResult::BlockedLocked);
+    }
+
+    #[test]
+    fn locked_allow_dir_change_snaps_back_and_resets_on_startup() {
+        let root = VfsPath::Local(PathBuf::from("/projects"));
+        let sub = VfsPath::Local(PathBuf::from("/projects/app"));
+        let mut mgr = PaneTabManager::new(root.clone());
+        mgr.active_tab_mut()
+            .set_lock_mode(TabLockMode::LockedAllowDirChange);
+
+        mgr.navigate(sub.clone());
+        assert_eq!(mgr.tabs().len(), 1);
+        assert_eq!(mgr.active_tab().current_path, sub);
+        assert!(mgr.click_tab_header(0));
+        assert_eq!(mgr.active_tab().current_path, root);
+
+        mgr.navigate(sub);
+        let persisted = mgr.tabs().to_vec();
+        let restored = PaneTabManager::from_persisted(persisted, 0, VfsPath::Local("/".into()));
+        assert_eq!(restored.active_tab().current_path, root);
+    }
+
+    #[test]
+    fn close_and_reopen_unlocked_tab() {
+        let mut mgr = PaneTabManager::new(VfsPath::Local("/a".into()));
+        mgr.open_tab(VfsPath::Local("/b".into()), true);
+        let TabCloseResult::Closed(closed_id) = mgr.close_tab(1) else {
+            panic!("expected closed");
+        };
+        assert_eq!(closed_id, TabId(2));
+        assert!(mgr.reopen_closed_tab().is_some());
+        assert_eq!(mgr.active_tab().current_path, VfsPath::Local("/b".into()));
+    }
+}

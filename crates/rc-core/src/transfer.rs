@@ -1,0 +1,788 @@
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Instant, SystemTime};
+
+use flume::{Receiver, Sender};
+use rc_vfs::{normalize_long_path, FileFlags, LocalFs};
+use thiserror::Error;
+use tokio::sync::Notify;
+use uuid::Uuid;
+
+const CHUNK_SIZE: usize = 1024 * 1024; // 1 MB streaming buffer
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferKind {
+    Copy,
+    Move,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferStatus {
+    Pending,
+    Running,
+    Paused,
+    WaitingConflict,
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+#[derive(Debug, Clone)]
+pub struct TransferProgress {
+    pub job_id: u64,
+    pub kind: TransferKind,
+    pub status: TransferStatus,
+    pub current_file: Option<PathBuf>,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub files_done: usize,
+    pub files_total: usize,
+    pub bytes_per_sec: u64,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConflictInfo {
+    pub job_id: u64,
+    pub source: PathBuf,
+    pub destination: PathBuf,
+    pub src_size: u64,
+    pub dst_size: u64,
+    pub src_modified: Option<SystemTime>,
+    pub dst_modified: Option<SystemTime>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictChoice {
+    Overwrite,
+    Skip,
+    AutoRename,
+    OverwriteIfNewer,
+    Cancel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConflictDecision {
+    pub choice: ConflictChoice,
+    pub apply_to_all: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct TransferJob {
+    pub id: u64,
+    pub kind: TransferKind,
+    pub sources: Vec<PathBuf>,
+    pub destination_dir: PathBuf,
+}
+
+#[derive(Debug, Error)]
+pub enum TransferError {
+    #[error("cannot copy or move directory into itself: {src} -> {dst}")]
+    SelfContainment { src: PathBuf, dst: PathBuf },
+    #[error("transfer cancelled")]
+    Cancelled,
+    #[error("I/O error at {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+#[derive(Debug)]
+pub enum TransferEvent {
+    Progress(TransferProgress),
+    Conflict {
+        info: ConflictInfo,
+        respond: Sender<ConflictDecision>,
+    },
+    Finished(TransferProgress),
+}
+
+#[derive(Debug, Clone)]
+pub struct TransferControl {
+    paused: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
+    resume_notify: Arc<Notify>,
+}
+
+impl Default for TransferControl {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TransferControl {
+    pub fn new() -> Self {
+        Self {
+            paused: Arc::new(AtomicBool::new(false)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            resume_notify: Arc::new(Notify::new()),
+        }
+    }
+
+    pub fn pause(&self) {
+        self.paused.store(true, Ordering::SeqCst);
+    }
+
+    pub fn resume(&self) {
+        self.paused.store(false, Ordering::SeqCst);
+        self.resume_notify.notify_waiters();
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.paused.store(false, Ordering::SeqCst);
+        self.resume_notify.notify_waiters();
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    fn wait_if_paused_sync(&self) -> Result<(), TransferError> {
+        while self.is_paused() {
+            if self.is_cancelled() {
+                return Err(TransferError::Cancelled);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+        if self.is_cancelled() {
+            return Err(TransferError::Cancelled);
+        }
+        Ok(())
+    }
+}
+
+/// Async folder size calculator that skips symlinks and Windows cloud placeholders.
+pub async fn calculate_folder_size(root: PathBuf, cancel: Arc<AtomicBool>) -> u64 {
+    tokio::task::spawn_blocking(move || folder_size_sync(&root, &cancel))
+        .await
+        .unwrap_or(0)
+}
+
+fn folder_size_sync(root: &Path, cancel: &AtomicBool) -> u64 {
+    let mut stack = vec![root.to_path_buf()];
+    let mut total = 0u64;
+    while let Some(dir) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let Ok(entries) = LocalFs::read_dir_sync(
+            &dir,
+            rc_vfs::ReadDirOptions {
+                include_hidden: true,
+            },
+        ) else {
+            continue;
+        };
+        for entry in entries {
+            if cancel.load(Ordering::Relaxed) {
+                return total;
+            }
+            if entry.flags.contains(FileFlags::SYMLINK)
+                || entry.flags.contains(FileFlags::CLOUD_PLACEHOLDER)
+            {
+                continue;
+            }
+            if entry.is_dir() {
+                stack.push(entry.path);
+            } else {
+                total = total.saturating_add(entry.size);
+            }
+        }
+    }
+    total
+}
+
+fn is_self_contained(src: &Path, dst_dir: &Path) -> bool {
+    let src_canon = fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
+    let dst_canon = fs::canonicalize(dst_dir).unwrap_or_else(|_| dst_dir.to_path_buf());
+    dst_canon == src_canon || dst_canon.starts_with(&src_canon)
+}
+
+fn auto_rename_dest(dst: &Path) -> PathBuf {
+    let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+    let name = dst
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let (stem, ext) = rc_vfs::split_name_ext(&name, dst.is_dir());
+    for i in 1..=10_000 {
+        let candidate = if ext.is_empty() {
+            format!("{stem} ({i})")
+        } else {
+            format!("{stem} ({i}).{ext}")
+        };
+        let path = parent.join(candidate);
+        if !path.exists() {
+            return path;
+        }
+    }
+    parent.join(format!("{name}_{}", Uuid::new_v4()))
+}
+
+#[derive(Debug, Default)]
+pub struct TransferEngine;
+
+impl TransferEngine {
+    pub fn spawn_job(job: TransferJob, control: TransferControl) -> Receiver<TransferEvent> {
+        let (tx, rx) = flume::unbounded();
+        tokio::task::spawn_blocking(move || {
+            let final_progress = execute_job_sync(job, control, &tx);
+            let _ = tx.send(TransferEvent::Finished(final_progress));
+        });
+        rx
+    }
+}
+
+struct FileOp {
+    src: PathBuf,
+    dst: PathBuf,
+    size: u64,
+    is_dir: bool,
+}
+
+fn collect_ops(sources: &[PathBuf], dst_dir: &Path) -> Result<(Vec<FileOp>, u64), TransferError> {
+    let mut ops = Vec::new();
+    let mut total_bytes = 0u64;
+    for src in sources {
+        let meta = fs::symlink_metadata(src).map_err(|source| TransferError::Io {
+            path: src.clone(),
+            source,
+        })?;
+        let name = src.file_name().ok_or_else(|| TransferError::Io {
+            path: src.clone(),
+            source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing file name"),
+        })?;
+        let target = dst_dir.join(name);
+        if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+            if is_self_contained(src, dst_dir) {
+                return Err(TransferError::SelfContainment {
+                    src: src.clone(),
+                    dst: target,
+                });
+            }
+            walk_dir_ops(src, &target, &mut ops, &mut total_bytes)?;
+        } else {
+            let size = if meta.file_type().is_symlink() {
+                0
+            } else {
+                meta.len()
+            };
+            total_bytes = total_bytes.saturating_add(size);
+            ops.push(FileOp {
+                src: src.clone(),
+                dst: target,
+                size,
+                is_dir: false,
+            });
+        }
+    }
+    Ok((ops, total_bytes))
+}
+
+fn walk_dir_ops(
+    src_dir: &Path,
+    dst_dir: &Path,
+    ops: &mut Vec<FileOp>,
+    total_bytes: &mut u64,
+) -> Result<(), TransferError> {
+    ops.push(FileOp {
+        src: src_dir.to_path_buf(),
+        dst: dst_dir.to_path_buf(),
+        size: 0,
+        is_dir: true,
+    });
+    let rd = fs::read_dir(src_dir).map_err(|source| TransferError::Io {
+        path: src_dir.to_path_buf(),
+        source,
+    })?;
+    for item in rd {
+        let entry = item.map_err(|source| TransferError::Io {
+            path: src_dir.to_path_buf(),
+            source,
+        })?;
+        let child_src = entry.path();
+        let child_dst = dst_dir.join(entry.file_name());
+        let meta = fs::symlink_metadata(&child_src).map_err(|source| TransferError::Io {
+            path: child_src.clone(),
+            source,
+        })?;
+        // Never follow directory symlinks during recursive copy/move.
+        if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+            walk_dir_ops(&child_src, &child_dst, ops, total_bytes)?;
+        } else {
+            let size = if meta.file_type().is_symlink() {
+                0
+            } else {
+                meta.len()
+            };
+            *total_bytes = total_bytes.saturating_add(size);
+            ops.push(FileOp {
+                src: child_src,
+                dst: child_dst,
+                size,
+                is_dir: false,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn execute_job_sync(
+    job: TransferJob,
+    control: TransferControl,
+    tx: &Sender<TransferEvent>,
+) -> TransferProgress {
+    let start = Instant::now();
+    let mut progress = TransferProgress {
+        job_id: job.id,
+        kind: job.kind,
+        status: TransferStatus::Running,
+        current_file: None,
+        bytes_done: 0,
+        bytes_total: 0,
+        files_done: 0,
+        files_total: 0,
+        bytes_per_sec: 0,
+        error: None,
+    };
+
+    // Fast path for Move: try O(1) rename per top-level item if target doesn't exist.
+    if job.kind == TransferKind::Move {
+        let mut remaining = Vec::new();
+        for src in &job.sources {
+            let name = match src.file_name() {
+                Some(n) => n,
+                None => continue,
+            };
+            let dst = job.destination_dir.join(name);
+            let meta = fs::symlink_metadata(src);
+            if let Ok(m) = &meta {
+                if m.file_type().is_dir()
+                    && !m.file_type().is_symlink()
+                    && is_self_contained(src, &job.destination_dir)
+                {
+                    progress.status = TransferStatus::Failed;
+                    progress.error = Some(
+                        TransferError::SelfContainment {
+                            src: src.clone(),
+                            dst,
+                        }
+                        .to_string(),
+                    );
+                    return progress;
+                }
+            }
+            if !dst.exists()
+                && fs::rename(normalize_long_path(src), normalize_long_path(&dst)).is_ok()
+            {
+                progress.files_done += 1;
+                progress.files_total += 1;
+            } else {
+                remaining.push(src.clone());
+            }
+        }
+        if remaining.is_empty() {
+            progress.status = TransferStatus::Completed;
+            return progress;
+        }
+        return run_stream_ops(
+            job.id,
+            job.kind,
+            &remaining,
+            &job.destination_dir,
+            control,
+            tx,
+            progress,
+            start,
+        );
+    }
+
+    run_stream_ops(
+        job.id,
+        job.kind,
+        &job.sources,
+        &job.destination_dir,
+        control,
+        tx,
+        progress,
+        start,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_stream_ops(
+    job_id: u64,
+    kind: TransferKind,
+    sources: &[PathBuf],
+    dst_dir: &Path,
+    control: TransferControl,
+    tx: &Sender<TransferEvent>,
+    mut progress: TransferProgress,
+    start: Instant,
+) -> TransferProgress {
+    let (ops, total_bytes) = match collect_ops(sources, dst_dir) {
+        Ok(v) => v,
+        Err(e) => {
+            progress.status = TransferStatus::Failed;
+            progress.error = Some(e.to_string());
+            return progress;
+        }
+    };
+    progress.files_total += ops.iter().filter(|o| !o.is_dir).count();
+    progress.bytes_total = total_bytes;
+    let _ = tx.send(TransferEvent::Progress(progress.clone()));
+
+    let mut sticky_choice: Option<ConflictChoice> = None;
+
+    for op in &ops {
+        if let Err(TransferError::Cancelled) = control.wait_if_paused_sync() {
+            progress.status = TransferStatus::Cancelled;
+            return progress;
+        }
+        if op.is_dir {
+            if let Err(source) = fs::create_dir_all(normalize_long_path(&op.dst)) {
+                progress.status = TransferStatus::Failed;
+                progress.error = Some(source.to_string());
+                return progress;
+            }
+            continue;
+        }
+
+        progress.current_file = Some(op.src.clone());
+        let mut target_dst = op.dst.clone();
+
+        if target_dst.exists() {
+            let src_meta = fs::symlink_metadata(&op.src).ok();
+            let dst_meta = fs::symlink_metadata(&target_dst).ok();
+            let choice = if let Some(c) = sticky_choice {
+                c
+            } else {
+                progress.status = TransferStatus::WaitingConflict;
+                let _ = tx.send(TransferEvent::Progress(progress.clone()));
+                let (resp_tx, resp_rx) = flume::bounded(1);
+                let info = ConflictInfo {
+                    job_id,
+                    source: op.src.clone(),
+                    destination: target_dst.clone(),
+                    src_size: src_meta.as_ref().map(|m| m.len()).unwrap_or(op.size),
+                    dst_size: dst_meta.as_ref().map(|m| m.len()).unwrap_or(0),
+                    src_modified: src_meta.as_ref().and_then(|m| m.modified().ok()),
+                    dst_modified: dst_meta.as_ref().and_then(|m| m.modified().ok()),
+                };
+                if tx
+                    .send(TransferEvent::Conflict {
+                        info,
+                        respond: resp_tx,
+                    })
+                    .is_err()
+                {
+                    progress.status = TransferStatus::Cancelled;
+                    return progress;
+                }
+                match resp_rx.recv() {
+                    Ok(decision) => {
+                        if decision.apply_to_all {
+                            sticky_choice = Some(decision.choice);
+                        }
+                        decision.choice
+                    }
+                    Err(_) => ConflictChoice::Cancel,
+                }
+            };
+            progress.status = TransferStatus::Running;
+            match choice {
+                ConflictChoice::Skip => {
+                    progress.files_done += 1;
+                    progress.bytes_done = progress.bytes_done.saturating_add(op.size);
+                    continue;
+                }
+                ConflictChoice::OverwriteIfNewer => {
+                    let sm = src_meta.and_then(|m| m.modified().ok());
+                    let dm = dst_meta.and_then(|m| m.modified().ok());
+                    if sm <= dm {
+                        progress.files_done += 1;
+                        progress.bytes_done = progress.bytes_done.saturating_add(op.size);
+                        continue;
+                    }
+                }
+                ConflictChoice::AutoRename => {
+                    target_dst = auto_rename_dest(&target_dst);
+                }
+                ConflictChoice::Overwrite => {}
+                ConflictChoice::Cancel => {
+                    progress.status = TransferStatus::Cancelled;
+                    return progress;
+                }
+            }
+        }
+
+        if let Some(parent) = target_dst.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+
+        match stream_copy_file(&op.src, &target_dst, &control, &mut progress, start, tx) {
+            Ok(()) => {
+                if kind == TransferKind::Move {
+                    let _ = fs::remove_file(normalize_long_path(&op.src));
+                }
+                progress.files_done += 1;
+                let _ = tx.send(TransferEvent::Progress(progress.clone()));
+            }
+            Err(TransferError::Cancelled) => {
+                progress.status = TransferStatus::Cancelled;
+                return progress;
+            }
+            Err(e) => {
+                progress.status = TransferStatus::Failed;
+                progress.error = Some(e.to_string());
+                return progress;
+            }
+        }
+    }
+
+    if kind == TransferKind::Move {
+        for src in sources {
+            if src.is_dir()
+                && !src
+                    .symlink_metadata()
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(true)
+            {
+                let _ = fs::remove_dir_all(normalize_long_path(src));
+            }
+        }
+    }
+
+    progress.status = TransferStatus::Completed;
+    progress
+}
+
+fn stream_copy_file(
+    src: &Path,
+    dst: &Path,
+    control: &TransferControl,
+    progress: &mut TransferProgress,
+    start: Instant,
+    tx: &Sender<TransferEvent>,
+) -> Result<(), TransferError> {
+    let src_norm = normalize_long_path(src);
+    let dst_norm = normalize_long_path(dst);
+    let src_meta = fs::symlink_metadata(&src_norm).map_err(|source| TransferError::Io {
+        path: src.to_path_buf(),
+        source,
+    })?;
+    let mtime = src_meta.modified().ok();
+
+    let tmp_name = format!(".rc_part_{}", Uuid::new_v4());
+    let tmp_path = dst_norm
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(tmp_name);
+
+    let result = (|| -> Result<(), TransferError> {
+        let mut reader = File::open(&src_norm).map_err(|source| TransferError::Io {
+            path: src.to_path_buf(),
+            source,
+        })?;
+        let mut writer = File::create(&tmp_path).map_err(|source| TransferError::Io {
+            path: tmp_path.clone(),
+            source,
+        })?;
+        let mut buf = vec![0u8; CHUNK_SIZE];
+        let mut last_emit = Instant::now();
+
+        loop {
+            control.wait_if_paused_sync()?;
+            let n = reader.read(&mut buf).map_err(|source| TransferError::Io {
+                path: src.to_path_buf(),
+                source,
+            })?;
+            if n == 0 {
+                break;
+            }
+            writer
+                .write_all(&buf[..n])
+                .map_err(|source| TransferError::Io {
+                    path: tmp_path.clone(),
+                    source,
+                })?;
+            progress.bytes_done = progress.bytes_done.saturating_add(n as u64);
+            let elapsed = start.elapsed().as_secs_f64().max(0.001);
+            progress.bytes_per_sec = (progress.bytes_done as f64 / elapsed) as u64;
+            if last_emit.elapsed().as_millis() >= 60 {
+                let _ = tx.send(TransferEvent::Progress(progress.clone()));
+                last_emit = Instant::now();
+            }
+        }
+        writer.sync_all().map_err(|source| TransferError::Io {
+            path: tmp_path.clone(),
+            source,
+        })?;
+        drop(writer);
+
+        if let Some(mt) = mtime {
+            if let Ok(f) = fs::OpenOptions::new().write(true).open(&tmp_path) {
+                let _ = f.set_modified(mt);
+            }
+        }
+
+        if fs::rename(&tmp_path, &dst_norm).is_err() {
+            let _ = fs::remove_file(&dst_norm);
+            fs::rename(&tmp_path, &dst_norm).map_err(|source| TransferError::Io {
+                path: dst.to_path_buf(),
+                source,
+            })?;
+        }
+        Ok(())
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn streaming_copy_and_self_containment_guard() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        let dst_dir = tmp.path().join("dst");
+        fs::create_dir_all(src_dir.join("sub")).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+        fs::write(src_dir.join("a.bin"), vec![42u8; 2048]).unwrap();
+
+        let rx = TransferEngine::spawn_job(
+            TransferJob {
+                id: 1,
+                kind: TransferKind::Copy,
+                sources: vec![src_dir.clone()],
+                destination_dir: dst_dir.clone(),
+            },
+            TransferControl::new(),
+        );
+        let mut finished = None;
+        while let Ok(ev) = rx.recv() {
+            if let TransferEvent::Finished(p) = ev {
+                finished = Some(p);
+                break;
+            }
+        }
+        assert_eq!(finished.unwrap().status, TransferStatus::Completed);
+        assert_eq!(fs::read(dst_dir.join("src/a.bin")).unwrap().len(), 2048);
+
+        // Self-containment must fail cleanly.
+        let rx2 = TransferEngine::spawn_job(
+            TransferJob {
+                id: 2,
+                kind: TransferKind::Copy,
+                sources: vec![src_dir.clone()],
+                destination_dir: src_dir.join("sub"),
+            },
+            TransferControl::new(),
+        );
+        let mut failed = None;
+        while let Ok(ev) = rx2.recv() {
+            if let TransferEvent::Finished(p) = ev {
+                failed = Some(p);
+                break;
+            }
+        }
+        assert_eq!(failed.unwrap().status, TransferStatus::Failed);
+    }
+
+    #[tokio::test]
+    async fn conflict_resolution_overwrite_and_autorename() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("a.txt");
+        let dst_dir = tmp.path().join("dst");
+        fs::create_dir_all(&dst_dir).unwrap();
+        fs::write(&src, b"new").unwrap();
+        fs::write(dst_dir.join("a.txt"), b"old").unwrap();
+
+        let rx = TransferEngine::spawn_job(
+            TransferJob {
+                id: 3,
+                kind: TransferKind::Copy,
+                sources: vec![src],
+                destination_dir: dst_dir.clone(),
+            },
+            TransferControl::new(),
+        );
+        while let Ok(ev) = rx.recv() {
+            match ev {
+                TransferEvent::Conflict { respond, .. } => {
+                    respond
+                        .send(ConflictDecision {
+                            choice: ConflictChoice::AutoRename,
+                            apply_to_all: true,
+                        })
+                        .unwrap();
+                }
+                TransferEvent::Finished(p) => {
+                    assert_eq!(p.status, TransferStatus::Completed);
+                    break;
+                }
+                TransferEvent::Progress(_) => {}
+            }
+        }
+        assert_eq!(fs::read(dst_dir.join("a.txt")).unwrap(), b"old");
+        assert_eq!(fs::read(dst_dir.join("a (1).txt")).unwrap(), b"new");
+    }
+
+    #[tokio::test]
+    async fn cancelled_transfer_leaves_no_partial_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("file.bin");
+        let dst_dir = tmp.path().join("dst");
+        fs::create_dir_all(&dst_dir).unwrap();
+        fs::write(&src, vec![7u8; 4096]).unwrap();
+        let ctrl = TransferControl::new();
+        ctrl.cancel();
+        let rx = TransferEngine::spawn_job(
+            TransferJob {
+                id: 4,
+                kind: TransferKind::Copy,
+                sources: vec![src],
+                destination_dir: dst_dir.clone(),
+            },
+            ctrl,
+        );
+        while let Ok(ev) = rx.recv() {
+            if let TransferEvent::Finished(p) = ev {
+                assert_eq!(p.status, TransferStatus::Cancelled);
+                break;
+            }
+        }
+        assert_eq!(fs::read_dir(&dst_dir).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn folder_size_skips_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(root.join("local.bin"), vec![0u8; 100]).unwrap();
+        fs::write(outside.join("big.bin"), vec![0u8; 10_000]).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+
+        let size = calculate_folder_size(root, Arc::new(AtomicBool::new(false))).await;
+        assert_eq!(size, 100);
+    }
+}
