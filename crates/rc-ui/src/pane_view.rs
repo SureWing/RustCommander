@@ -108,7 +108,7 @@ pub fn tab_lock_badge(mode: TabLockMode) -> &'static str {
     match mode {
         TabLockMode::Unlocked => "",
         TabLockMode::Locked => "[L] ",
-        TabLockMode::LockedAllowDirChange => "[*] ",
+        TabLockMode::LockedAllowDirChange => "[L*] ",
     }
 }
 

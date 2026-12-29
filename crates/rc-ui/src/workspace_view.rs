@@ -1,12 +1,12 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use flume::{Receiver, Sender};
 use gpui::{
     div, prelude::*, px, uniform_list, App, ClipboardItem, Context, ExternalPaths, FocusHandle,
-    Focusable, Modifiers, MouseButton, NavigationDirection, SharedString, Window,
+    Focusable, Modifiers, MouseButton, NavigationDirection, Pixels, Point, SharedString, Window,
 };
 use rc_core::{
     atomic_write_toml, calculate_folder_size, generate_copy_name, hits_to_virtual_entries,
@@ -91,6 +91,7 @@ enum ActiveModal {
         pane: PaneId,
         target: Option<PathBuf>,
         tab_index: Option<usize>,
+        position: Point<Pixels>,
     },
     RightDragMenu {
         sources: Vec<PathBuf>,
@@ -118,6 +119,9 @@ pub struct RustCommanderWorkspace {
     search_cancel: Option<Arc<AtomicBool>>,
     modal: ActiveModal,
     status_note: String,
+    item_click_consumed_pos: Option<Point<Pixels>>,
+    last_empty_click: Option<(PaneId, Instant, Point<Pixels>)>,
+    last_item_click: Option<(PaneId, PathBuf, Instant)>,
 }
 
 impl Focusable for RustCommanderWorkspace {
@@ -231,6 +235,9 @@ impl RustCommanderWorkspace {
             search_cancel: None,
             modal: ActiveModal::None,
             status_note: String::new(),
+            item_click_consumed_pos: None,
+            last_empty_click: None,
+            last_item_click: None,
         };
 
         this.refresh_drives();
@@ -943,6 +950,34 @@ impl RustCommanderWorkspace {
         }
     }
 
+    fn handle_empty_space_mouse_down(
+        &mut self,
+        pane: PaneId,
+        pos: Point<Pixels>,
+        click_count: usize,
+    ) {
+        if self.item_click_consumed_pos.take() == Some(pos) {
+            return;
+        }
+        self.model.active = pane;
+        let now = Instant::now();
+        let is_double = click_count >= 2
+            || self
+                .last_empty_click
+                .is_some_and(|(prev_pane, prev_time, prev_pos)| {
+                    prev_pane == pane
+                        && now.duration_since(prev_time) <= Duration::from_millis(450)
+                        && (f32::from(pos.x) - f32::from(prev_pos.x)).abs() <= 8.0
+                        && (f32::from(pos.y) - f32::from(prev_pos.y)).abs() <= 8.0
+                });
+        if is_double {
+            self.last_empty_click = None;
+            self.navigate_up(pane);
+        } else {
+            self.last_empty_click = Some((pane, now, pos));
+        }
+    }
+
     fn sort_by(&mut self, pane: PaneId, field: SortField) {
         let mut spec = self.model.pane(pane).sort_spec;
         spec.direction = if spec.field == field && spec.direction == SortDirection::Asc {
@@ -1118,11 +1153,12 @@ impl RustCommanderWorkspace {
                 )
                 .on_mouse_down(
                     MouseButton::Right,
-                    cx.listener(move |this, _ev, _w, cx| {
+                    cx.listener(move |this, ev: &gpui::MouseDownEvent, _w, cx| {
                         this.modal = ActiveModal::ContextMenu {
                             pane,
                             target: None,
                             tab_index: Some(idx),
+                            position: ev.position,
                         };
                         cx.notify();
                     }),
@@ -1171,7 +1207,11 @@ impl RustCommanderWorkspace {
             .w_full()
             .h(px(26.0))
             .px(px(6.0))
-            .bg(pal.bg_header)
+            .bg(if is_active {
+                pal.bg_header_active
+            } else {
+                pal.bg_header
+            })
             .border_b_1()
             .border_color(pal.border)
             .overflow_hidden();
@@ -1342,13 +1382,29 @@ impl RustCommanderWorkspace {
                                 .text_size(px(13.0))
                                 .text_color(pal.text_secondary)
                                 .hover(|s| s.bg(pal.bg_row_hover))
-                                .on_click(move |ev, _w, cx| {
-                                    if ev.click_count() >= 2 {
-                                        ent.update(cx, |this, cx| {
+                                .on_mouse_down(MouseButton::Left, move |ev, _w, cx| {
+                                    ent.update(cx, |this, cx| {
+                                        this.item_click_consumed_pos = Some(ev.position);
+                                        this.model.active = pane;
+                                        let now = Instant::now();
+                                        let up_marker = PathBuf::from("..");
+                                        let is_double = ev.click_count >= 2
+                                            || this.last_item_click.as_ref().is_some_and(
+                                                |(p, path, t)| {
+                                                    *p == pane
+                                                        && *path == up_marker
+                                                        && now.duration_since(*t)
+                                                            <= Duration::from_millis(450)
+                                                },
+                                            );
+                                        if is_double {
+                                            this.last_item_click = None;
                                             this.navigate_up(pane);
-                                            cx.notify();
-                                        });
-                                    }
+                                        } else {
+                                            this.last_item_click = Some((pane, up_marker, now));
+                                        }
+                                        cx.notify();
+                                    });
                                 })
                                 .child("[..]")
                                 .into_any_element(),
@@ -1359,7 +1415,13 @@ impl RustCommanderWorkspace {
                     let entry = &list_entries[idx];
                     let is_sel = selected.contains(&entry.path);
                     let is_cur = is_active && idx == cursor_idx;
-                    let row_bg = if is_sel { pal.bg_row_selected } else { bg };
+                    let row_bg = if is_sel {
+                        pal.bg_row_selected
+                    } else if is_cur {
+                        pal.bg_row_hover
+                    } else {
+                        bg
+                    };
                     let icon = if entry.is_dir() { "[D]" } else { "   " };
                     let display_name =
                         if ext_mode == ExtensionColumnMode::Separate && !entry.is_dir() {
@@ -1383,7 +1445,6 @@ impl RustCommanderWorkspace {
                     let path_ctx = entry.path.clone();
                     let is_dir = entry.is_dir();
                     let ent_click = entity.clone();
-                    let ent_empty = entity.clone();
                     let ent_drop = entity.clone();
                     let ent_ctx = entity.clone();
                     let ent_row_click = entity.clone();
@@ -1405,26 +1466,41 @@ impl RustCommanderWorkspace {
                         .items_center()
                         .gap(px(4.0))
                         .cursor_pointer()
-                        .on_click(move |ev, _w, cx| {
+                        .on_mouse_down(MouseButton::Left, move |ev, _w, cx| {
                             let path_c = path_click.clone();
                             ent_click.update(cx, |this, cx| {
+                                this.item_click_consumed_pos = Some(ev.position);
                                 this.model.active = pane;
                                 let pstate = this.model.pane_mut(pane);
                                 pstate.cursor_index = idx;
-                                if ev.modifiers().control {
+                                let now = Instant::now();
+                                let is_double = ev.click_count >= 2
+                                    || this.last_item_click.as_ref().is_some_and(
+                                        |(p, prev_path, t)| {
+                                            *p == pane
+                                                && *prev_path == path_c
+                                                && now.duration_since(*t)
+                                                    <= Duration::from_millis(450)
+                                        },
+                                    );
+                                let pstate = this.model.pane_mut(pane);
+                                if ev.modifiers.control {
                                     if !pstate.selected_paths.remove(&path_c) {
                                         pstate.selected_paths.insert(path_c.clone());
                                     }
-                                } else if ev.click_count() == 1 {
+                                } else if !is_double {
                                     pstate.selected_paths.clear();
                                     pstate.selected_paths.insert(path_c.clone());
                                 }
-                                if ev.click_count() >= 2 {
+                                if is_double {
+                                    this.last_item_click = None;
                                     if is_dir {
                                         this.navigate_pane(pane, VfsPath::Local(path_c));
                                     } else {
                                         let _ = open_default(&path_c);
                                     }
+                                } else {
+                                    this.last_item_click = Some((pane, path_c, now));
                                 }
                                 cx.notify();
                             });
@@ -1445,38 +1521,12 @@ impl RustCommanderWorkspace {
                                 .child(SharedString::from(display_name)),
                         );
 
-                    // DOpus/XYplorer NameOnly mode: trailing blank space double-click -> Navigate Up!
+                    // DOpus/XYplorer NameOnly mode: do NOT consume trailing clicks so they
+                    // bubble to `list_area` where double-clicking anywhere navigates up.
                     let trailing_zone = div()
                         .id(SharedString::from(format!("tr-{pane:?}-{idx}")))
                         .flex_1()
-                        .h_full()
-                        .on_click(move |ev, _w, cx| {
-                            if hit_mode == HitTestMode::NameOnly {
-                                if ev.click_count() >= 2 {
-                                    ent_empty.update(cx, |this, cx| {
-                                        this.navigate_up(pane);
-                                        cx.notify();
-                                    });
-                                }
-                            } else {
-                                let p = path_row_click.clone();
-                                ent_row_click.update(cx, |this, cx| {
-                                    this.model.active = pane;
-                                    let ps = this.model.pane_mut(pane);
-                                    ps.cursor_index = idx;
-                                    ps.selected_paths.clear();
-                                    ps.selected_paths.insert(p.clone());
-                                    if ev.click_count() >= 2 {
-                                        if is_dir {
-                                            this.navigate_pane(pane, VfsPath::Local(p));
-                                        } else {
-                                            let _ = open_default(&p);
-                                        }
-                                    }
-                                    cx.notify();
-                                });
-                            }
-                        });
+                        .h_full();
 
                     rows.push(
                         div()
@@ -1488,11 +1538,50 @@ impl RustCommanderWorkspace {
                             .h(px(row_h))
                             .px(px(8.0))
                             .bg(row_bg)
-                            .when(is_cur, |d| d.border_1().border_color(pal.bg_cursor_ring))
                             .hover(|s| s.bg(pal.bg_row_hover))
+                            .when(hit_mode == HitTestMode::FullRow, |d| {
+                                d.on_mouse_down(MouseButton::Left, move |ev, _w, cx| {
+                                    let p = path_row_click.clone();
+                                    ent_row_click.update(cx, |this, cx| {
+                                        if this.item_click_consumed_pos == Some(ev.position) {
+                                            return;
+                                        }
+                                        this.item_click_consumed_pos = Some(ev.position);
+                                        this.model.active = pane;
+                                        let now = Instant::now();
+                                        let is_double = ev.click_count >= 2
+                                            || this.last_item_click.as_ref().is_some_and(
+                                                |(prev_pane, prev_path, t)| {
+                                                    *prev_pane == pane
+                                                        && *prev_path == p
+                                                        && now.duration_since(*t)
+                                                            <= Duration::from_millis(450)
+                                                },
+                                            );
+                                        let ps = this.model.pane_mut(pane);
+                                        ps.cursor_index = idx;
+                                        if !is_double {
+                                            ps.selected_paths.clear();
+                                            ps.selected_paths.insert(p.clone());
+                                        }
+                                        if is_double {
+                                            this.last_item_click = None;
+                                            if is_dir {
+                                                this.navigate_pane(pane, VfsPath::Local(p));
+                                            } else {
+                                                let _ = open_default(&p);
+                                            }
+                                        } else {
+                                            this.last_item_click = Some((pane, p, now));
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                            })
                             .on_mouse_down(MouseButton::Right, move |ev, _w, cx| {
                                 let p = path_ctx.clone();
                                 let shift = ev.modifiers.shift;
+                                let pos = ev.position;
                                 ent_ctx.update(cx, |this, cx| {
                                     this.model.active = pane;
                                     if shift {
@@ -1511,6 +1600,7 @@ impl RustCommanderWorkspace {
                                         pane,
                                         target: Some(p),
                                         tab_index: None,
+                                        position: pos,
                                     };
                                     cx.notify();
                                 });
@@ -1569,14 +1659,24 @@ impl RustCommanderWorkspace {
             .id(SharedString::from(format!("overscroll-{pane:?}")))
             .w_full()
             .h(px(row_h * 2.5))
-            .bg(pal.bg_panel)
-            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _w, cx| {
-                this.model.active = pane;
-                if ev.click_count() >= 2 {
-                    this.navigate_up(pane);
-                }
-                cx.notify();
-            }));
+            .bg(pal.bg_panel);
+
+        let list_area = div()
+            .id(SharedString::from(format!("list-area-{pane:?}")))
+            .flex()
+            .flex_col()
+            .flex_1()
+            .w_full()
+            .overflow_hidden()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, _w, cx| {
+                    this.handle_empty_space_mouse_down(pane, ev.position, ev.click_count);
+                    cx.notify();
+                }),
+            )
+            .child(list)
+            .child(overscroll);
 
         div()
             .flex()
@@ -1585,11 +1685,7 @@ impl RustCommanderWorkspace {
             .h_full()
             .bg(pal.bg_panel)
             .border_1()
-            .border_color(if is_active {
-                pal.border_active
-            } else {
-                pal.border
-            })
+            .border_color(pal.border)
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),
                 cx.listener(move |this, _ev, _w, cx| {
@@ -1625,8 +1721,7 @@ impl RustCommanderWorkspace {
             .child(tab_bar)
             .child(bread)
             .child(header)
-            .child(list)
-            .child(overscroll)
+            .child(list_area)
             .when_some(error_text, |d, err| {
                 d.child(
                     div()
@@ -1656,7 +1751,12 @@ impl RustCommanderWorkspace {
             })
     }
 
-    fn render_modal(&mut self, pal: Palette, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    fn render_modal(
+        &mut self,
+        window: &Window,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
         let locale = self.config.locale;
         match self.modal.clone() {
             ActiveModal::None => None,
@@ -2007,285 +2107,306 @@ impl RustCommanderWorkspace {
                 pane,
                 target,
                 tab_index,
-            } => Some(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(gpui::hsla(0.0, 0.0, 0.0, 0.25))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _ev, _w, cx| {
-                            this.modal = ActiveModal::None;
-                            cx.notify();
-                        }),
-                    )
-                    .child(
-                        div()
-                            .w(px(250.0))
-                            .p(px(6.0))
-                            .rounded(px(6.0))
-                            .bg(pal.bg_panel)
-                            .border_1()
-                            .border_color(pal.border)
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .when_some(tab_index, |d, t_idx| {
-                                let cur_alias = self
-                                    .model
-                                    .pane(pane)
-                                    .tabs
-                                    .tabs()
-                                    .get(t_idx)
-                                    .and_then(|t| t.alias.clone())
-                                    .unwrap_or_default();
-                                let cur_color = self
-                                    .model
-                                    .pane(pane)
-                                    .tabs
-                                    .tabs()
-                                    .get(t_idx)
-                                    .map(|t| t.color)
-                                    .unwrap_or(TabColor::None);
-                                d.child(menu_item(
-                                    "ctx-lock",
-                                    t(locale, TextKey::BtnLockTab),
-                                    pal,
-                                    cx.listener(move |this, _ev, _w, cx| {
-                                        if let Some(id) = this
-                                            .model
-                                            .pane(pane)
-                                            .tabs
-                                            .tabs()
-                                            .get(t_idx)
-                                            .map(|t| t.id)
-                                        {
-                                            if let Some(tm) =
-                                                this.model.pane_mut(pane).tabs.tab_by_id_mut(id)
-                                            {
-                                                tm.set_lock_mode(TabLockMode::Locked);
-                                                tm.color = TabColor::Amber;
-                                            }
-                                        }
-                                        this.modal = ActiveModal::None;
-                                        this.persist_state();
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(menu_item(
-                                    "ctx-lock-allow",
-                                    t(locale, TextKey::BtnLockAllowDir),
-                                    pal,
-                                    cx.listener(move |this, _ev, _w, cx| {
-                                        if let Some(id) = this
-                                            .model
-                                            .pane(pane)
-                                            .tabs
-                                            .tabs()
-                                            .get(t_idx)
-                                            .map(|t| t.id)
-                                        {
-                                            if let Some(tm) =
-                                                this.model.pane_mut(pane).tabs.tab_by_id_mut(id)
-                                            {
-                                                tm.set_lock_mode(TabLockMode::LockedAllowDirChange);
-                                                tm.color = TabColor::Blue;
-                                            }
-                                        }
-                                        this.modal = ActiveModal::None;
-                                        this.persist_state();
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(menu_item(
-                                    "ctx-unlock",
-                                    t(locale, TextKey::BtnUnlockTab),
-                                    pal,
-                                    cx.listener(move |this, _ev, _w, cx| {
-                                        if let Some(id) = this
-                                            .model
-                                            .pane(pane)
-                                            .tabs
-                                            .tabs()
-                                            .get(t_idx)
-                                            .map(|t| t.id)
-                                        {
-                                            if let Some(tm) =
-                                                this.model.pane_mut(pane).tabs.tab_by_id_mut(id)
-                                            {
-                                                tm.set_lock_mode(TabLockMode::Unlocked);
-                                                tm.color = TabColor::None;
-                                            }
-                                        }
-                                        this.modal = ActiveModal::None;
-                                        this.persist_state();
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(menu_item(
-                                    "ctx-alias",
-                                    t(locale, TextKey::BtnSetAlias),
-                                    pal,
-                                    cx.listener(move |this, _ev, _w, cx| {
-                                        this.modal = ActiveModal::TabAlias {
-                                            pane,
-                                            tab_index: t_idx,
-                                            text: cur_alias.clone(),
-                                            color: cur_color,
-                                        };
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(menu_item(
-                                    "ctx-close-tab",
-                                    t(locale, TextKey::BtnCloseTab),
-                                    pal,
-                                    cx.listener(move |this, _ev, _w, cx| {
-                                        if let TabCloseResult::Closed(_) =
-                                            this.model.pane_mut(pane).tabs.close_tab(t_idx)
-                                        {
-                                            this.reload_pane(pane);
-                                            this.persist_state();
-                                        }
-                                        this.modal = ActiveModal::None;
-                                        cx.notify();
-                                    }),
-                                ))
-                            })
-                            .when_some(target, |d, path| {
-                                let p_open = path.clone();
-                                let p_ren = path.clone();
-                                let p_copy = path.clone();
-                                let p_term = path.clone();
-                                let p_rev = path.clone();
-                                let p_sys = path.clone();
-                                d.child(menu_item(
-                                    "ctx-open",
-                                    t(locale, TextKey::BtnOpen),
-                                    pal,
-                                    cx.listener(move |this, _ev, _w, cx| {
-                                        if p_open.is_dir() {
-                                            this.navigate_pane(
-                                                pane,
-                                                VfsPath::Local(p_open.clone()),
-                                            );
-                                        } else {
-                                            let _ = open_default(&p_open);
-                                        }
-                                        this.modal = ActiveModal::None;
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(menu_item(
-                                    "ctx-clip-copy",
-                                    t(locale, TextKey::BtnCopy),
-                                    pal,
-                                    cx.listener(|this, _ev, _w, cx| {
-                                        this.copy_or_cut_clipboard(ClipboardOp::Copy);
-                                        this.modal = ActiveModal::None;
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(menu_item(
-                                    "ctx-clip-cut",
-                                    t(locale, TextKey::BtnCut),
-                                    pal,
-                                    cx.listener(|this, _ev, _w, cx| {
-                                        this.copy_or_cut_clipboard(ClipboardOp::Cut);
-                                        this.modal = ActiveModal::None;
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(menu_item(
-                                    "ctx-clip-paste",
-                                    t(locale, TextKey::BtnPaste),
-                                    pal,
-                                    cx.listener(|this, _ev, _w, cx| {
-                                        this.paste_clipboard();
-                                        this.modal = ActiveModal::None;
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(menu_item(
-                                    "ctx-ren",
-                                    t(locale, TextKey::BtnRename),
-                                    pal,
-                                    cx.listener(move |this, _ev, _w, cx| {
-                                        if let Ok(entry) = LocalFs::stat_sync(&p_ren) {
-                                            this.open_rename_modal(pane, &entry);
-                                        } else {
-                                            this.modal = ActiveModal::None;
-                                        }
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(menu_item(
-                                    "ctx-del",
-                                    t(locale, TextKey::BtnDelete),
-                                    pal,
-                                    cx.listener(|this, _ev, _w, cx| {
-                                        this.delete_selected(false);
-                                        this.modal = ActiveModal::None;
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(menu_item(
-                                    "ctx-copy-path",
-                                    t(locale, TextKey::BtnCopyPath),
-                                    pal,
-                                    cx.listener(move |this, _ev, _w, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            p_copy.to_string_lossy().into_owned(),
-                                        ));
-                                        this.status_note = "Path copied".into();
-                                        this.modal = ActiveModal::None;
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(menu_item(
-                                    "ctx-term",
-                                    t(locale, TextKey::BtnOpenTerminal),
-                                    pal,
-                                    cx.listener(move |this, _ev, _w, cx| {
-                                        let dir = if p_term.is_dir() {
-                                            p_term.as_path()
-                                        } else {
-                                            p_term.parent().unwrap_or(&p_term)
-                                        };
-                                        let _ = open_terminal_at(
-                                            dir,
-                                            this.config.custom_terminal.as_deref(),
-                                        );
-                                        this.modal = ActiveModal::None;
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(menu_item(
-                                    "ctx-reveal",
-                                    t(locale, TextKey::BtnSystemMenu),
-                                    pal,
-                                    cx.listener(move |this, _ev, _w, cx| {
-                                        let _ = reveal_in_system_explorer(&p_rev);
-                                        #[cfg(windows)]
-                                        {
-                                            let _ = rc_platform::show_native_context_menu(
-                                                0,
-                                                &[p_sys.clone()],
-                                                0,
-                                                0,
-                                            );
-                                        }
-                                        let _ = &p_sys;
-                                        this.modal = ActiveModal::None;
-                                        cx.notify();
-                                    }),
-                                ))
+                position,
+            } => {
+                let vp = window.viewport_size();
+                let menu_w = 250.0_f32;
+                let est_h = if target.is_some() {
+                    260.0_f32
+                } else {
+                    165.0_f32
+                };
+                let x = f32::from(position.x)
+                    .min((f32::from(vp.width) - menu_w - 8.0).max(8.0))
+                    .max(8.0);
+                let y = f32::from(position.y)
+                    .min((f32::from(vp.height) - est_h - 8.0).max(8.0))
+                    .max(8.0);
+                Some(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, _w, cx| {
+                                this.modal = ActiveModal::None;
+                                cx.notify();
                             }),
-                    ),
-            ),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(x))
+                                .top(px(y))
+                                .w(px(menu_w))
+                                .p(px(6.0))
+                                .rounded(px(6.0))
+                                .bg(pal.bg_panel)
+                                .border_1()
+                                .border_color(pal.border)
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .when_some(tab_index, |d, t_idx| {
+                                    let cur_alias = self
+                                        .model
+                                        .pane(pane)
+                                        .tabs
+                                        .tabs()
+                                        .get(t_idx)
+                                        .and_then(|t| t.alias.clone())
+                                        .unwrap_or_default();
+                                    let cur_color = self
+                                        .model
+                                        .pane(pane)
+                                        .tabs
+                                        .tabs()
+                                        .get(t_idx)
+                                        .map(|t| t.color)
+                                        .unwrap_or(TabColor::None);
+                                    d.child(menu_item(
+                                        "ctx-lock",
+                                        t(locale, TextKey::BtnLockTab),
+                                        pal,
+                                        cx.listener(move |this, _ev, _w, cx| {
+                                            if let Some(id) = this
+                                                .model
+                                                .pane(pane)
+                                                .tabs
+                                                .tabs()
+                                                .get(t_idx)
+                                                .map(|t| t.id)
+                                            {
+                                                if let Some(tm) =
+                                                    this.model.pane_mut(pane).tabs.tab_by_id_mut(id)
+                                                {
+                                                    tm.set_lock_mode(TabLockMode::Locked);
+                                                    tm.color = TabColor::Amber;
+                                                }
+                                            }
+                                            this.modal = ActiveModal::None;
+                                            this.reload_pane(pane);
+                                            this.sync_watched_dirs();
+                                            this.persist_state();
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(menu_item(
+                                        "ctx-lock-allow",
+                                        t(locale, TextKey::BtnLockAllowDir),
+                                        pal,
+                                        cx.listener(move |this, _ev, _w, cx| {
+                                            if let Some(id) = this
+                                                .model
+                                                .pane(pane)
+                                                .tabs
+                                                .tabs()
+                                                .get(t_idx)
+                                                .map(|t| t.id)
+                                            {
+                                                if let Some(tm) =
+                                                    this.model.pane_mut(pane).tabs.tab_by_id_mut(id)
+                                                {
+                                                    tm.set_lock_mode(
+                                                        TabLockMode::LockedAllowDirChange,
+                                                    );
+                                                    tm.color = TabColor::Blue;
+                                                }
+                                            }
+                                            this.modal = ActiveModal::None;
+                                            this.reload_pane(pane);
+                                            this.sync_watched_dirs();
+                                            this.persist_state();
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(menu_item(
+                                        "ctx-unlock",
+                                        t(locale, TextKey::BtnUnlockTab),
+                                        pal,
+                                        cx.listener(move |this, _ev, _w, cx| {
+                                            if let Some(id) = this
+                                                .model
+                                                .pane(pane)
+                                                .tabs
+                                                .tabs()
+                                                .get(t_idx)
+                                                .map(|t| t.id)
+                                            {
+                                                if let Some(tm) =
+                                                    this.model.pane_mut(pane).tabs.tab_by_id_mut(id)
+                                                {
+                                                    tm.set_lock_mode(TabLockMode::Unlocked);
+                                                    tm.color = TabColor::None;
+                                                }
+                                            }
+                                            this.modal = ActiveModal::None;
+                                            this.persist_state();
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(menu_item(
+                                        "ctx-alias",
+                                        t(locale, TextKey::BtnSetAlias),
+                                        pal,
+                                        cx.listener(move |this, _ev, _w, cx| {
+                                            this.modal = ActiveModal::TabAlias {
+                                                pane,
+                                                tab_index: t_idx,
+                                                text: cur_alias.clone(),
+                                                color: cur_color,
+                                            };
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(menu_item(
+                                        "ctx-close-tab",
+                                        t(locale, TextKey::BtnCloseTab),
+                                        pal,
+                                        cx.listener(move |this, _ev, _w, cx| {
+                                            if let TabCloseResult::Closed(_) =
+                                                this.model.pane_mut(pane).tabs.close_tab(t_idx)
+                                            {
+                                                this.reload_pane(pane);
+                                                this.persist_state();
+                                            }
+                                            this.modal = ActiveModal::None;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                })
+                                .when_some(target, |d, path| {
+                                    let p_open = path.clone();
+                                    let p_ren = path.clone();
+                                    let p_copy = path.clone();
+                                    let p_term = path.clone();
+                                    let p_rev = path.clone();
+                                    let p_sys = path.clone();
+                                    d.child(menu_item(
+                                        "ctx-open",
+                                        t(locale, TextKey::BtnOpen),
+                                        pal,
+                                        cx.listener(move |this, _ev, _w, cx| {
+                                            if p_open.is_dir() {
+                                                this.navigate_pane(
+                                                    pane,
+                                                    VfsPath::Local(p_open.clone()),
+                                                );
+                                            } else {
+                                                let _ = open_default(&p_open);
+                                            }
+                                            this.modal = ActiveModal::None;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(menu_item(
+                                        "ctx-clip-copy",
+                                        t(locale, TextKey::BtnCopy),
+                                        pal,
+                                        cx.listener(|this, _ev, _w, cx| {
+                                            this.copy_or_cut_clipboard(ClipboardOp::Copy);
+                                            this.modal = ActiveModal::None;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(menu_item(
+                                        "ctx-clip-cut",
+                                        t(locale, TextKey::BtnCut),
+                                        pal,
+                                        cx.listener(|this, _ev, _w, cx| {
+                                            this.copy_or_cut_clipboard(ClipboardOp::Cut);
+                                            this.modal = ActiveModal::None;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(menu_item(
+                                        "ctx-clip-paste",
+                                        t(locale, TextKey::BtnPaste),
+                                        pal,
+                                        cx.listener(|this, _ev, _w, cx| {
+                                            this.paste_clipboard();
+                                            this.modal = ActiveModal::None;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(menu_item(
+                                        "ctx-ren",
+                                        t(locale, TextKey::BtnRename),
+                                        pal,
+                                        cx.listener(move |this, _ev, _w, cx| {
+                                            if let Ok(entry) = LocalFs::stat_sync(&p_ren) {
+                                                this.open_rename_modal(pane, &entry);
+                                            } else {
+                                                this.modal = ActiveModal::None;
+                                            }
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(menu_item(
+                                        "ctx-del",
+                                        t(locale, TextKey::BtnDelete),
+                                        pal,
+                                        cx.listener(|this, _ev, _w, cx| {
+                                            this.delete_selected(false);
+                                            this.modal = ActiveModal::None;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(menu_item(
+                                        "ctx-copy-path",
+                                        t(locale, TextKey::BtnCopyPath),
+                                        pal,
+                                        cx.listener(move |this, _ev, _w, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                p_copy.to_string_lossy().into_owned(),
+                                            ));
+                                            this.status_note = "Path copied".into();
+                                            this.modal = ActiveModal::None;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(menu_item(
+                                        "ctx-term",
+                                        t(locale, TextKey::BtnOpenTerminal),
+                                        pal,
+                                        cx.listener(move |this, _ev, _w, cx| {
+                                            let dir = if p_term.is_dir() {
+                                                p_term.as_path()
+                                            } else {
+                                                p_term.parent().unwrap_or(&p_term)
+                                            };
+                                            let _ = open_terminal_at(
+                                                dir,
+                                                this.config.custom_terminal.as_deref(),
+                                            );
+                                            this.modal = ActiveModal::None;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(menu_item(
+                                        "ctx-reveal",
+                                        t(locale, TextKey::BtnSystemMenu),
+                                        pal,
+                                        cx.listener(move |this, _ev, _w, cx| {
+                                            let _ = reveal_in_system_explorer(&p_rev);
+                                            #[cfg(windows)]
+                                            {
+                                                let _ = rc_platform::show_native_context_menu(
+                                                    0,
+                                                    &[p_sys.clone()],
+                                                    0,
+                                                    0,
+                                                );
+                                            }
+                                            let _ = &p_sys;
+                                            this.modal = ActiveModal::None;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                }),
+                        ),
+                )
+            }
             ActiveModal::RightDragMenu {
                 sources,
                 target_dir,
@@ -2641,6 +2762,7 @@ fn menu_item(
 fn toolbar_btn(
     id: &'static str,
     label: &'static str,
+    active: bool,
     pal: Palette,
     handler: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
@@ -2649,7 +2771,11 @@ fn toolbar_btn(
         .px(px(7.0))
         .py(px(3.0))
         .rounded(px(4.0))
-        .bg(pal.bg_button)
+        .bg(if active {
+            pal.bg_button_active
+        } else {
+            pal.bg_button
+        })
         .hover(|s| s.bg(pal.bg_button_hover))
         .cursor_pointer()
         .text_size(px(11.0))
@@ -2659,7 +2785,7 @@ fn toolbar_btn(
 }
 
 impl Render for RustCommanderWorkspace {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.drain_messages();
         let pal = Palette::for_mode(self.config.theme);
         let locale = self.config.locale;
@@ -2689,14 +2815,27 @@ impl Render for RustCommanderWorkspace {
             );
         }
 
-        let actions_row = div()
+        let show_sidebar = self.config.show_sidebar;
+        let show_hidden = self.config.show_hidden;
+        let ext_separate = self.config.ext_column_mode == ExtensionColumnMode::Separate;
+        let name_only = self.config.hit_test_mode == HitTestMode::NameOnly;
+
+        let menu_bar = div()
             .flex()
             .flex_row()
             .items_center()
+            .justify_start()
+            .w_full()
+            .h(px(30.0))
+            .px(px(8.0))
             .gap(px(4.0))
+            .bg(pal.bg_header)
+            .border_b_1()
+            .border_color(pal.border)
             .child(toolbar_btn(
                 "act-side",
                 t(locale, TextKey::BtnSidebar),
+                show_sidebar,
                 pal,
                 cx.listener(|this, _ev, _w, cx| {
                     this.config.show_sidebar = !this.config.show_sidebar;
@@ -2707,6 +2846,7 @@ impl Render for RustCommanderWorkspace {
             .child(toolbar_btn(
                 "act-hotlist",
                 t(locale, TextKey::BtnHotlist),
+                false,
                 pal,
                 cx.listener(|this, _ev, _w, cx| {
                     this.modal = ActiveModal::Hotlist;
@@ -2716,6 +2856,7 @@ impl Render for RustCommanderWorkspace {
             .child(toolbar_btn(
                 "act-search",
                 t(locale, TextKey::BtnSearch),
+                false,
                 pal,
                 cx.listener(|this, _ev, _w, cx| {
                     this.open_global_search();
@@ -2725,6 +2866,7 @@ impl Render for RustCommanderWorkspace {
             .child(toolbar_btn(
                 "act-hidden",
                 t(locale, TextKey::BtnToggleHidden),
+                show_hidden,
                 pal,
                 cx.listener(|this, _ev, _w, cx| {
                     let v = !this.config.show_hidden;
@@ -2740,6 +2882,7 @@ impl Render for RustCommanderWorkspace {
             .child(toolbar_btn(
                 "act-ext",
                 t(locale, TextKey::BtnExtMode),
+                ext_separate,
                 pal,
                 cx.listener(|this, _ev, _w, cx| {
                     this.config.ext_column_mode = match this.config.ext_column_mode {
@@ -2753,6 +2896,7 @@ impl Render for RustCommanderWorkspace {
             .child(toolbar_btn(
                 "act-hit",
                 t(locale, TextKey::BtnHitMode),
+                name_only,
                 pal,
                 cx.listener(|this, _ev, _w, cx| {
                     this.config.hit_test_mode = match this.config.hit_test_mode {
@@ -2766,6 +2910,7 @@ impl Render for RustCommanderWorkspace {
             .child(toolbar_btn(
                 "act-split",
                 t(locale, TextKey::BtnSplitLayout),
+                false,
                 pal,
                 cx.listener(|this, _ev, _w, cx| {
                     this.model.cycle_split();
@@ -2777,6 +2922,7 @@ impl Render for RustCommanderWorkspace {
             .child(toolbar_btn(
                 "act-theme",
                 t(locale, TextKey::BtnTheme),
+                false,
                 pal,
                 cx.listener(|this, _ev, _w, cx| {
                     this.config.theme = match this.config.theme {
@@ -2790,6 +2936,7 @@ impl Render for RustCommanderWorkspace {
             .child(toolbar_btn(
                 "act-lang",
                 t(locale, TextKey::BtnLang),
+                false,
                 pal,
                 cx.listener(|this, _ev, _w, cx| {
                     this.config.locale = match this.config.locale {
@@ -2801,19 +2948,25 @@ impl Render for RustCommanderWorkspace {
                 }),
             ));
 
-        let toolbar = div()
+        let drive_bar = div()
             .flex()
             .flex_row()
             .items_center()
-            .justify_between()
+            .justify_start()
             .w_full()
-            .h(px(34.0))
+            .h(px(26.0))
             .px(px(8.0))
-            .bg(pal.bg_header)
+            .bg(pal.bg_window)
             .border_b_1()
             .border_color(pal.border)
-            .child(drives_row)
-            .child(actions_row);
+            .child(drives_row);
+
+        let toolbar = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .child(menu_bar)
+            .child(drive_bar);
 
         let left_el = self.render_pane(PaneId::Left, pal, cx);
         let right_el = self.render_pane(PaneId::Right, pal, cx);
@@ -2935,7 +3088,7 @@ impl Render for RustCommanderWorkspace {
             );
         }
 
-        let modal = self.render_modal(pal, cx);
+        let modal = self.render_modal(window, pal, cx);
 
         div()
             .id("rc-root")

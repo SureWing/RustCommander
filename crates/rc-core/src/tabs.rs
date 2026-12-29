@@ -67,6 +67,16 @@ impl TabState {
         if let Some(alias) = self.alias.as_deref().filter(|s| !s.is_empty()) {
             return alias.to_string();
         }
+        if self.lock_mode.is_locked() {
+            if let Some(root) = &self.locked_root {
+                let root_name = root.display_name();
+                if self.lock_mode == TabLockMode::LockedAllowDirChange && self.current_path != *root
+                {
+                    return format!("{} ({})", root_name, self.current_path.display_name());
+                }
+                return root_name;
+            }
+        }
         self.current_path.display_name()
     }
 
@@ -79,6 +89,15 @@ impl TabState {
         if mode.is_locked() {
             if self.locked_root.is_none() {
                 self.locked_root = Some(self.current_path.clone());
+            }
+            if mode == TabLockMode::Locked {
+                if let Some(root) = self.locked_root.clone() {
+                    if self.current_path != root {
+                        self.current_path = root;
+                        self.back_stack.clear();
+                        self.forward_stack.clear();
+                    }
+                }
             }
         } else {
             self.locked_root = None;
@@ -214,28 +233,26 @@ impl PaneTabManager {
         Some((target, child_name))
     }
 
-    /// Clicking the header of an active `LockedAllowDirChange` tab snaps back to `locked_root`.
+    /// Clicking a `LockedAllowDirChange` (or `Locked`) tab header snaps back to `locked_root`
+    /// whether the tab was already active or we are switching back to it from another tab.
     pub fn click_tab_header(&mut self, index: usize) -> bool {
         if index >= self.tabs.len() {
             return false;
         }
-        if index == self.active_index {
-            let tab = &mut self.tabs[index];
-            if tab.lock_mode == TabLockMode::LockedAllowDirChange {
-                if let Some(root) = tab.locked_root.clone() {
-                    if tab.current_path != root {
-                        let prev = std::mem::replace(&mut tab.current_path, root);
-                        tab.back_stack.push(prev);
-                        tab.forward_stack.clear();
-                        return true;
-                    }
+        let switched = index != self.active_index;
+        self.active_index = index;
+        let tab = &mut self.tabs[index];
+        if tab.lock_mode.is_locked() {
+            if let Some(root) = tab.locked_root.clone() {
+                if tab.current_path != root {
+                    let prev = std::mem::replace(&mut tab.current_path, root);
+                    tab.back_stack.push(prev);
+                    tab.forward_stack.clear();
+                    return true;
                 }
             }
-            false
-        } else {
-            self.active_index = index;
-            true
         }
+        switched
     }
 
     pub fn close_tab(&mut self, index: usize) -> TabCloseResult {
@@ -272,6 +289,9 @@ impl PaneTabManager {
     }
 
     pub fn go_back(&mut self) -> Option<VfsPath> {
+        if self.active_tab().lock_mode == TabLockMode::Locked {
+            return None;
+        }
         let tab = self.active_tab_mut();
         let prev = tab.back_stack.pop()?;
         let cur = std::mem::replace(&mut tab.current_path, prev.clone());
@@ -280,6 +300,9 @@ impl PaneTabManager {
     }
 
     pub fn go_forward(&mut self) -> Option<VfsPath> {
+        if self.active_tab().lock_mode == TabLockMode::Locked {
+            return None;
+        }
         let tab = self.active_tab_mut();
         let next = tab.forward_stack.pop()?;
         let cur = std::mem::replace(&mut tab.current_path, next.clone());
@@ -341,5 +364,64 @@ mod tests {
         assert_eq!(closed_id, TabId(2));
         assert!(mgr.reopen_closed_tab().is_some());
         assert_eq!(mgr.active_tab().current_path, VfsPath::Local("/b".into()));
+    }
+
+    #[test]
+    fn locked_allow_dir_change_resets_when_switching_back_from_another_tab() {
+        let root = VfsPath::Local(PathBuf::from("/projects"));
+        let sub = VfsPath::Local(PathBuf::from("/projects/app"));
+        let other = VfsPath::Local(PathBuf::from("/downloads"));
+        let mut mgr = PaneTabManager::new(root.clone());
+        mgr.active_tab_mut()
+            .set_lock_mode(TabLockMode::LockedAllowDirChange);
+
+        mgr.navigate(sub);
+        assert_eq!(mgr.active_tab().display_title(), "projects (app)");
+
+        mgr.open_tab(other, true);
+        assert_eq!(mgr.active_index(), 1);
+
+        // Switching back to locked-allow tab must snap back to its locked_root.
+        assert!(mgr.click_tab_header(0));
+        assert_eq!(mgr.active_index(), 0);
+        assert_eq!(mgr.active_tab().current_path, root);
+        assert_eq!(mgr.active_tab().display_title(), "projects");
+    }
+
+    #[test]
+    fn locked_tab_blocks_back_forward_and_navigate_up_spawns_new_tab() {
+        let root = VfsPath::Local(PathBuf::from("/work/team"));
+        let mut mgr = PaneTabManager::new(root.clone());
+        mgr.active_tab_mut()
+            .back_stack
+            .push(VfsPath::Local(PathBuf::from("/elsewhere")));
+        mgr.active_tab_mut().set_lock_mode(TabLockMode::Locked);
+
+        assert!(mgr.go_back().is_none());
+        assert!(mgr.go_forward().is_none());
+        assert_eq!(mgr.active_tab().current_path, root);
+
+        assert!(mgr.navigate_up().is_some());
+        assert_eq!(mgr.tabs().len(), 2);
+        assert_eq!(mgr.tabs()[0].current_path, root);
+        assert_eq!(
+            mgr.active_tab().current_path,
+            VfsPath::Local(PathBuf::from("/work"))
+        );
+    }
+
+    #[test]
+    fn switching_locked_allow_to_pure_locked_snaps_to_root() {
+        let root = VfsPath::Local(PathBuf::from("/repo"));
+        let sub = VfsPath::Local(PathBuf::from("/repo/src"));
+        let mut mgr = PaneTabManager::new(root.clone());
+        mgr.active_tab_mut()
+            .set_lock_mode(TabLockMode::LockedAllowDirChange);
+        mgr.navigate(sub);
+        assert_ne!(mgr.active_tab().current_path, root);
+
+        mgr.active_tab_mut().set_lock_mode(TabLockMode::Locked);
+        assert_eq!(mgr.active_tab().current_path, root);
+        assert_eq!(mgr.active_tab().display_title(), "repo");
     }
 }
