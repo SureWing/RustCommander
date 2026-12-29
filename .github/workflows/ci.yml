@@ -70,7 +70,7 @@ jobs:
           path: RustCommander-linux-x86_64-portable.tar.gz
 
   build-macos:
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
