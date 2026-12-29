@@ -1,12 +1,6 @@
 fn main() {
-    #[cfg(target_os = "windows")]
-    {
-        let manifest = std::path::Path::new("assets/app.manifest");
-        if manifest.exists() && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
-            let abs = std::fs::canonicalize(manifest).unwrap_or_else(|_| manifest.to_path_buf());
-            println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
-            println!("cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}", abs.display());
-            println!("cargo:rerun-if-changed=assets/app.manifest");
-        }
-    }
+    // gpui 0.3.0 already embeds `gpui.manifest.xml` (PerMonitorV2, SegmentHeap,
+    // Common-Controls 6.0) via its default `windows-manifest` feature.
+    // Adding a second /MANIFEST:EMBED resource here causes CVTRES CVT1100.
+    // Long paths (>260 chars) are handled explicitly in `rc-vfs::local::normalize_long_path`.
 }
