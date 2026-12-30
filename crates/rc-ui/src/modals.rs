@@ -1048,7 +1048,21 @@ impl RustCommanderWorkspace {
                                             div()
                                                 .text_size(px(ui_fs))
                                                 .text_color(pal.text_secondary)
-                                                .child(t(locale, TextKey::SettingsVisibleColumns)),
+                                                .child(SharedString::from(format!(
+                                                    "{} · {}",
+                                                    t(locale, TextKey::SettingsVisibleColumns),
+                                                    t(
+                                                        locale,
+                                                        match self.model.active {
+                                                            PaneId::Left => {
+                                                                TextKey::SettingsActivePaneLeft
+                                                            }
+                                                            PaneId::Right => {
+                                                                TextKey::SettingsActivePaneRight
+                                                            }
+                                                        }
+                                                    )
+                                                ))),
                                         )
                                         .child(pill_btn(
                                             "st-col-reset".into(),
@@ -1057,7 +1071,8 @@ impl RustCommanderWorkspace {
                                             ui_fs - 1.0,
                                             pal,
                                             cx.listener(|this, _ev, _w, cx| {
-                                                this.config.reset_column_widths();
+                                                let pane = this.model.active;
+                                                this.config.columns_mut(pane).reset_column_widths();
                                                 this.persist_state();
                                                 cx.notify();
                                             }),
@@ -1065,7 +1080,9 @@ impl RustCommanderWorkspace {
                                 )
                                 .child(div().flex().flex_row().flex_wrap().gap(px(6.0)).children(
                                     ColumnKind::ALL.into_iter().map(|col| {
-                                        let on = self.config.is_column_visible(col);
+                                        let active_pane = self.model.active;
+                                        let on =
+                                            self.config.columns(active_pane).is_column_visible(col);
                                         pill_btn(
                                             SharedString::from(format!("st-col-{col:?}")),
                                             format!(
@@ -1077,7 +1094,8 @@ impl RustCommanderWorkspace {
                                             ui_fs - 0.5,
                                             pal,
                                             cx.listener(move |this, _ev, _w, cx| {
-                                                this.config.toggle_column(col);
+                                                let pane = this.model.active;
+                                                this.config.columns_mut(pane).toggle_column(col);
                                                 this.persist_state();
                                                 cx.notify();
                                             }),
@@ -2038,13 +2056,14 @@ impl RustCommanderWorkspace {
                                     "ctx-measure-dir",
                                     Some(IconName::ChartPie),
                                     t(locale, TextKey::CtxMeasureFolderSize),
-                                    Some(SharedString::from("Space")),
+                                    Some(SharedString::from("Alt+Shift+Enter")),
                                     false,
                                     ui_fs,
                                     pal,
                                     cx.listener(move |this, _ev, window, cx| {
-                                        this.measure_folder(pane, p_sz.clone());
+                                        let target = p_sz.clone();
                                         this.close_modal(window, cx);
+                                        this.open_folder_size_modal(pane, Some(vec![target]));
                                         cx.notify();
                                     }),
                                 ))
@@ -2311,10 +2330,20 @@ impl RustCommanderWorkspace {
                                 .py(px(4.0))
                                 .text_size(px((ui_fs - 1.5).max(10.0)))
                                 .text_color(pal.text_muted)
-                                .child(t(locale, TextKey::CtxColumnsTitle)),
+                                .child(SharedString::from(format!(
+                                    "{} · {}",
+                                    t(locale, TextKey::CtxColumnsTitle),
+                                    t(
+                                        locale,
+                                        match pane {
+                                            PaneId::Left => TextKey::SettingsActivePaneLeft,
+                                            PaneId::Right => TextKey::SettingsActivePaneRight,
+                                        }
+                                    )
+                                ))),
                         )
                         .children(ColumnKind::ALL.into_iter().map(|col| {
-                            let checked = self.config.is_column_visible(col);
+                            let checked = self.config.columns(pane).is_column_visible(col);
                             let id = match col {
                                 ColumnKind::Extension => "ctx-col-ext",
                                 ColumnKind::Size => "ctx-col-size",
@@ -2334,7 +2363,7 @@ impl RustCommanderWorkspace {
                                 ui_fs,
                                 pal,
                                 cx.listener(move |this, _ev, _w, cx| {
-                                    this.config.toggle_column(col);
+                                    this.config.columns_mut(pane).toggle_column(col);
                                     this.persist_state();
                                     cx.notify();
                                 }),
@@ -2349,8 +2378,8 @@ impl RustCommanderWorkspace {
                             false,
                             ui_fs,
                             pal,
-                            cx.listener(|this, _ev, window, cx| {
-                                this.config.reset_column_widths();
+                            cx.listener(move |this, _ev, window, cx| {
+                                this.config.columns_mut(pane).reset_column_widths();
                                 this.persist_state();
                                 this.close_modal(window, cx);
                                 cx.notify();
@@ -5168,6 +5197,204 @@ impl RustCommanderWorkspace {
                                                 ))
                                                 .child(pill_btn(
                                                     "props-close".into(),
+                                                    t(locale, TextKey::AboutClose),
+                                                    true,
+                                                    ui_fs,
+                                                    pal,
+                                                    cx.listener(|this, _ev, window, cx| {
+                                                        this.close_modal(window, cx);
+                                                        cx.notify();
+                                                    }),
+                                                )),
+                                        ),
+                                ),
+                        ),
+                )
+            }
+            ActiveModal::FolderSize {
+                targets,
+                display_label,
+                stats,
+                calculating,
+                cancelled,
+            } => {
+                let card_w = 460.0_f32;
+                let (card_x, card_y) = modal_card_origin(window, card_w, 290.0, self.modal_pos);
+                let drag_bar = self.modal_drag_bar(
+                    "dirsize-dragbar",
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            Icon::new(IconName::ChartPie)
+                                .size(px(15.0))
+                                .text_color(pal.accent),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(ui_fs + 1.5))
+                                .text_color(pal.text_primary)
+                                .child(t(locale, TextKey::FolderSizeTitle)),
+                        ),
+                    card_w,
+                    card_x,
+                    card_y,
+                    false,
+                    true,
+                    pal,
+                    cx,
+                );
+                let stat_row = |label: &'static str, value: String| {
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(ui_fs - 0.5))
+                        .child(div().text_color(pal.text_muted).child(label))
+                        .child(
+                            div()
+                                .text_color(pal.text_primary)
+                                .child(SharedString::from(value)),
+                        )
+                };
+                let status_label = if calculating {
+                    Some((t(locale, TextKey::FolderSizeCalculating), pal.accent))
+                } else if cancelled {
+                    Some((t(locale, TextKey::FolderSizeCancelled), pal.text_muted))
+                } else {
+                    None
+                };
+                let targets_recalc = targets.clone();
+
+                Some(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(gpui::hsla(0.0, 0.0, 0.0, 0.45))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, window, cx| {
+                                this.close_modal(window, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .id("dirsize-modal-card")
+                                .absolute()
+                                .left(px(card_x))
+                                .top(px(card_y))
+                                .w(px(card_w))
+                                .rounded(px(8.0))
+                                .bg(pal.bg_panel)
+                                .border_1()
+                                .border_color(pal.border)
+                                .overflow_hidden()
+                                .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(drag_bar)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(10.0))
+                                        .p(px(16.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(ui_fs - 0.5))
+                                                .text_color(pal.text_secondary)
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .child(SharedString::from(display_label)),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.0))
+                                                .p(px(12.0))
+                                                .rounded(px(6.0))
+                                                .bg(pal.bg_header)
+                                                .border_1()
+                                                .border_color(pal.border)
+                                                .child(
+                                                    div()
+                                                        .text_size(px((ui_fs + 10.0).max(20.0)))
+                                                        .text_color(pal.text_primary)
+                                                        .child(SharedString::from(format_size(
+                                                            stats.bytes,
+                                                        ))),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px((ui_fs - 1.5).max(10.0)))
+                                                        .text_color(pal.text_muted)
+                                                        .child(SharedString::from(format!(
+                                                            "{} B",
+                                                            stats.bytes
+                                                        ))),
+                                                ),
+                                        )
+                                        .child(stat_row(
+                                            t(locale, TextKey::FolderSizeFilesCount),
+                                            stats.files.to_string(),
+                                        ))
+                                        .child(stat_row(
+                                            t(locale, TextKey::FolderSizeDirsCount),
+                                            stats.dirs.to_string(),
+                                        ))
+                                        .when_some(status_label, |d, (txt, col)| {
+                                            d.child(
+                                                div()
+                                                    .text_size(px((ui_fs - 1.0).max(10.5)))
+                                                    .text_color(col)
+                                                    .child(txt),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .justify_end()
+                                                .gap(px(8.0))
+                                                .pt(px(8.0))
+                                                .border_t_1()
+                                                .border_color(pal.border)
+                                                .when(calculating, |d| {
+                                                    d.child(pill_btn(
+                                                        "dirsize-cancel".into(),
+                                                        t(locale, TextKey::Cancel),
+                                                        false,
+                                                        ui_fs,
+                                                        pal,
+                                                        cx.listener(|this, _ev, _w, cx| {
+                                                            this.cancel_folder_size_modal();
+                                                            cx.notify();
+                                                        }),
+                                                    ))
+                                                })
+                                                .when(!calculating, |d| {
+                                                    d.child(pill_btn(
+                                                        "dirsize-recalc".into(),
+                                                        t(locale, TextKey::FolderSizeRecalculate),
+                                                        false,
+                                                        ui_fs,
+                                                        pal,
+                                                        cx.listener(move |this, _ev, _w, cx| {
+                                                            this.start_folder_size_calculation(
+                                                                targets_recalc.clone(),
+                                                            );
+                                                            cx.notify();
+                                                        }),
+                                                    ))
+                                                })
+                                                .child(pill_btn(
+                                                    "dirsize-close".into(),
                                                     t(locale, TextKey::AboutClose),
                                                     true,
                                                     ui_fs,

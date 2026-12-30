@@ -16,15 +16,16 @@ use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_component::Icon;
 use gpui_kit_assets::IconName;
 use rc_core::{
-    atomic_write_toml, calculate_folder_size, collapse_breadcrumb_segments,
-    format_entry_attributes, format_entry_type, generate_copy_name, hits_to_virtual_entries,
-    rank_and_dedup_quick_jump_hits, rename_stem_range, resolve_drop_intent, t, AppConfig,
-    BuiltinSearchEngine, ColumnKind, ConflictInfo, DirectoryWatcher, DragButton, DragModifiers,
-    DropIntent, DropTargetKind, DualPaneModel, HitTestMode, HotlistConfig, KeymapConfig, Locale,
-    PaneId, PaneState, PaneTabManager, PersistedTabs, PortablePaths, QuickFilter, QuickJumpEngine,
-    QuickJumpHit, QuickJumpScope, SearchEvent, SearchHit, SearchQuery, SortDirection, SortField,
-    SortSpec, SplitLayout, TabCloseResult, TabColor, TabId, TabLockMode, TabState, TabWidthMode,
-    TextKey, ThemeMode, TransferControl, TransferEngine, TransferEvent, TransferJob, TransferKind,
+    atomic_write_toml, calculate_folder_size, calculate_items_size_with_progress,
+    collapse_breadcrumb_segments, format_entry_attributes, format_entry_type, generate_copy_name,
+    hits_to_virtual_entries, rank_and_dedup_quick_jump_hits, rename_stem_range,
+    resolve_drop_intent, t, AppConfig, BuiltinSearchEngine, ColumnKind, ConflictInfo,
+    DirectoryWatcher, DragButton, DragModifiers, DropIntent, DropTargetKind, DualPaneModel,
+    FolderSizeStats, HitTestMode, HotlistConfig, KeymapConfig, Locale, PaneId, PaneState,
+    PaneTabManager, PersistedTabs, PortablePaths, QuickFilter, QuickJumpEngine, QuickJumpHit,
+    QuickJumpScope, SearchEvent, SearchHit, SearchQuery, SortDirection, SortField, SortSpec,
+    SplitLayout, TabCloseResult, TabColor, TabId, TabLockMode, TabState, TabWidthMode, TextKey,
+    ThemeMode, TransferControl, TransferEngine, TransferEvent, TransferJob, TransferKind,
     TransferProgress, TransferStatus, WatchEvent,
 };
 use rc_platform::{
@@ -237,9 +238,14 @@ pub(crate) enum UiMessage {
     },
     DrivesLoaded(Vec<DriveInfo>),
     FolderSizeReady {
-        pane: PaneId,
         path: PathBuf,
         size: u64,
+    },
+    FolderSizeProgress {
+        generation: u64,
+        stats: FolderSizeStats,
+        done: bool,
+        cancelled: bool,
     },
     Transfer(TransferEvent),
     Search(SearchEvent),
@@ -337,6 +343,13 @@ pub(crate) enum ActiveModal {
         folder_size: Option<u64>,
         measuring: bool,
     },
+    FolderSize {
+        targets: Vec<PathBuf>,
+        display_label: String,
+        stats: FolderSizeStats,
+        calculating: bool,
+        cancelled: bool,
+    },
 }
 
 pub struct RustCommanderWorkspace {
@@ -358,7 +371,8 @@ pub struct RustCommanderWorkspace {
     pub(crate) transfer_queue: VecDeque<(TransferKind, Vec<PathBuf>, PathBuf)>,
     next_job_id: u64,
     cut_paths: HashSet<PathBuf>,
-    folder_measure_cancel: Option<Arc<AtomicBool>>,
+    pub(crate) folder_size_cancel: Option<Arc<AtomicBool>>,
+    folder_size_gen: u64,
     pub(crate) search_cancel: Option<Arc<AtomicBool>>,
     pub(crate) search_scroll: UniformListScrollHandle,
     pub(crate) quick_jump_cancel: Option<Arc<AtomicBool>>,
@@ -381,7 +395,9 @@ pub struct RustCommanderWorkspace {
     left_scroll: UniformListScrollHandle,
     right_scroll: UniformListScrollHandle,
     resizing_split: bool,
-    resizing_column: Option<(ColumnKind, f32, f32)>,
+    resizing_column: Option<(PaneId, ColumnKind, f32, f32)>,
+    /// `(pane, col, start_x, active, target_insert_slot)` while dragging a column header.
+    dragging_column: Option<(PaneId, ColumnKind, f32, bool, Option<usize>)>,
     pending_sync_filter: bool,
     pending_activate_window: bool,
     pending_select_cursor: (bool, bool),
@@ -399,6 +415,27 @@ pub struct RustCommanderWorkspace {
     pub(crate) settings_everything_input: Entity<InputState>,
     pub(crate) settings_terminal_input: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
+}
+
+fn calculate_column_drop_slot(
+    visible_cols: &[(ColumnKind, f32)],
+    dragged: ColumnKind,
+    dx: f32,
+) -> Option<usize> {
+    let from_idx = visible_cols.iter().position(|(c, _)| *c == dragged)?;
+    let mut centers = Vec::with_capacity(visible_cols.len());
+    let mut cursor = 0.0_f32;
+    for &(_, w) in visible_cols {
+        let span = 6.0 + w;
+        centers.push(cursor + span * 0.5);
+        cursor += span;
+    }
+    let virtual_x = centers[from_idx] + dx;
+    let slot = centers
+        .iter()
+        .position(|&c| virtual_x < c)
+        .unwrap_or(visible_cols.len());
+    Some(slot)
 }
 
 impl Focusable for RustCommanderWorkspace {
@@ -702,7 +739,8 @@ impl RustCommanderWorkspace {
             transfer_queue: VecDeque::new(),
             next_job_id: 1,
             cut_paths: HashSet::new(),
-            folder_measure_cancel: None,
+            folder_size_cancel: None,
+            folder_size_gen: 0,
             search_cancel: None,
             search_scroll: UniformListScrollHandle::new(),
             quick_jump_cancel: None,
@@ -725,6 +763,7 @@ impl RustCommanderWorkspace {
             right_scroll: UniformListScrollHandle::new(),
             resizing_split: false,
             resizing_column: None,
+            dragging_column: None,
             pending_sync_filter: false,
             pending_activate_window: false,
             pending_select_cursor: (false, false),
@@ -915,13 +954,7 @@ impl RustCommanderWorkspace {
             UiMessage::DrivesLoaded(drives) => {
                 self.drives = drives;
             }
-            UiMessage::FolderSizeReady { pane, path, size } => {
-                let pstate = self.model.pane_mut(pane);
-                pstate.folder_sizes.insert(path.clone(), size);
-                if pstate.sort_spec.field == SortField::Size {
-                    let spec = pstate.sort_spec;
-                    pstate.resort_with_locale(spec, self.config.locale);
-                }
+            UiMessage::FolderSizeReady { path, size } => {
                 if let ActiveModal::Properties {
                     path: prop_path,
                     folder_size,
@@ -932,6 +965,26 @@ impl RustCommanderWorkspace {
                     if prop_path == &path {
                         *folder_size = Some(size);
                         *measuring = false;
+                    }
+                }
+            }
+            UiMessage::FolderSizeProgress {
+                generation,
+                stats,
+                done,
+                cancelled,
+            } => {
+                if generation == self.folder_size_gen {
+                    if let ActiveModal::FolderSize {
+                        stats: cur_stats,
+                        calculating,
+                        cancelled: cur_cancelled,
+                        ..
+                    } = &mut self.modal
+                    {
+                        *cur_stats = stats;
+                        *calculating = !done;
+                        *cur_cancelled = cancelled;
                     }
                 }
             }
@@ -1063,6 +1116,9 @@ impl RustCommanderWorkspace {
 
     pub(crate) fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(cancel) = self.quick_jump_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(cancel) = self.folder_size_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
         self.dragging_modal = None;
@@ -2294,53 +2350,110 @@ impl RustCommanderWorkspace {
         }
     }
 
-    pub(crate) fn measure_folder(&self, pane: PaneId, path: PathBuf) {
+    pub(crate) fn measure_folder(&self, path: PathBuf) {
         let tx = self.msg_tx.clone();
         self.rt.spawn(async move {
             let size = calculate_folder_size(path.clone(), Arc::new(AtomicBool::new(false))).await;
-            let _ = tx.send(UiMessage::FolderSizeReady { pane, path, size });
+            let _ = tx.send(UiMessage::FolderSizeReady { path, size });
         });
     }
 
-    pub(crate) fn measure_all_folders(&mut self, pane: PaneId) {
+    pub(crate) fn cancel_folder_size_modal(&mut self) {
+        if let Some(cancel) = self.folder_size_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        if let ActiveModal::FolderSize {
+            calculating,
+            cancelled,
+            ..
+        } = &mut self.modal
+        {
+            if *calculating {
+                *calculating = false;
+                *cancelled = true;
+            }
+        }
+    }
+
+    pub(crate) fn start_folder_size_calculation(&mut self, targets: Vec<PathBuf>) {
+        if let Some(prev) = self.folder_size_cancel.take() {
+            prev.store(true, Ordering::Relaxed);
+        }
+        self.folder_size_gen = self.folder_size_gen.wrapping_add(1);
+        let generation = self.folder_size_gen;
+        let locale = self.config.locale;
+        let display_label = if targets.len() == 1 {
+            targets[0].to_string_lossy().into_owned()
+        } else {
+            format!(
+                "{} ({})",
+                t(locale, TextKey::FolderSizeItemsSelected),
+                targets.len()
+            )
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.folder_size_cancel = Some(cancel.clone());
+        self.modal_pos = None;
+        self.modal = ActiveModal::FolderSize {
+            targets: targets.clone(),
+            display_label,
+            stats: FolderSizeStats::default(),
+            calculating: true,
+            cancelled: false,
+        };
+        let tx = self.msg_tx.clone();
+        let tx_prog = tx.clone();
+        self.rt.spawn(async move {
+            let (stats, cancelled) =
+                calculate_items_size_with_progress(targets, cancel, move |partial| {
+                    let _ = tx_prog.send(UiMessage::FolderSizeProgress {
+                        generation,
+                        stats: partial,
+                        done: false,
+                        cancelled: false,
+                    });
+                })
+                .await;
+            let _ = tx.send(UiMessage::FolderSizeProgress {
+                generation,
+                stats,
+                done: true,
+                cancelled,
+            });
+        });
+    }
+
+    pub(crate) fn open_folder_size_modal(
+        &mut self,
+        pane: PaneId,
+        explicit_targets: Option<Vec<PathBuf>>,
+    ) {
         if matches!(self.model.pane(pane).current_path(), VfsPath::Drives) {
             return;
         }
-        if let Some(prev) = self.folder_measure_cancel.take() {
-            prev.store(true, Ordering::Relaxed);
-        }
-        let dirs: Vec<PathBuf> = self
-            .model
-            .pane(pane)
-            .entries
-            .iter()
-            .filter(|e| e.is_dir())
-            .map(|e| e.path.clone())
-            .collect();
-        if dirs.is_empty() {
-            return;
-        }
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.folder_measure_cancel = Some(cancel.clone());
-        self.status_note = t(self.config.locale, TextKey::StatusMeasuringFolders).into();
-        let tx = self.msg_tx.clone();
-        self.rt.spawn(async move {
-            for path in dirs {
-                if cancel.load(Ordering::Relaxed) {
-                    break;
-                }
-                let size = calculate_folder_size(path.clone(), cancel.clone()).await;
-                if cancel.load(Ordering::Relaxed) {
-                    break;
-                }
-                if tx
-                    .send(UiMessage::FolderSizeReady { pane, path, size })
-                    .is_err()
-                {
-                    break;
-                }
+        let targets = if let Some(list) = explicit_targets {
+            if list.is_empty() {
+                return;
             }
-        });
+            list
+        } else {
+            let selected = self.model.pane(pane).explicit_selection_in_order();
+            if !selected.is_empty() {
+                selected
+            } else if let Some(entry) = self.model.pane(pane).cursor_entry() {
+                if entry.is_dir() {
+                    vec![entry.path.clone()]
+                } else {
+                    self.status_note =
+                        t(self.config.locale, TextKey::FolderSizeSelectDirHint).into();
+                    return;
+                }
+            } else {
+                self.status_note = t(self.config.locale, TextKey::FolderSizeSelectDirHint).into();
+                return;
+            }
+        };
+        self.start_folder_size_calculation(targets);
     }
 
     fn handle_item_left_mouse_down(
@@ -2469,7 +2582,7 @@ impl RustCommanderWorkspace {
                     measuring,
                 };
                 if measuring {
-                    self.measure_folder(pane, path);
+                    self.measure_folder(path);
                 }
             }
             Err(e) => self.status_note = e.to_string(),
@@ -2590,14 +2703,14 @@ impl RustCommanderWorkspace {
         let is_active = self.model.active == pane;
         let locale = self.config.locale;
         let hit_mode = self.config.hit_test_mode;
-        let visible_cols: Vec<(ColumnKind, f32)> = self
-            .config
+        let pane_cols = self.config.columns(pane);
+        let visible_cols: Vec<(ColumnKind, f32)> = pane_cols
             .visible_columns
             .iter()
             .copied()
-            .map(|c| (c, self.config.column_width(c)))
+            .map(|c| (c, pane_cols.column_width(c)))
             .collect();
-        let show_ext_col = self.config.is_column_visible(ColumnKind::Extension);
+        let show_ext_col = pane_cols.is_column_visible(ColumnKind::Extension);
         let row_h = self.config.row_height;
         let ui_fs = self.config.ui_font_size;
         let list_fs = self.config.list_font_size;
@@ -3320,6 +3433,7 @@ impl RustCommanderWorkspace {
         };
         let mut header = div()
             .id(SharedString::from(format!("hdr-{pane:?}")))
+            .relative()
             .flex()
             .flex_row()
             .items_center()
@@ -3327,6 +3441,7 @@ impl RustCommanderWorkspace {
             .h(px((list_fs + 11.0).max(24.0)))
             .pl(px(8.0))
             .pr(px(16.0))
+            .overflow_hidden()
             .font_family(list_font.clone())
             .bg(pal.bg_header)
             .border_b_1()
@@ -3441,11 +3556,24 @@ impl RustCommanderWorkspace {
                         )),
                 );
         } else {
-            for &(col, col_w) in &visible_cols {
+            let drag_col_state = self
+                .dragging_column
+                .filter(|(dp, _, _, active, _)| *dp == pane && *active);
+            let drag_from_idx = drag_col_state
+                .and_then(|(_, dc, _, _, _)| visible_cols.iter().position(|(c, _)| *c == dc));
+            let drag_insert_slot = drag_col_state.and_then(|(_, _, _, _, slot)| slot);
+            let num_cols = visible_cols.len();
+
+            for (col_idx, &(col, col_w)) in visible_cols.iter().enumerate() {
                 let sf = col.sort_field();
                 let is_right_align = col == ColumnKind::Size;
                 let lbl = col_label(column_title(locale, col), sf);
-                let is_active_rsz = self.resizing_column.is_some_and(|(rc, _, _)| rc == col);
+                let is_active_rsz = self
+                    .resizing_column
+                    .is_some_and(|(rp, rc, _, _)| rp == pane && rc == col);
+                let is_dragged_col = drag_col_state.is_some_and(|(_, dc, _, _, _)| dc == col);
+                let show_insert_before = drag_insert_slot == Some(col_idx)
+                    && drag_from_idx.is_some_and(|fi| col_idx != fi && col_idx != fi + 1);
                 header = header
                     .child(
                         div()
@@ -3463,18 +3591,25 @@ impl RustCommanderWorkspace {
                                 MouseButton::Left,
                                 cx.listener(move |this, ev: &gpui::MouseDownEvent, _w, cx| {
                                     if ev.click_count >= 2 {
-                                        this.config.set_column_width(col, col.default_width());
+                                        this.config
+                                            .columns_mut(pane)
+                                            .set_column_width(col, col.default_width());
                                         this.resizing_column = None;
                                         this.persist_state();
                                     } else {
+                                        this.dragging_column = None;
                                         this.resizing_column =
-                                            Some((col, f32::from(ev.position.x), col_w));
+                                            Some((pane, col, f32::from(ev.position.x), col_w));
                                     }
                                     cx.stop_propagation();
                                     cx.notify();
                                 }),
                             )
-                            .child(div().w(px(1.0)).h(px(12.0)).bg(pal.border)),
+                            .child(if show_insert_before {
+                                div().w(px(2.5)).h_full().bg(pal.accent)
+                            } else {
+                                div().w(px(1.0)).h(px(12.0)).bg(pal.border)
+                            }),
                     )
                     .child(
                         div()
@@ -3486,17 +3621,39 @@ impl RustCommanderWorkspace {
                             .text_ellipsis()
                             .when(is_right_align, |d| d.text_right().pr(px(4.0)))
                             .when(!is_right_align, |d| d.pl(px(4.0)))
+                            .when(is_dragged_col, |d| d.opacity(0.5).bg(pal.bg_button_active))
                             .cursor_pointer()
                             .when(sort_spec.field == sf, |d| d.text_color(pal.text_primary))
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(move |this, _ev, _w, cx| {
-                                    this.sort_by(pane, sf);
+                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _w, cx| {
+                                    this.resizing_column = None;
+                                    this.dragging_column = Some((
+                                        pane,
+                                        col,
+                                        f32::from(ev.position.x),
+                                        false,
+                                        Some(col_idx),
+                                    ));
+                                    cx.stop_propagation();
                                     cx.notify();
                                 }),
                             )
                             .child(lbl),
                     );
+            }
+            if drag_insert_slot == Some(num_cols)
+                && drag_from_idx.is_some_and(|fi| fi + 1 != num_cols)
+            {
+                header = header.child(
+                    div()
+                        .absolute()
+                        .right(px(14.0))
+                        .top_0()
+                        .bottom_0()
+                        .w(px(2.5))
+                        .bg(pal.accent),
+                );
             }
         }
 
@@ -3915,7 +4072,7 @@ impl RustCommanderWorkspace {
                         .flex_row()
                         .items_center()
                         .flex_1()
-                        .min_w(px(0.0))
+                        .min_w(px(64.0))
                         .overflow_hidden()
                         .child(name_zone)
                         .child(trailing_zone);
@@ -3930,6 +4087,7 @@ impl RustCommanderWorkspace {
                         .h(px(row_h))
                         .pl(px(6.0))
                         .pr(px(14.0))
+                        .overflow_hidden()
                         .rounded(px(4.0))
                         .border_2()
                         .border_color(row_border)
@@ -4596,9 +4754,13 @@ impl Render for RustCommanderWorkspace {
             );
         }
 
+        let active_pane_id = self.model.active;
         let show_sidebar = self.config.show_sidebar;
         let show_hidden = self.config.show_hidden;
-        let ext_separate = self.config.is_column_visible(ColumnKind::Extension);
+        let ext_separate = self
+            .config
+            .columns(active_pane_id)
+            .is_column_visible(ColumnKind::Extension);
         let name_only = self.config.hit_test_mode == HitTestMode::NameOnly;
 
         let menu_bar = div()
@@ -4673,7 +4835,7 @@ impl Render for RustCommanderWorkspace {
                 ui_fs,
                 pal,
                 cx.listener(|this, _ev, _w, cx| {
-                    this.measure_all_folders(this.model.active);
+                    this.open_folder_size_modal(this.model.active, None);
                     cx.notify();
                 }),
             ))
@@ -4715,8 +4877,10 @@ impl Render for RustCommanderWorkspace {
                 ui_fs,
                 pal,
                 cx.listener(|this, _ev, _w, cx| {
-                    let next = !this.config.is_column_visible(ColumnKind::Extension);
-                    this.config.set_column_visible(ColumnKind::Extension, next);
+                    let pane = this.model.active;
+                    let cols = this.config.columns_mut(pane);
+                    let next = !cols.is_column_visible(ColumnKind::Extension);
+                    cols.set_column_visible(ColumnKind::Extension, next);
                     this.persist_state();
                     cx.notify();
                 }),
@@ -5182,6 +5346,10 @@ impl Render for RustCommanderWorkspace {
                     this.drag_active_source = Some((payload.source_pane, payload.button));
                 },
             ))
+            .when(self.resizing_column.is_some(), |d| d.cursor_col_resize())
+            .when(self.dragging_column.as_ref().is_some_and(|d| d.3), |d| {
+                d.cursor_grabbing()
+            })
             .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, window, cx| {
                 if let Some((dx, dy, card_w, is_qj)) = this.dragging_modal {
                     if ev.pressed_button != Some(MouseButton::Left) {
@@ -5202,7 +5370,7 @@ impl Render for RustCommanderWorkspace {
                     cx.notify();
                     return;
                 }
-                if let Some((col, start_x, start_w)) = this.resizing_column {
+                if let Some((pane, col, start_x, start_w)) = this.resizing_column {
                     if ev.pressed_button != Some(MouseButton::Left) {
                         this.resizing_column = None;
                         this.persist_state();
@@ -5210,8 +5378,36 @@ impl Render for RustCommanderWorkspace {
                         return;
                     }
                     let dx = f32::from(ev.position.x) - start_x;
-                    this.config.set_column_width(col, start_w - dx);
+                    this.config
+                        .columns_mut(pane)
+                        .set_column_width(col, start_w - dx);
                     cx.notify();
+                    return;
+                }
+                if let Some((pane, col, start_x, active, _)) = this.dragging_column {
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        this.dragging_column = None;
+                        cx.notify();
+                        return;
+                    }
+                    let dx = f32::from(ev.position.x) - start_x;
+                    let now_active = active || dx.abs() >= 6.0;
+                    let target_slot = if now_active {
+                        let pcols = this.config.columns(pane);
+                        let vcols: Vec<(ColumnKind, f32)> = pcols
+                            .visible_columns
+                            .iter()
+                            .copied()
+                            .map(|c| (c, pcols.column_width(c)))
+                            .collect();
+                        calculate_column_drop_slot(&vcols, col, dx)
+                    } else {
+                        None
+                    };
+                    this.dragging_column = Some((pane, col, start_x, now_active, target_slot));
+                    if now_active {
+                        cx.notify();
+                    }
                     return;
                 }
                 if this.resizing_split {
@@ -5256,6 +5452,20 @@ impl Render for RustCommanderWorkspace {
                     }
                     if this.resizing_column.take().is_some() {
                         this.persist_state();
+                        changed = true;
+                    }
+                    if let Some((pane, col, _start_x, active, target_slot)) =
+                        this.dragging_column.take()
+                    {
+                        if active {
+                            if let Some(slot) = target_slot {
+                                if this.config.columns_mut(pane).move_column(col, slot) {
+                                    this.persist_state();
+                                }
+                            }
+                        } else {
+                            this.sort_by(pane, col.sort_field());
+                        }
                         changed = true;
                     }
                     if this.resizing_split {
@@ -5363,7 +5573,7 @@ impl Render for RustCommanderWorkspace {
                     this.model.switch_active();
                     this.pending_sync_filter = true;
                 } else if m.alt && m.shift && key == "enter" {
-                    this.measure_all_folders(pane);
+                    this.open_folder_size_modal(pane, None);
                 } else if m.alt && !m.shift && key == "enter" {
                     if !matches!(this.model.pane(pane).current_path(), VfsPath::Drives) {
                         if let Some(entry) = this.model.pane(pane).cursor_entry().cloned() {
@@ -5439,9 +5649,7 @@ impl Render for RustCommanderWorkspace {
                     }
                     this.scroll_cursor_into_view(pane, ScrollStrategy::Nearest);
                 } else if key == "space" {
-                    if let Some(dir) = this.model.pane_mut(pane).toggle_select_and_advance() {
-                        this.measure_folder(pane, dir);
-                    }
+                    let _ = this.model.pane_mut(pane).toggle_select_and_advance();
                     this.scroll_cursor_into_view(pane, ScrollStrategy::Nearest);
                 } else if key == "f2" {
                     if !matches!(this.model.pane(pane).current_path(), VfsPath::Drives) {

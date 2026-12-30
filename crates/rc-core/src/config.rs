@@ -7,6 +7,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::pane::PaneId;
 use crate::sort_filter::SortField;
 
 #[derive(Debug, Error)]
@@ -139,6 +140,87 @@ impl ColumnKind {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PaneColumnConfig {
+    pub visible_columns: Vec<ColumnKind>,
+    pub column_widths: HashMap<ColumnKind, f32>,
+}
+
+impl Default for PaneColumnConfig {
+    fn default() -> Self {
+        Self {
+            visible_columns: ColumnKind::DEFAULT_VISIBLE.to_vec(),
+            column_widths: HashMap::new(),
+        }
+    }
+}
+
+impl PaneColumnConfig {
+    pub fn clamp_widths(&mut self) {
+        for w in self.column_widths.values_mut() {
+            *w = w.clamp(44.0, 420.0);
+        }
+    }
+
+    pub fn is_column_visible(&self, col: ColumnKind) -> bool {
+        self.visible_columns.contains(&col)
+    }
+
+    /// Show or hide a column without disturbing custom column order.
+    /// Re-enabling a hidden column appends it to the end of `visible_columns`.
+    pub fn set_column_visible(&mut self, col: ColumnKind, visible: bool) {
+        if visible {
+            if !self.visible_columns.contains(&col) {
+                self.visible_columns.push(col);
+            }
+        } else {
+            self.visible_columns.retain(|c| *c != col);
+        }
+    }
+
+    pub fn toggle_column(&mut self, col: ColumnKind) {
+        let next = !self.is_column_visible(col);
+        self.set_column_visible(col, next);
+    }
+
+    pub fn column_width(&self, col: ColumnKind) -> f32 {
+        self.column_widths
+            .get(&col)
+            .copied()
+            .unwrap_or_else(|| col.default_width())
+            .clamp(44.0, 420.0)
+    }
+
+    pub fn set_column_width(&mut self, col: ColumnKind, width: f32) {
+        self.column_widths.insert(col, width.clamp(44.0, 420.0));
+    }
+
+    pub fn reset_column_widths(&mut self) {
+        self.column_widths.clear();
+    }
+
+    /// Move `col` to insertion slot `insert_idx` in `visible_columns` (0..=len).
+    /// Returns `true` if the column order changed.
+    pub fn move_column(&mut self, col: ColumnKind, insert_idx: usize) -> bool {
+        let Some(from_idx) = self.visible_columns.iter().position(|c| *c == col) else {
+            return false;
+        };
+        let target = insert_idx.min(self.visible_columns.len());
+        let final_idx = if target > from_idx {
+            target - 1
+        } else {
+            target
+        };
+        if final_idx == from_idx {
+            return false;
+        }
+        let item = self.visible_columns.remove(from_idx);
+        self.visible_columns.insert(final_idx, item);
+        true
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WindowGeometry {
@@ -188,6 +270,8 @@ pub struct AppConfig {
     pub confirm_trash_delete: bool,
     pub visible_columns: Vec<ColumnKind>,
     pub column_widths: HashMap<ColumnKind, f32>,
+    pub left_columns: PaneColumnConfig,
+    pub right_columns: PaneColumnConfig,
     pub ui_font_family: String,
     pub ui_font_size: f32,
     pub list_font_family: String,
@@ -235,6 +319,8 @@ impl Default for AppConfig {
             confirm_trash_delete: true,
             visible_columns: ColumnKind::DEFAULT_VISIBLE.to_vec(),
             column_widths: HashMap::new(),
+            left_columns: PaneColumnConfig::default(),
+            right_columns: PaneColumnConfig::default(),
             ui_font_family: default_font_family(),
             ui_font_size: 12.0,
             list_font_family: default_font_family(),
@@ -247,14 +333,26 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
-    pub const CURRENT_VERSION: u32 = 2;
+    pub const CURRENT_VERSION: u32 = 3;
 
-    /// One-time migration for older configs (e.g. pre-v0.1.4 defaulting to `NameOnly`).
+    /// One-time migration for older configs:
+    /// - v2: default `hit_test_mode` to `FullRow`
+    /// - v3: copy legacy global `visible_columns` / `column_widths` into both panes
+    ///
     /// Returns `true` if the config was updated and should be persisted.
     pub fn migrate_if_needed(&mut self) -> bool {
         if self.config_version < Self::CURRENT_VERSION {
             if self.config_version < 2 {
                 self.hit_test_mode = HitTestMode::FullRow;
+            }
+            if self.config_version < 3 {
+                let mut legacy = PaneColumnConfig {
+                    visible_columns: self.visible_columns.clone(),
+                    column_widths: self.column_widths.clone(),
+                };
+                legacy.clamp_widths();
+                self.left_columns = legacy.clone();
+                self.right_columns = legacy;
             }
             self.config_version = Self::CURRENT_VERSION;
             return true;
@@ -271,8 +369,24 @@ impl AppConfig {
         for w in self.column_widths.values_mut() {
             *w = w.clamp(44.0, 420.0);
         }
+        self.left_columns.clamp_widths();
+        self.right_columns.clamp_widths();
         self.window_geometry.width = self.window_geometry.width.clamp(640.0, 7680.0);
         self.window_geometry.height = self.window_geometry.height.clamp(420.0, 4320.0);
+    }
+
+    pub fn columns(&self, pane: PaneId) -> &PaneColumnConfig {
+        match pane {
+            PaneId::Left => &self.left_columns,
+            PaneId::Right => &self.right_columns,
+        }
+    }
+
+    pub fn columns_mut(&mut self, pane: PaneId) -> &mut PaneColumnConfig {
+        match pane {
+            PaneId::Left => &mut self.left_columns,
+            PaneId::Right => &mut self.right_columns,
+        }
     }
 
     pub fn record_recent_search(&mut self, query: &str) {
@@ -600,10 +714,33 @@ mod tests {
         let v2_toml = r#"
 config_version = 2
 hit_test_mode = "name_only"
+visible_columns = ["size", "created"]
+[column_widths]
+size = 150.0
 "#;
         let mut cfg: AppConfig = toml::from_str(v2_toml).unwrap();
-        assert!(!cfg.migrate_if_needed());
+        assert!(cfg.migrate_if_needed());
+        assert_eq!(cfg.config_version, AppConfig::CURRENT_VERSION);
         assert_eq!(cfg.hit_test_mode, HitTestMode::NameOnly);
+        assert_eq!(
+            cfg.left_columns.visible_columns,
+            vec![ColumnKind::Size, ColumnKind::Created]
+        );
+        assert_eq!(
+            cfg.right_columns.visible_columns,
+            vec![ColumnKind::Size, ColumnKind::Created]
+        );
+        assert_eq!(cfg.left_columns.column_width(ColumnKind::Size), 150.0);
+        assert_eq!(cfg.right_columns.column_width(ColumnKind::Size), 150.0);
+
+        // Already at current version: no migration triggered.
+        let v3_toml = format!(
+            "config_version = {}\nhit_test_mode = \"name_only\"\n",
+            AppConfig::CURRENT_VERSION
+        );
+        let mut cfg3: AppConfig = toml::from_str(&v3_toml).unwrap();
+        assert!(!cfg3.migrate_if_needed());
+        assert_eq!(cfg3.hit_test_mode, HitTestMode::NameOnly);
     }
 
     #[test]
@@ -716,37 +853,92 @@ hit_test_mode = "name_only"
     }
 
     #[test]
-    fn columns_visibility_order_sync_and_width_clamp() {
+    fn columns_visibility_per_pane_reorder_and_width_clamp() {
         let mut cfg = AppConfig::default();
         assert_eq!(
-            cfg.visible_columns,
+            cfg.columns(PaneId::Left).visible_columns,
             vec![
                 ColumnKind::Extension,
                 ColumnKind::Size,
                 ColumnKind::Modified
             ]
         );
-        cfg.toggle_column(ColumnKind::Created);
-        cfg.toggle_column(ColumnKind::Attributes);
-        assert!(cfg.is_column_visible(ColumnKind::Created));
-        assert!(cfg.is_column_visible(ColumnKind::Attributes));
 
-        cfg.toggle_column(ColumnKind::Extension);
-        assert!(!cfg.is_column_visible(ColumnKind::Extension));
-        assert_eq!(cfg.ext_column_mode, ExtensionColumnMode::Combined);
+        // Left pane changes must not affect right pane.
+        cfg.columns_mut(PaneId::Left)
+            .toggle_column(ColumnKind::Created);
+        cfg.columns_mut(PaneId::Left)
+            .toggle_column(ColumnKind::Attributes);
+        assert!(cfg
+            .columns(PaneId::Left)
+            .is_column_visible(ColumnKind::Created));
+        assert!(!cfg
+            .columns(PaneId::Right)
+            .is_column_visible(ColumnKind::Created));
 
-        cfg.set_column_visible(ColumnKind::Extension, true);
-        assert_eq!(cfg.visible_columns[0], ColumnKind::Extension);
-        assert_eq!(cfg.ext_column_mode, ExtensionColumnMode::Separate);
-
-        cfg.set_column_width(ColumnKind::Modified, 12.0);
-        assert_eq!(cfg.column_width(ColumnKind::Modified), 44.0);
-        cfg.set_column_width(ColumnKind::Modified, 999.0);
-        assert_eq!(cfg.column_width(ColumnKind::Modified), 420.0);
-        cfg.reset_column_widths();
+        // Re-enabling appends to the end, preserving custom order.
+        assert!(cfg
+            .columns_mut(PaneId::Left)
+            .move_column(ColumnKind::Created, 0));
         assert_eq!(
-            cfg.column_width(ColumnKind::Modified),
+            cfg.columns(PaneId::Left).visible_columns[0],
+            ColumnKind::Created
+        );
+        cfg.columns_mut(PaneId::Left)
+            .toggle_column(ColumnKind::Extension);
+        assert!(!cfg
+            .columns(PaneId::Left)
+            .is_column_visible(ColumnKind::Extension));
+        assert!(cfg
+            .columns(PaneId::Right)
+            .is_column_visible(ColumnKind::Extension));
+        cfg.columns_mut(PaneId::Left)
+            .set_column_visible(ColumnKind::Extension, true);
+        assert_eq!(
+            cfg.columns(PaneId::Left).visible_columns.last().copied(),
+            Some(ColumnKind::Extension)
+        );
+        // Custom order of Created at index 0 stays intact.
+        assert_eq!(
+            cfg.columns(PaneId::Left).visible_columns[0],
+            ColumnKind::Created
+        );
+
+        // Per-pane widths clamp independently.
+        cfg.columns_mut(PaneId::Left)
+            .set_column_width(ColumnKind::Modified, 12.0);
+        cfg.columns_mut(PaneId::Right)
+            .set_column_width(ColumnKind::Modified, 250.0);
+        assert_eq!(
+            cfg.columns(PaneId::Left).column_width(ColumnKind::Modified),
+            44.0
+        );
+        assert_eq!(
+            cfg.columns(PaneId::Right)
+                .column_width(ColumnKind::Modified),
+            250.0
+        );
+        cfg.columns_mut(PaneId::Left)
+            .set_column_width(ColumnKind::Modified, 999.0);
+        assert_eq!(
+            cfg.columns(PaneId::Left).column_width(ColumnKind::Modified),
+            420.0
+        );
+        cfg.columns_mut(PaneId::Left).reset_column_widths();
+        assert_eq!(
+            cfg.columns(PaneId::Left).column_width(ColumnKind::Modified),
             ColumnKind::Modified.default_width()
+        );
+        // Order preserved after resetting widths.
+        assert_eq!(
+            cfg.columns(PaneId::Left).visible_columns[0],
+            ColumnKind::Created
+        );
+        // Right pane width unchanged.
+        assert_eq!(
+            cfg.columns(PaneId::Right)
+                .column_width(ColumnKind::Modified),
+            250.0
         );
     }
 }

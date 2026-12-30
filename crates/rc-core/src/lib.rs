@@ -11,8 +11,8 @@ pub mod watcher;
 
 pub use config::{
     atomic_write_toml, load_toml_or_default, AppConfig, ColumnKind, ConfigError,
-    ExtensionColumnMode, HitTestMode, Locale, PortablePaths, SplitLayout, TabWidthMode, ThemeMode,
-    WindowGeometry, WindowStartMode,
+    ExtensionColumnMode, HitTestMode, Locale, PaneColumnConfig, PortablePaths, SplitLayout,
+    TabWidthMode, ThemeMode, WindowGeometry, WindowStartMode,
 };
 pub use hotlist::{HotlistConfig, HotlistItem};
 pub use i18n::{t, TextKey};
@@ -33,8 +33,8 @@ pub use tabs::{
     PaneTabManager, PersistedTabs, TabCloseResult, TabColor, TabId, TabLockMode, TabState,
 };
 pub use transfer::{
-    calculate_folder_size, ConflictChoice, ConflictDecision, ConflictInfo, TransferControl,
-    TransferEngine, TransferError, TransferEvent, TransferJob, TransferKind, TransferProgress,
-    TransferStatus,
+    calculate_folder_size, calculate_items_size_with_progress, ConflictChoice, ConflictDecision,
+    ConflictInfo, FolderSizeStats, TransferControl, TransferEngine, TransferError, TransferEvent,
+    TransferJob, TransferKind, TransferProgress, TransferStatus,
 };
 pub use watcher::{DirectoryWatcher, WatchEvent};

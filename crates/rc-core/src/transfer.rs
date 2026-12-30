@@ -162,18 +162,96 @@ impl TransferControl {
 }
 
 /// Async folder size calculator that skips symlinks and Windows cloud placeholders.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FolderSizeStats {
+    pub bytes: u64,
+    pub files: u64,
+    pub dirs: u64,
+}
+
 pub async fn calculate_folder_size(root: PathBuf, cancel: Arc<AtomicBool>) -> u64 {
     tokio::task::spawn_blocking(move || folder_size_sync(&root, &cancel))
         .await
         .unwrap_or(0)
 }
 
+pub async fn calculate_items_size_with_progress<F>(
+    paths: Vec<PathBuf>,
+    cancel: Arc<AtomicBool>,
+    mut on_progress: F,
+) -> (FolderSizeStats, bool)
+where
+    F: FnMut(FolderSizeStats) + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let mut stats = FolderSizeStats::default();
+        let mut last_report = Instant::now();
+        let cancelled = items_size_sync(
+            &paths,
+            &cancel,
+            &mut stats,
+            &mut last_report,
+            &mut on_progress,
+        );
+        (stats, cancelled)
+    })
+    .await
+    .unwrap_or((FolderSizeStats::default(), true))
+}
+
 fn folder_size_sync(root: &Path, cancel: &AtomicBool) -> u64 {
-    let mut stack = vec![root.to_path_buf()];
-    let mut total = 0u64;
+    let mut stats = FolderSizeStats::default();
+    let mut last_report = Instant::now();
+    let mut noop = |_s: FolderSizeStats| {};
+    let _ = items_size_sync(
+        &[root.to_path_buf()],
+        cancel,
+        &mut stats,
+        &mut last_report,
+        &mut noop,
+    );
+    stats.bytes
+}
+
+fn items_size_sync<F>(
+    roots: &[PathBuf],
+    cancel: &AtomicBool,
+    stats: &mut FolderSizeStats,
+    last_report: &mut Instant,
+    on_progress: &mut F,
+) -> bool
+where
+    F: FnMut(FolderSizeStats),
+{
+    let mut stack = Vec::new();
+    let count_root_dirs = roots.len() > 1;
+    for root in roots {
+        if cancel.load(Ordering::Relaxed) {
+            return true;
+        }
+        match fs::symlink_metadata(root) {
+            Ok(meta) => {
+                let ft = meta.file_type();
+                if ft.is_symlink() {
+                    continue;
+                }
+                if ft.is_dir() {
+                    if count_root_dirs {
+                        stats.dirs = stats.dirs.saturating_add(1);
+                    }
+                    stack.push(root.clone());
+                } else {
+                    stats.files = stats.files.saturating_add(1);
+                    stats.bytes = stats.bytes.saturating_add(meta.len());
+                }
+            }
+            Err(_) => continue,
+        }
+    }
+
     while let Some(dir) = stack.pop() {
         if cancel.load(Ordering::Relaxed) {
-            break;
+            return true;
         }
         let Ok(entries) = LocalFs::read_dir_sync(
             &dir,
@@ -185,7 +263,7 @@ fn folder_size_sync(root: &Path, cancel: &AtomicBool) -> u64 {
         };
         for entry in entries {
             if cancel.load(Ordering::Relaxed) {
-                return total;
+                return true;
             }
             if entry.flags.contains(FileFlags::SYMLINK)
                 || entry.flags.contains(FileFlags::CLOUD_PLACEHOLDER)
@@ -193,13 +271,19 @@ fn folder_size_sync(root: &Path, cancel: &AtomicBool) -> u64 {
                 continue;
             }
             if entry.is_dir() {
+                stats.dirs = stats.dirs.saturating_add(1);
                 stack.push(entry.path);
             } else {
-                total = total.saturating_add(entry.size);
+                stats.files = stats.files.saturating_add(1);
+                stats.bytes = stats.bytes.saturating_add(entry.size);
+            }
+            if last_report.elapsed().as_millis() >= 100 {
+                *last_report = Instant::now();
+                on_progress(*stats);
             }
         }
     }
-    total
+    false
 }
 
 fn is_self_contained(src: &Path, dst_dir: &Path) -> bool {
@@ -802,6 +886,40 @@ mod tests {
 
         let size = calculate_folder_size(root, Arc::new(AtomicBool::new(false))).await;
         assert_eq!(size, 100);
+    }
+
+    #[tokio::test]
+    async fn calculate_items_size_counts_files_and_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_a = tmp.path().join("a");
+        let nested = dir_a.join("sub");
+        let file_b = tmp.path().join("b.bin");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(dir_a.join("one.bin"), vec![0u8; 40]).unwrap();
+        fs::write(nested.join("two.bin"), vec![0u8; 60]).unwrap();
+        fs::write(&file_b, vec![0u8; 25]).unwrap();
+
+        let (single, cancelled) = calculate_items_size_with_progress(
+            vec![dir_a.clone()],
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .await;
+        assert!(!cancelled);
+        assert_eq!(single.bytes, 100);
+        assert_eq!(single.files, 2);
+        assert_eq!(single.dirs, 1);
+
+        let (multi, cancelled) = calculate_items_size_with_progress(
+            vec![dir_a, file_b],
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .await;
+        assert!(!cancelled);
+        assert_eq!(multi.bytes, 125);
+        assert_eq!(multi.files, 3);
+        assert_eq!(multi.dirs, 2);
     }
 
     #[test]
