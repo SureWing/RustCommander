@@ -2,39 +2,195 @@
   <img src="crates/rc-app/resources/icons/rust-commander-256.png" width="112" height="112" alt="RustCommander Icon" />
 </p>
 
-# RustCommander
+<h1 align="center">RustCommander</h1>
 
-A cross-platform dual-pane file manager written from scratch in **Rust + GPUI**, inspired by **Total Commander**, **Directory Opus**, and **XYplorer** (author: **SureWing**, dual-licensed `MIT OR Apache-2.0`).
+<p align="center">
+  融合 <strong>Total Commander</strong>、<strong>Directory Opus</strong> 与 <strong>XYplorer</strong> 高频效率交互的跨平台双面板文件管理器<br/>
+  A fast, cross-platform dual-pane file manager built from scratch in <strong>Rust + GPUI</strong>
+</p>
 
-跨平台双面板文件管理器，采用 **Rust + GPUI** 从零独立实现，融合 **Total Commander**、**Directory Opus** 与 **XYplorer** 的高频效率交互（作者：**SureWing**，`MIT OR Apache-2.0` 双协议）。
+<p align="center">
+  <a href="https://github.com/SureWing/RustCommander/releases/latest">
+    <img src="https://img.shields.io/github/v/release/SureWing/RustCommander?label=Release" alt="Latest Release" />
+  </a>
+  <a href="https://github.com/SureWing/RustCommander/actions/workflows/ci.yml">
+    <img src="https://github.com/SureWing/RustCommander/actions/workflows/ci.yml/badge.svg" alt="CI Status" />
+  </a>
+  <img src="https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg" alt="License" />
+  <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg" alt="Platform" />
+</p>
 
-- **GitHub**: [https://github.com/SureWing/RustCommander](https://github.com/SureWing/RustCommander)
-- **Releases / 下载**: [https://github.com/SureWing/RustCommander/releases/latest](https://github.com/SureWing/RustCommander/releases/latest)
+<p align="center">
+  <strong>作者 / Author：</strong><a href="https://github.com/SureWing">SureWing</a> &nbsp;·&nbsp;
+  <a href="https://github.com/SureWing/RustCommander">GitHub 仓库</a> &nbsp;·&nbsp;
+  <a href="https://github.com/SureWing/RustCommander/releases/latest">下载最新版本</a>
+</p>
 
-## Highlights / 核心特性
+---
 
-- **Dual-Pane Efficiency / 高效双面板**：默认左右双面板（可切换上下分屏或单面板）；跨面板左键拖拽默认**复制**（`Shift` 改移动），同面板拖入子文件夹默认**移动**（`Ctrl` 改复制），右键拖拽弹出选择菜单。
-- **TC Dual-Mode Locked Tabs / TC 双模式锁定标签**：支持纯锁定（点子目录开新标签）与锁定但允许切换目录（点标签头一键返回根目录，重启自动复位），支持别名、颜色标识与防误关。
-- **Flexible Hit-Test & Double-Click Up / 整行点击与空白区双击返回上级**：默认整行点击/双击操作文件与文件夹，空白区域双击返回上级目录（也可在设置中切换为 DOpus / XYplorer 风格的「仅点文件名文字」模式）；支持智能光标回溯与自动滚动跟随。
-- **Async Streaming Transfer / 异步流式传输队列**：1MB 分块传输、暂停/恢复/取消、进度与速率、对比式冲突弹窗（全部应用）、同卷 `rename` 快路径、循环检测、临时文件原子替换、默认进回收站。
-- **Search & Quick Filter / 即打即搜与全局搜索**：当前目录拼音/首字母模糊筛选；全平台多线程文件名+内容搜索 + **Feed to Listbox** 虚拟视图；Windows 自动探测 Everything 1.4/1.5a（纯 Rust IPC，零 DLL）。
-- **Pure Portable & Single-Instance / 纯便携与单实例**：所有配置、锁定标签、收藏夹与滚动日志保存在 `<exe_dir>/config/` 与 `<exe_dir>/logs/`（支持 `--config-dir` 与 `--new-window`），原子写入 + `.bak` 自动备份。
+**RustCommander** 使用 **Rust + GPUI** 从零独立实现，主打双面板高速文件操作、TC 经典双模式锁定标签、可视化拖拽反馈、中文拼音筛选、全平台内容搜索与纯便携零污染配置。默认启动即最大化，并自动记住上次窗口大小、位置与分屏比例。
 
-## Workspace Layout / 工程结构
+## 下载与安装 / Download & Install
 
-- `crates/rc-vfs` — Virtual filesystem traits, `LocalFs`, `VirtualListFs` (zero GPUI)
-- `crates/rc-core` — Dual-pane model, locked tabs, natural+pinyin sort/filter, streaming transfer, search, portable TOML, i18n, keymap (zero GPUI)
-- `crates/rc-platform` — Drives, system clipboard, Trash, single-instance IPC, Windows Everything IPC & `IContextMenu2/3` shell menu (zero GPUI)
-- `crates/rc-ui` — GPUI `0.3.0` + `gpui-component` `1.2` views, custom virtual list, pointer state machine, themes
-- `crates/rc-app` — Thin binary entry point, CLI, portable logger, Windows manifest
+前往 [**Releases 最新版本页**](https://github.com/SureWing/RustCommander/releases/latest) 下载对应平台的构建包：
 
-## Docs / 文档
+| 平台 | 文件名 | 形态说明 |
+| :--- | :--- | :--- |
+| **Windows (x86_64)** | `RustCommander-windows-x86_64-portable.zip` | 解压即用便携版，内置高清图标与原生 Shell 调用 |
+| **macOS Universal** | `RustCommander-macos-universal.dmg` | 同时支持 Apple Silicon 与 Intel Mac，拖入 Applications 即可 |
+| **macOS Universal** | `RustCommander-macos-universal-portable.zip` | 便携版 `.app`（支持与可执行同级保存配置） |
+| **Linux (x86_64)** | `RustCommander-linux-x86_64-portable.tar.gz` | Wayland / X11 便携版，附带 `.desktop` 与图标 |
+
+> **macOS 首次打开提示**：当前发布包使用 ad-hoc 本地签名（尚未经过 Apple Developer 公证）。若系统提示无法验证开发者或已损坏，请在终端执行：
+>
+> ```bash
+> xattr -cr /Applications/RustCommander.app
+> ```
+>
+> 若从只读 `.dmg` 或无写入权限的目录直接启动，配置与日志会自动降级保存至系统用户数据目录（`~/Library/Application Support/RustCommander` / `%APPDATA%\RustCommander` / `~/.config/rust-commander`）。
+
+---
+
+## 核心功能介绍 / Features
+
+### 1. 高效双面板与窗口记忆
+- 支持 **左右双面板**（默认）、**上下分屏** 与 **单面板** 三种布局一键切换。
+- 中间分隔条支持 **鼠标自由拖动调整比例**（自动记忆），**双击分隔条** 可一键恢复 `50:50`。
+- `Ctrl/⌘ + U` 交换左右面板内容，`Ctrl/⌘ + =` 使另一面板立即同步到当前目录。
+- **首次启动默认最大化**，后续自动记住窗口大小、位置与最大化状态（内置多显示器拔插防越界保护）；可在设置中切换为「每次启动总是最大化」。
+
+### 2. Total Commander 双模式锁定标签
+右键任意标签即可配置锁定模式、自定义别名与颜色标识圆点，未锁定标签在数量大于 1 时显示 `×` 关闭按钮，也支持 `Ctrl/⌘ + Tab` 循环切换与 `Ctrl/⌘ + Shift + T` 恢复误关标签：
+
+| 模式 | 图标 | 行为 |
+| :--- | :--- | :--- |
+| **锁定（纯锁定）** | 琥珀色实心锁 | 完全固定在根目录；进入子目录或返回上级时自动在新标签页打开，保护不被关闭 |
+| **锁定（允许切换目录）** | 蓝色开锁 | 可在当前标签内自由浏览子目录；**点击标签头（无论是否已激活）或重启程序时，自动回到锁定根目录** |
+
+- 支持 **复制标签**、**关闭其他标签** 与 **关闭右侧标签**（批量关闭操作会自动跳过并保护所有锁定标签）。
+- 自定义别名与颜色圆点互不冲突，颜色弹窗内置明确的「无」按钮可随时清除颜色。
+
+### 3. 可视化拖拽与多端交互
+- **跨面板左键拖拽**：默认 **复制**（按住 `Shift` 动态改为 **移动**）。
+- **同面板拖入子文件夹 / `..` / 面包屑 / 标签头**：默认 **移动**（按住 `Ctrl` 动态改为 **复制**）。
+- **右键拖拽**：弹出菜单自由选择复制或移动。
+- **外部文件拖入**：支持从系统文件管理器直接拖入当前面板复制。
+- **实时三层提示**：悬停目标文件夹呈现 2px 彩色线框 + 底色高亮 + 内联 **`+ 复制到此` / `→ 移动到此`** 徽标 + 跟随鼠标的动态操作卡片（拖拽中途按住/松开 `Shift` 或 `Ctrl` 实时刷新）；自动阻止将文件夹拖入自身或子目录。
+
+### 4. 便捷导航、点击模式与信息栏
+- **空白区双击返回上级**：支持一直返回到「**此电脑 / This PC**」盘符选择页（含可用空间/总容量/盘符类型）；退出子目录时自动将光标回溯到原文件夹并滚动入视野。
+- **导航与列表细节**：面包屑左侧提供 **后退 `←` / 前进 `→` / 上级 `↑`** 按钮，支持鼠标侧键前进/后退；列表绑定 `UniformListScrollHandle`，键盘移动与定位自动滚动跟随；列头显示当前排序箭头（`↑` / `↓`）。
+- **本地时区与状态栏**：修改时间严格按系统**本地时区**显示；底部状态栏实时汇总「已选 X / Y 项（总大小）」及当前盘符「可用 / 总容量」。
+- **三种独立右键菜单**：针对 **文件/文件夹**（含双面板 F5/F6、在新标签或另一面板打开、复制路径、打开终端、系统定位，Windows 支持原生属性弹窗）、**空白区域**（含新建、粘贴、刷新、隐藏开关、内联排序胶囊、加入收藏夹）和 **标签页**，均采用无遮罩浮动菜单。
+- **跨平台系统剪贴板**：Windows `CF_HDROP`、macOS `NSPasteboard`（与 Finder 互通多文件复制/剪切/粘贴）、Linux 剪贴板。
+
+### 5. 异步流式传输队列与安全删除
+- 后台多线程 **1MB 分块流式传输**，支持进度百分比、实时速率、**暂停 / 继续 / 取消**。
+- 同卷移动走 `rename` 快路径；写入采用临时文件原子替换；遇到同名冲突弹出对比对话框（覆盖 / 跳过 / 自动重命名 / 仅覆盖较旧 / 取消，支持「全部应用」）。
+- 默认删除移入系统 **回收站 / 废纸篓**；按 `Shift + Del`（macOS `Shift + ⌘⌫`）永久删除时会弹出 **二次确认对话框**（预览数量与文件名），防止误删。
+
+### 6. 即打即搜与全局内容搜索
+- **当前目录快速筛选**：在文件面板内直接打字或按 `Ctrl/⌘ + F`，支持中文、全拼与拼音首字母模糊匹配，`Esc` 一键清空。
+- **自然数 + 拼音排序**：支持 `file2` 排在 `file10` 前，以及中文按拼音自然排序。
+- **全局文件与内容搜索（`Ctrl/⌘ + Shift + F`）**：
+  - 全平台内置多线程搜索引擎，支持中文 IME 输入、通配符（`*.pdf`）、正则表达式、大小写选项及 UTF-8 文本内容搜索（单文件 ≤ 20 MB，附带命中行号与预览）。
+  - Windows 端自动探测 **Everything 1.4 / 1.5a**（纯 Rust IPC，零 DLL 依赖；非 Windows 端自动隐藏 Everything 设置项）。
+  - 搜索结果支持单击定位、双击打开，以及 **发送到面板（Feed to Listbox）** 虚拟列表视图。
+
+### 7. 偏好设置、主题字体与纯便携模式
+- **外观与字体**：暗色 / 亮色主题、简体中文 / English 实时切换；可分别自定义**菜单界面字体/字号**、**文件列表字体/字号**及**列表行高**（提供各系统推荐字体预设）。
+- **收藏夹与侧边栏**：支持常用目录收藏、快速跳转、删除条目与可选左侧驱动器/收藏栏。
+- **关于与快捷键速查（`F1`）**：随时查看版本号、作者信息、GitHub 仓库/下载链接与精简快捷键列表。
+- **纯便携与单实例**：配置（`config.toml`、`tabs.toml`、`hotlist.toml`）与日志默认保存在 `<exe_dir>/config/` 与 `<exe_dir>/logs/`，采用临时文件写入 + `.bak` 自动备份恢复；默认单实例运行，支持 `--config-dir` 与 `--new-window`。
+
+---
+
+## 顶部工具栏按钮说明 / Toolbar Glossary
+
+为了让工具栏紧凑不占空间，部分开关使用了两字简称，含义如下：
+
+| 按钮 | 开关作用 |
+| :--- | :--- |
+| **侧栏** | 显示 / 隐藏左侧的「驱动器 + 常用目录收藏夹」侧边栏 |
+| **收藏夹** | 弹出常用目录快速跳转与管理窗口（`Ctrl/⌘ + D`） |
+| **搜索** | 打开全局文件名与内容搜索窗口（`Ctrl/⌘ + Shift + F`） |
+| **隐藏** | 显示 / 隐藏系统隐藏文件与 dotfiles（`Ctrl/⌘ + H`） |
+| **分列** | 切换 **扩展名显示方式**：亮起 = **扩展名独立成列**（Name 与 Ext 分开显示，方便按后缀对齐查看）；关闭 = **合并到文件名**（如 `report.pdf` 完整显示在名称列） |
+| **点名** | 切换 **点击命中范围与双击返回规则**：关闭（默认推荐）= **整行点击模式**（单击/双击整行任意位置操作文件，仅真正的空白区双击返回上级）；亮起 = **仅点文件名文字模式**（DOpus / XYplorer 风格：必须点到图标/文件名文字才算选中或打开，**双击该行右侧空白处也能返回上级**） |
+| **分屏** | 循环切换 `左右双栏` → `上下分屏` → `单面板` |
+| **主题** | 切换 `暗色` / `亮色` 主题 |
+| **中/EN** | 切换 `简体中文` / `English` 界面语言 |
+| **设置** | 打开偏好设置窗口（`Ctrl/⌘ + ,`） |
+| **关于** | 查看项目信息、作者、GitHub 下载链接与 `F1` 核心快捷键速查 |
+
+---
+
+## 核心快捷键速查 / Shortcuts
+
+（软件内按 **`F1`** 可随时打开速查表；macOS 下以 `⌘` 替代 `Ctrl`）
+
+| 分类 | 快捷键 | 功能 |
+| :--- | :--- | :--- |
+| **文件操作** | `F2` | 重命名（弹窗内再按 `F2` 切换选中主文件名 / 全名） |
+| | `F5` / `F6` | 复制 / 移动到另一面板 |
+| | `F7` / `Shift+F4` | 新建文件夹 / 新建空白文件 |
+| | `Del`（macOS `⌘⌫`） | 移入回收站（加 `Shift` 永久删除，带确认弹窗） |
+| | `Ctrl+C / X / V` | 系统剪贴板 复制 / 剪切 / 粘贴 |
+| **双面板与导航** | `Tab` | 切换左右面板焦点 |
+| | `Enter` / `Backspace` | 打开进入 / 返回上级目录（最高可达「此电脑」） |
+| | `Alt + ← / →` | 后退 / 前进历史目录 |
+| | `Ctrl+U` / `Ctrl+=` | 交换左右面板 / 另一面板同步当前目录 |
+| | `Ctrl+L` | 地址栏直接输入路径跳转 |
+| **标签与选择** | `Space` | 勾选当前项并下移（文件夹自动计算大小） |
+| | `Shift + 单击/方向键` | 连续范围多选（`Ctrl/⌘+单击` 离散多选，`Ctrl/⌘+A` 全选） |
+| | `Ctrl+T` / `W` / `Tab` | 新建 / 关闭 / 切换标签（`Ctrl+Shift+T` 恢复误关标签） |
+| **搜索与工具** | `直接打字` 或 `Ctrl+F` | 当前目录快速筛选（支持中文拼音 / 首字母） |
+| | `Ctrl+Shift+F` | 全局文件名 / 内容搜索 |
+| | `Ctrl+D` / `H` / `R` | 收藏夹 / 隐藏文件开关 / 刷新 |
+| | `Ctrl+,` / `F1` | 偏好设置 / 关于与快捷键速查 |
+
+---
+
+## 命令行参数与 Listary 联动 / CLI & Listary
+
+### 常用命令行参数
+
+| 参数 | 说明 |
+| :--- | :--- |
+| `<path>` | 启动或唤醒已运行实例并打开目录；若传入文件路径，自动定位并选中该文件 |
+| `--select <path>` / `/S <path>` / `/select,<path>` | 强制打开父目录、选中目标文件并居中滚动高亮 |
+| `--new-tab` / `/T` | 在新标签页中打开目标路径，不覆盖当前标签 |
+| `/O` | 兼容 Total Commander 参数（单实例已为默认行为） |
+| `--config-dir <dir>` | 指定自定义配置与日志目录 |
+| `--new-window` | 跳过单实例转发，强制新开独立窗口 |
+
+### Listary 配置步骤（Windows）
+
+1. 打开 **Listary 选项 → 常规（General）→ 打开文件夹方式（Open Folder With）**，选择 **自定义（Custom）**。
+2. **路径（Path）** 选择你的 `rust-commander.exe`。
+3. **参数（Parameter）** 填入：
+   - 打开文件夹并兼容文件定位：`"%1"`（新标签打开可写 `--new-tab "%1"`）
+   - 独立定位并选中文件：`--select "%1"`（同样兼容 `/O /T /S "%1"` 与 `/select,"%1"`）
+
+> **关于 Total Commander 内嵌右下角搜索条与 `Ctrl+G`**：这两项属于 Listary 闭源内部通过窗口类名白名单硬编码支持的集成，不向第三方新软件开放注册 API。日常在 RustCommander 内可**直接打字**即时拼音筛选当前目录，或全局双击 `Ctrl` 用 Listary 搜完回车直达 RustCommander，也可按 `Ctrl+Shift+F` 直接调用内置 Everything 索引搜索。
+
+---
+
+## 工程结构与源码构建 / Workspace & Build
+
+- `crates/rc-vfs` — 虚拟文件系统抽象、`LocalFs`、`VirtualListFs`（零 GPUI 依赖）
+- `crates/rc-core` — 双面板模型、双模式锁定标签、自然/拼音排序筛选、流式传输引擎、搜索、便携 TOML 配置、i18n、快捷键定义（零 GPUI 依赖）
+- `crates/rc-platform` — 驱动器枚举与空间查询、三端文件剪贴板、回收站、单实例 IPC、本地时间格式化、Windows Everything IPC & `ShellExecuteW` / 属性对话框（零 GPUI 依赖）
+- `crates/rc-ui` — GPUI `0.3.0` + `gpui-component` `1.2` 界面层、虚拟列表滚动、拖拽视觉反馈、三套右键菜单、设置与关于弹窗
+- `crates/rc-app` — 瘦二进制入口、CLI 解析、便携日志、三端图标与打包元数据
+
+### 设计文档
 
 - [Architecture / 架构设计](docs/architecture.md)
 - [MVP Specification / MVP 规格](docs/mvp-spec.md)
 - [Roadmap / 路线图](docs/roadmap.md)
 
-## Build & Test / 构建与测试
+### 本地编译与测试
 
 ```bash
 cargo test -p rc-vfs -p rc-core -p rc-platform
@@ -42,11 +198,8 @@ cargo clippy -p rc-vfs -p rc-core -p rc-platform --all-targets -- -D warnings
 cargo build --release -p rc-app
 ```
 
-## Listary Integration (Windows) / Listary 命令行定位
+> Linux 下编译 GUI 版本需提前安装 `libxkbcommon-dev`、`libxkbcommon-x11-dev`、`libwayland-dev`、`libxcb1-dev`、`libxcb-render0-dev`、`libxcb-shape0-dev`、`libxcb-xfixes0-dev`、`libfontconfig1-dev`、`libfreetype6-dev`、`libasound2-dev`、`pkg-config`。三端正式发布包由 [GitHub Actions](.github/workflows/ci.yml) 自动构建。
 
-In **Listary Options → General → Open Folder With → Custom**, point **Path** to `rust-commander.exe` and configure:
+## 开源协议 / License
 
-- **Open folder**: `"%1"` (or `--new-tab "%1"` / `/T "%1"`)
-- **Select & focus file**: `--select "%1"` (also accepts `/S "%1"` and `/select,"%1"`)
-
-Windows/Linux/macOS portable builds are produced by [GitHub Actions](.github/workflows/ci.yml).
+本项目由 **[SureWing](https://github.com/SureWing)** 维护，采用 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE) 双协议开源。
