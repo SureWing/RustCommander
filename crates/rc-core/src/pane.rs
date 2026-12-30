@@ -5,7 +5,7 @@ use rc_vfs::{split_name_ext, FileEntry, VfsPath};
 
 use crate::config::{Locale, SplitLayout};
 use crate::i18n::{t, TextKey};
-use crate::sort_filter::{sort_entries, QuickFilter, SortSpec};
+use crate::sort_filter::{sort_entries_with_sizes, QuickFilter, SortSpec};
 use crate::tabs::{PaneTabManager, TabId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -151,7 +151,12 @@ impl PaneState {
     }
 
     pub fn set_entries(&mut self, mut entries: Vec<FileEntry>) {
-        sort_entries(&mut entries, &self.sort_spec);
+        sort_entries_with_sizes(
+            &mut entries,
+            &self.sort_spec,
+            &self.folder_sizes,
+            Locale::ZhCn,
+        );
         self.entries = entries;
         self.selection_anchor = None;
         self.selected_paths
@@ -183,9 +188,18 @@ impl PaneState {
     }
 
     pub fn resort(&mut self, sort_spec: SortSpec) {
+        self.resort_with_locale(sort_spec, Locale::ZhCn);
+    }
+
+    pub fn resort_with_locale(&mut self, sort_spec: SortSpec, locale: Locale) {
         self.sort_spec = sort_spec;
         let current_name = self.cursor_entry().map(|e| e.name.clone());
-        sort_entries(&mut self.entries, &self.sort_spec);
+        sort_entries_with_sizes(
+            &mut self.entries,
+            &self.sort_spec,
+            &self.folder_sizes,
+            locale,
+        );
         self.rebuild_visible_indices();
         if let Some(name) = current_name {
             if let Some(pos) = self
@@ -312,6 +326,20 @@ impl PaneState {
         }
     }
 
+    /// Return explicitly selected paths in visible order (empty when nothing is selected).
+    pub fn explicit_selection_in_order(&self) -> Vec<PathBuf> {
+        if self.selected_paths.is_empty() {
+            return Vec::new();
+        }
+        self.visible_indices
+            .iter()
+            .filter_map(|&idx| {
+                let p = &self.entries[idx].path;
+                self.selected_paths.contains(p).then(|| p.clone())
+            })
+            .collect()
+    }
+
     /// TC contract: operate on checked selection if non-empty, else fall back to cursor item.
     pub fn effective_selection(&self) -> Vec<PathBuf> {
         if !self.selected_paths.is_empty() {
@@ -436,6 +464,9 @@ mod tests {
             kind: if dir { EntryKind::Dir } else { EntryKind::File },
             size: 10,
             modified: None,
+            created: None,
+            accessed: None,
+            unix_mode: None,
             flags: FileFlags::empty(),
         }
     }

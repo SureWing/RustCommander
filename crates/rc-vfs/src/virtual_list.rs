@@ -188,6 +188,9 @@ mod tests {
             kind: EntryKind::File,
             size: 10,
             modified: None,
+            created: None,
+            accessed: None,
+            unix_mode: None,
             flags: FileFlags::empty(),
         };
         vfs.insert("q1", vec![entry.clone()]);

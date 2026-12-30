@@ -7,9 +7,10 @@ use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_component::Icon;
 use gpui_kit_assets::IconName;
 use rc_core::{
-    t, AppConfig, ConflictChoice, ConflictDecision, ExtensionColumnMode, HitTestMode, Locale,
-    PaneId, QuickJumpEngine, QuickJumpScope, SortDirection, SortField, SplitLayout, TabCloseResult,
-    TabColor, TabLockMode, TabWidthMode, TextKey, ThemeMode, TransferKind, WindowStartMode,
+    format_entry_attributes, format_entry_type, t, AppConfig, ColumnKind, ConflictChoice,
+    ConflictDecision, HitTestMode, Locale, PaneId, QuickJumpEngine, QuickJumpScope, SortDirection,
+    SortField, SplitLayout, TabCloseResult, TabColor, TabLockMode, TabWidthMode, TextKey,
+    ThemeMode, TransferKind, WindowStartMode,
 };
 use rc_platform::{
     open_default, open_terminal_at, open_url, reveal_in_system_explorer, ClipboardOp,
@@ -19,8 +20,8 @@ use rc_vfs::{LocalFs, VfsPath};
 use crate::pane_view::{entry_icon_name, format_modified, format_size};
 use crate::theme::{sync_component_theme, tab_color_hsla, Palette};
 use crate::workspace_view::{
-    ctx_divider, ctx_menu_item, delete_shortcut, menu_item, primary_shortcut, ActiveModal,
-    ContextMenuKind, QuickJumpAction, RustCommanderWorkspace,
+    column_title, ctx_divider, ctx_menu_item, delete_shortcut, menu_item, primary_shortcut,
+    ActiveModal, ContextMenuKind, QuickJumpAction, RustCommanderWorkspace,
 };
 
 fn permanent_delete_shortcut() -> SharedString {
@@ -1035,38 +1036,52 @@ impl RustCommanderWorkspace {
                         .child(
                             div()
                                 .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.0))
+                                .flex_col()
+                                .gap(px(6.0))
                                 .child(
                                     div()
-                                        .w(px(130.0))
-                                        .text_size(px(ui_fs))
-                                        .text_color(pal.text_secondary)
-                                        .child(t(locale, TextKey::SettingsExtMode)),
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_size(px(ui_fs))
+                                                .text_color(pal.text_secondary)
+                                                .child(t(locale, TextKey::SettingsVisibleColumns)),
+                                        )
+                                        .child(pill_btn(
+                                            "st-col-reset".into(),
+                                            t(locale, TextKey::CtxResetColumnWidths),
+                                            false,
+                                            ui_fs - 1.0,
+                                            pal,
+                                            cx.listener(|this, _ev, _w, cx| {
+                                                this.config.reset_column_widths();
+                                                this.persist_state();
+                                                cx.notify();
+                                            }),
+                                        )),
                                 )
-                                .child(pill_btn(
-                                    "st-ext-s".into(),
-                                    t(locale, TextKey::SettingsExtSeparate),
-                                    self.config.ext_column_mode == ExtensionColumnMode::Separate,
-                                    ui_fs,
-                                    pal,
-                                    cx.listener(|this, _ev, _w, cx| {
-                                        this.config.ext_column_mode = ExtensionColumnMode::Separate;
-                                        this.persist_state();
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(pill_btn(
-                                    "st-ext-c".into(),
-                                    t(locale, TextKey::SettingsExtCombined),
-                                    self.config.ext_column_mode == ExtensionColumnMode::Combined,
-                                    ui_fs,
-                                    pal,
-                                    cx.listener(|this, _ev, _w, cx| {
-                                        this.config.ext_column_mode = ExtensionColumnMode::Combined;
-                                        this.persist_state();
-                                        cx.notify();
+                                .child(div().flex().flex_row().flex_wrap().gap(px(6.0)).children(
+                                    ColumnKind::ALL.into_iter().map(|col| {
+                                        let on = self.config.is_column_visible(col);
+                                        pill_btn(
+                                            SharedString::from(format!("st-col-{col:?}")),
+                                            format!(
+                                                "{} {}",
+                                                if on { "[x]" } else { "[ ]" },
+                                                column_title(locale, col)
+                                            ),
+                                            on,
+                                            ui_fs - 0.5,
+                                            pal,
+                                            cx.listener(move |this, _ev, _w, cx| {
+                                                this.config.toggle_column(col);
+                                                this.persist_state();
+                                                cx.notify();
+                                            }),
+                                        )
                                     }),
                                 )),
                         )
@@ -1512,19 +1527,27 @@ impl RustCommanderWorkspace {
                 position,
             } => {
                 let vp = window.viewport_size();
+                let vp_w = f32::from(vp.width);
+                let vp_h = f32::from(vp.height);
                 let menu_w = 276.0_f32;
+                let item_h = (ui_fs * 1.55 + 12.0).max(28.0);
                 let est_h = match &kind {
-                    ContextMenuKind::Item { is_dir: true, .. } => 480.0_f32,
-                    ContextMenuKind::Item { is_dir: false, .. } => 420.0_f32,
-                    ContextMenuKind::BlankArea => 340.0_f32,
-                    ContextMenuKind::Tab { .. } => 290.0_f32,
+                    ContextMenuKind::Item { is_dir: true, .. } => 17.0 * item_h + 5.0 * 7.0 + 18.0,
+                    ContextMenuKind::Item { is_dir: false, .. } => 14.0 * item_h + 5.0 * 7.0 + 18.0,
+                    ContextMenuKind::BlankArea => 10.0 * item_h + 4.0 * 7.0 + 24.0,
+                    ContextMenuKind::Tab { .. } => 9.0 * item_h + 2.0 * 7.0 + 18.0,
+                    ContextMenuKind::ColumnHeader => 9.0 * item_h + 7.0 + 44.0,
                 };
                 let x = f32::from(position.x)
-                    .min((f32::from(vp.width) - menu_w - 8.0).max(8.0))
+                    .min((vp_w - menu_w - 8.0).max(8.0))
                     .max(8.0);
-                let y = f32::from(position.y)
-                    .min((f32::from(vp.height) - est_h - 8.0).max(8.0))
-                    .max(8.0);
+                let click_y = f32::from(position.y);
+                let flip_up = click_y + est_h > vp_h - 8.0;
+                let bottom_px = if click_y >= est_h + 8.0 {
+                    (vp_h - click_y).max(8.0)
+                } else {
+                    8.0
+                };
 
                 #[cfg(windows)]
                 let reveal_key = TextKey::CtxRevealInExplorer;
@@ -1536,7 +1559,10 @@ impl RustCommanderWorkspace {
                 let menu_card = div()
                     .absolute()
                     .left(px(x))
-                    .top(px(y))
+                    .when(!flip_up, |d| d.top(px(click_y.max(8.0))))
+                    .when(flip_up, |d| d.bottom(px(bottom_px)))
+                    .max_h(px((vp_h - 16.0).max(120.0)))
+                    .overflow_hidden()
                     .w(px(menu_w))
                     .p(px(6.0))
                     .rounded(px(8.0))
@@ -1752,9 +1778,8 @@ impl RustCommanderWorkspace {
                         let p_copy = path.clone();
                         let p_term = path.clone();
                         let p_rev = path.clone();
-                        #[cfg(windows)]
-                        let p_props = path.clone();
-                        let _ = &path;
+                        let p_sz = path.clone();
+                        let p_props = path;
 
                         menu_card
                             .child(ctx_menu_item(
@@ -2008,34 +2033,36 @@ impl RustCommanderWorkspace {
                                     cx.notify();
                                 }),
                             ))
-                            .when(cfg!(windows), |d| {
-                                #[cfg(windows)]
-                                {
-                                    d.child(ctx_menu_item(
-                                        "ctx-props",
-                                        Some(IconName::Info),
-                                        t(locale, TextKey::CtxProperties),
-                                        None,
-                                        false,
-                                        ui_fs,
-                                        pal,
-                                        cx.listener(move |this, _ev, window, cx| {
-                                            let _ = rc_platform::show_native_context_menu(
-                                                0,
-                                                &[p_props.clone()],
-                                                0,
-                                                0,
-                                            );
-                                            this.close_modal(window, cx);
-                                            cx.notify();
-                                        }),
-                                    ))
-                                }
-                                #[cfg(not(windows))]
-                                {
-                                    d
-                                }
+                            .when(is_dir, |d| {
+                                d.child(ctx_menu_item(
+                                    "ctx-measure-dir",
+                                    Some(IconName::ChartPie),
+                                    t(locale, TextKey::CtxMeasureFolderSize),
+                                    Some(SharedString::from("Space")),
+                                    false,
+                                    ui_fs,
+                                    pal,
+                                    cx.listener(move |this, _ev, window, cx| {
+                                        this.measure_folder(pane, p_sz.clone());
+                                        this.close_modal(window, cx);
+                                        cx.notify();
+                                    }),
+                                ))
                             })
+                            .child(ctx_menu_item(
+                                "ctx-props",
+                                Some(IconName::Info),
+                                t(locale, TextKey::CtxProperties),
+                                Some(SharedString::from("Alt+Enter")),
+                                false,
+                                ui_fs,
+                                pal,
+                                cx.listener(move |this, _ev, window, cx| {
+                                    this.close_modal(window, cx);
+                                    this.open_properties(pane, p_props.clone());
+                                    cx.notify();
+                                }),
+                            ))
                     }
                     ContextMenuKind::BlankArea => {
                         let cur_sort = self.model.pane(pane).sort_spec;
@@ -2277,6 +2304,58 @@ impl RustCommanderWorkspace {
                                 }),
                             ))
                     }
+                    ContextMenuKind::ColumnHeader => menu_card
+                        .child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(4.0))
+                                .text_size(px((ui_fs - 1.5).max(10.0)))
+                                .text_color(pal.text_muted)
+                                .child(t(locale, TextKey::CtxColumnsTitle)),
+                        )
+                        .children(ColumnKind::ALL.into_iter().map(|col| {
+                            let checked = self.config.is_column_visible(col);
+                            let id = match col {
+                                ColumnKind::Extension => "ctx-col-ext",
+                                ColumnKind::Size => "ctx-col-size",
+                                ColumnKind::Modified => "ctx-col-mod",
+                                ColumnKind::Created => "ctx-col-crt",
+                                ColumnKind::Accessed => "ctx-col-acc",
+                                ColumnKind::Type => "ctx-col-type",
+                                ColumnKind::Attributes => "ctx-col-attr",
+                                ColumnKind::ParentPath => "ctx-col-parent",
+                            };
+                            ctx_menu_item(
+                                id,
+                                None,
+                                column_title(locale, col),
+                                None,
+                                checked,
+                                ui_fs,
+                                pal,
+                                cx.listener(move |this, _ev, _w, cx| {
+                                    this.config.toggle_column(col);
+                                    this.persist_state();
+                                    cx.notify();
+                                }),
+                            )
+                        }))
+                        .child(ctx_divider(pal))
+                        .child(ctx_menu_item(
+                            "ctx-col-reset",
+                            Some(IconName::RotateCcw),
+                            t(locale, TextKey::CtxResetColumnWidths),
+                            None,
+                            false,
+                            ui_fs,
+                            pal,
+                            cx.listener(|this, _ev, window, cx| {
+                                this.config.reset_column_widths();
+                                this.persist_state();
+                                this.close_modal(window, cx);
+                                cx.notify();
+                            }),
+                        )),
                 };
                 Some(menu_card)
             }
@@ -4663,6 +4742,7 @@ impl RustCommanderWorkspace {
                             ("F7".into(), t(locale, TextKey::CtxNewFolder)),
                             ("Shift+F4".into(), t(locale, TextKey::CtxNewFile)),
                             (delete_shortcut(), t(locale, TextKey::CtxDelete)),
+                            ("Alt+Enter".into(), t(locale, TextKey::CtxProperties)),
                         ],
                     );
                     let g2 = shortcut_group(
@@ -4885,6 +4965,220 @@ impl RustCommanderWorkspace {
                                 })
                                 .child(drag_bar)
                                 .child(div().p(px(16.0)).child(about_body)),
+                        ),
+                )
+            }
+            ActiveModal::Properties {
+                path,
+                entry,
+                folder_size,
+                measuring,
+            } => {
+                let card_w = 480.0_f32;
+                let (card_x, card_y) = modal_card_origin(window, card_w, 380.0, self.modal_pos);
+                let ic = entry_icon_name(&entry);
+                let ic_color = if entry.is_dir() {
+                    pal.folder_icon
+                } else {
+                    pal.file_icon
+                };
+                let drag_bar = self.modal_drag_bar(
+                    "props-dragbar",
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            Icon::new(IconName::Info)
+                                .size(px(15.0))
+                                .text_color(pal.accent),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(ui_fs + 1.5))
+                                .text_color(pal.text_primary)
+                                .child(t(locale, TextKey::PropsTitle)),
+                        ),
+                    card_w,
+                    card_x,
+                    card_y,
+                    false,
+                    true,
+                    pal,
+                    cx,
+                );
+                let location_str = path
+                    .parent()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let full_path_copy = path.to_string_lossy().into_owned();
+                let size_text = if entry.is_dir() {
+                    if let Some(sz) = folder_size {
+                        format!("{} ({} B)", format_size(sz), sz)
+                    } else if measuring {
+                        t(locale, TextKey::PropsCalculating).to_string()
+                    } else {
+                        "-".to_string()
+                    }
+                } else {
+                    format!("{} ({} B)", format_size(entry.size), entry.size)
+                };
+                let prop_row = |label: &'static str, value: String| {
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .w(px(90.0))
+                                .flex_shrink_0()
+                                .text_size(px(ui_fs - 0.5))
+                                .text_color(pal.text_muted)
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(px(ui_fs - 0.5))
+                                .text_color(pal.text_primary)
+                                .overflow_hidden()
+                                .child(SharedString::from(value)),
+                        )
+                };
+
+                Some(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(gpui::hsla(0.0, 0.0, 0.0, 0.45))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, window, cx| {
+                                this.close_modal(window, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(card_x))
+                                .top(px(card_y))
+                                .w(px(card_w))
+                                .rounded(px(8.0))
+                                .bg(pal.bg_panel)
+                                .border_1()
+                                .border_color(pal.border)
+                                .shadow_lg()
+                                .overflow_hidden()
+                                .flex()
+                                .flex_col()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(drag_bar)
+                                .child(
+                                    div()
+                                        .p(px(16.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(10.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(10.0))
+                                                .pb(px(8.0))
+                                                .border_b_1()
+                                                .border_color(pal.border)
+                                                .child(
+                                                    Icon::new(ic)
+                                                        .flex_shrink_0()
+                                                        .size(px(28.0))
+                                                        .text_color(ic_color),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
+                                                        .text_size(px(ui_fs + 2.0))
+                                                        .text_color(pal.text_primary)
+                                                        .overflow_hidden()
+                                                        .whitespace_nowrap()
+                                                        .text_ellipsis()
+                                                        .child(SharedString::from(
+                                                            entry.name.clone(),
+                                                        )),
+                                                ),
+                                        )
+                                        .child(prop_row(
+                                            t(locale, TextKey::PropsType),
+                                            format_entry_type(&entry, locale),
+                                        ))
+                                        .child(prop_row(
+                                            t(locale, TextKey::PropsLocation),
+                                            location_str,
+                                        ))
+                                        .child(prop_row(t(locale, TextKey::PropsSize), size_text))
+                                        .child(prop_row(
+                                            t(locale, TextKey::PropsCreated),
+                                            format_modified(entry.created),
+                                        ))
+                                        .child(prop_row(
+                                            t(locale, TextKey::PropsModified),
+                                            format_modified(entry.modified),
+                                        ))
+                                        .child(prop_row(
+                                            t(locale, TextKey::PropsAccessed),
+                                            format_modified(entry.accessed),
+                                        ))
+                                        .child(prop_row(
+                                            t(locale, TextKey::PropsAttributes),
+                                            format_entry_attributes(&entry),
+                                        ))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .justify_end()
+                                                .gap(px(8.0))
+                                                .pt(px(8.0))
+                                                .border_t_1()
+                                                .border_color(pal.border)
+                                                .child(pill_btn(
+                                                    "props-copy".into(),
+                                                    t(locale, TextKey::BtnCopyPath),
+                                                    false,
+                                                    ui_fs,
+                                                    pal,
+                                                    cx.listener(move |this, _ev, _w, cx| {
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(
+                                                                full_path_copy.clone(),
+                                                            ),
+                                                        );
+                                                        this.status_note =
+                                                            t(locale, TextKey::StatusPathCopied)
+                                                                .into();
+                                                        cx.notify();
+                                                    }),
+                                                ))
+                                                .child(pill_btn(
+                                                    "props-close".into(),
+                                                    t(locale, TextKey::AboutClose),
+                                                    true,
+                                                    ui_fs,
+                                                    pal,
+                                                    cx.listener(|this, _ev, window, cx| {
+                                                        this.close_modal(window, cx);
+                                                        cx.notify();
+                                                    }),
+                                                )),
+                                        ),
+                                ),
                         ),
                 )
             }

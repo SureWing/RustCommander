@@ -89,6 +89,7 @@ pub fn entry_from_metadata(path: PathBuf, name: String, meta: &Metadata) -> File
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
         const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
+        const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x20;
         const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
         const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
         const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
@@ -99,6 +100,9 @@ pub fn entry_from_metadata(path: PathBuf, name: String, meta: &Metadata) -> File
         }
         if (attrs & FILE_ATTRIBUTE_SYSTEM) != 0 {
             flags |= FileFlags::SYSTEM;
+        }
+        if (attrs & FILE_ATTRIBUTE_ARCHIVE) != 0 {
+            flags |= FileFlags::ARCHIVE;
         }
         if (attrs
             & (FILE_ATTRIBUTE_OFFLINE
@@ -113,6 +117,15 @@ pub fn entry_from_metadata(path: PathBuf, name: String, meta: &Metadata) -> File
     let (stem, extension) = split_name_ext(&name, kind.is_dir());
     let size = if kind.is_dir() { 0 } else { meta.len() };
     let modified = meta.modified().ok();
+    let created = meta.created().ok();
+    let accessed = meta.accessed().ok();
+    #[cfg(unix)]
+    let unix_mode = {
+        use std::os::unix::fs::PermissionsExt;
+        Some(meta.permissions().mode())
+    };
+    #[cfg(not(unix))]
+    let unix_mode = None;
 
     FileEntry {
         name,
@@ -122,6 +135,9 @@ pub fn entry_from_metadata(path: PathBuf, name: String, meta: &Metadata) -> File
         kind,
         size,
         modified,
+        created,
+        accessed,
+        unix_mode,
         flags,
     }
 }

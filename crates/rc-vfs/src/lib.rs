@@ -74,6 +74,7 @@ bitflags! {
         const READONLY = 1 << 2;
         const SYMLINK = 1 << 3;
         const CLOUD_PLACEHOLDER = 1 << 4;
+        const ARCHIVE = 1 << 5;
     }
 }
 
@@ -86,6 +87,9 @@ pub struct FileEntry {
     pub kind: EntryKind,
     pub size: u64,
     pub modified: Option<SystemTime>,
+    pub created: Option<SystemTime>,
+    pub accessed: Option<SystemTime>,
+    pub unix_mode: Option<u32>,
     pub flags: FileFlags,
 }
 

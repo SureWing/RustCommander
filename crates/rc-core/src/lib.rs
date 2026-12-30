@@ -10,9 +10,9 @@ pub mod transfer;
 pub mod watcher;
 
 pub use config::{
-    atomic_write_toml, load_toml_or_default, AppConfig, ConfigError, ExtensionColumnMode,
-    HitTestMode, Locale, PortablePaths, SplitLayout, TabWidthMode, ThemeMode, WindowGeometry,
-    WindowStartMode,
+    atomic_write_toml, load_toml_or_default, AppConfig, ColumnKind, ConfigError,
+    ExtensionColumnMode, HitTestMode, Locale, PortablePaths, SplitLayout, TabWidthMode, ThemeMode,
+    WindowGeometry, WindowStartMode,
 };
 pub use hotlist::{HotlistConfig, HotlistItem};
 pub use i18n::{t, TextKey};
@@ -26,8 +26,8 @@ pub use search::{
     QuickJumpHit, QuickJumpScope, SearchEvent, SearchHit, SearchQuery,
 };
 pub use sort_filter::{
-    natural_pinyin_cmp, rename_stem_range, sort_entries, QuickFilter, SortDirection, SortField,
-    SortSpec,
+    format_entry_attributes, format_entry_type, natural_pinyin_cmp, rename_stem_range,
+    sort_entries, sort_entries_with_sizes, QuickFilter, SortDirection, SortField, SortSpec,
 };
 pub use tabs::{
     PaneTabManager, PersistedTabs, TabCloseResult, TabColor, TabId, TabLockMode, TabState,

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -5,6 +6,8 @@ use std::path::{Path, PathBuf};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::sort_filter::SortField;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -82,6 +85,60 @@ pub enum TabWidthMode {
     Compact,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColumnKind {
+    Extension,
+    Size,
+    Modified,
+    Created,
+    Accessed,
+    Type,
+    Attributes,
+    ParentPath,
+}
+
+impl ColumnKind {
+    pub const ALL: [Self; 8] = [
+        Self::Extension,
+        Self::Size,
+        Self::Modified,
+        Self::Created,
+        Self::Accessed,
+        Self::Type,
+        Self::Attributes,
+        Self::ParentPath,
+    ];
+
+    pub const DEFAULT_VISIBLE: [Self; 3] = [Self::Extension, Self::Size, Self::Modified];
+
+    pub fn default_width(self) -> f32 {
+        match self {
+            Self::Extension => 64.0,
+            Self::Size => 88.0,
+            Self::Modified => 128.0,
+            Self::Created => 128.0,
+            Self::Accessed => 128.0,
+            Self::Type => 112.0,
+            Self::Attributes => 84.0,
+            Self::ParentPath => 180.0,
+        }
+    }
+
+    pub fn sort_field(self) -> SortField {
+        match self {
+            Self::Extension => SortField::Extension,
+            Self::Size => SortField::Size,
+            Self::Modified => SortField::Modified,
+            Self::Created => SortField::Created,
+            Self::Accessed => SortField::Accessed,
+            Self::Type => SortField::Type,
+            Self::Attributes => SortField::Attributes,
+            Self::ParentPath => SortField::ParentPath,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WindowGeometry {
@@ -129,6 +186,8 @@ pub struct AppConfig {
     pub tab_fixed_width: f32,
     pub tab_multi_row: bool,
     pub confirm_trash_delete: bool,
+    pub visible_columns: Vec<ColumnKind>,
+    pub column_widths: HashMap<ColumnKind, f32>,
     pub ui_font_family: String,
     pub ui_font_size: f32,
     pub list_font_family: String,
@@ -174,6 +233,8 @@ impl Default for AppConfig {
             tab_fixed_width: 160.0,
             tab_multi_row: true,
             confirm_trash_delete: true,
+            visible_columns: ColumnKind::DEFAULT_VISIBLE.to_vec(),
+            column_widths: HashMap::new(),
             ui_font_family: default_font_family(),
             ui_font_size: 12.0,
             list_font_family: default_font_family(),
@@ -207,6 +268,9 @@ impl AppConfig {
         self.row_height = self.row_height.clamp(18.0, 48.0);
         self.tab_fixed_width = self.tab_fixed_width.clamp(90.0, 320.0);
         self.split_ratio = self.split_ratio.clamp(0.2, 0.8);
+        for w in self.column_widths.values_mut() {
+            *w = w.clamp(44.0, 420.0);
+        }
         self.window_geometry.width = self.window_geometry.width.clamp(640.0, 7680.0);
         self.window_geometry.height = self.window_geometry.height.clamp(420.0, 4320.0);
     }
@@ -221,6 +285,54 @@ impl AppConfig {
             .retain(|existing| existing.to_lowercase() != lower);
         self.recent_searches.insert(0, trimmed.to_string());
         self.recent_searches.truncate(10);
+    }
+
+    pub fn is_column_visible(&self, col: ColumnKind) -> bool {
+        self.visible_columns.contains(&col)
+    }
+
+    pub fn set_column_visible(&mut self, col: ColumnKind, visible: bool) {
+        if visible {
+            if !self.visible_columns.contains(&col) {
+                self.visible_columns.push(col);
+                self.visible_columns.sort_by_key(|c| {
+                    ColumnKind::ALL
+                        .iter()
+                        .position(|k| k == c)
+                        .unwrap_or(usize::MAX)
+                });
+            }
+        } else {
+            self.visible_columns.retain(|c| *c != col);
+        }
+        if col == ColumnKind::Extension {
+            self.ext_column_mode = if visible {
+                ExtensionColumnMode::Separate
+            } else {
+                ExtensionColumnMode::Combined
+            };
+        }
+    }
+
+    pub fn toggle_column(&mut self, col: ColumnKind) {
+        let next = !self.is_column_visible(col);
+        self.set_column_visible(col, next);
+    }
+
+    pub fn column_width(&self, col: ColumnKind) -> f32 {
+        self.column_widths
+            .get(&col)
+            .copied()
+            .unwrap_or_else(|| col.default_width())
+            .clamp(44.0, 420.0)
+    }
+
+    pub fn set_column_width(&mut self, col: ColumnKind, width: f32) {
+        self.column_widths.insert(col, width.clamp(44.0, 420.0));
+    }
+
+    pub fn reset_column_widths(&mut self) {
+        self.column_widths.clear();
     }
 }
 
@@ -600,6 +712,41 @@ hit_test_mode = "name_only"
                 .filter(|s| s.eq_ignore_ascii_case("query-5"))
                 .count(),
             1
+        );
+    }
+
+    #[test]
+    fn columns_visibility_order_sync_and_width_clamp() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(
+            cfg.visible_columns,
+            vec![
+                ColumnKind::Extension,
+                ColumnKind::Size,
+                ColumnKind::Modified
+            ]
+        );
+        cfg.toggle_column(ColumnKind::Created);
+        cfg.toggle_column(ColumnKind::Attributes);
+        assert!(cfg.is_column_visible(ColumnKind::Created));
+        assert!(cfg.is_column_visible(ColumnKind::Attributes));
+
+        cfg.toggle_column(ColumnKind::Extension);
+        assert!(!cfg.is_column_visible(ColumnKind::Extension));
+        assert_eq!(cfg.ext_column_mode, ExtensionColumnMode::Combined);
+
+        cfg.set_column_visible(ColumnKind::Extension, true);
+        assert_eq!(cfg.visible_columns[0], ColumnKind::Extension);
+        assert_eq!(cfg.ext_column_mode, ExtensionColumnMode::Separate);
+
+        cfg.set_column_width(ColumnKind::Modified, 12.0);
+        assert_eq!(cfg.column_width(ColumnKind::Modified), 44.0);
+        cfg.set_column_width(ColumnKind::Modified, 999.0);
+        assert_eq!(cfg.column_width(ColumnKind::Modified), 420.0);
+        cfg.reset_column_widths();
+        assert_eq!(
+            cfg.column_width(ColumnKind::Modified),
+            ColumnKind::Modified.default_width()
         );
     }
 }
