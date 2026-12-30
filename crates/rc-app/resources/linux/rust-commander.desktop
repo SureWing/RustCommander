@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=RustCommander
+Comment=Dual-pane file manager built in Rust + GPUI
+Exec=rust-commander %F
+Icon=rust-commander
+Terminal=false
+Categories=System;FileTools;FileManager;Utility;
+StartupWMClass=rust-commander

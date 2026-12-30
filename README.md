@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="crates/rc-app/resources/icons/rust-commander-256.png" width="112" height="112" alt="RustCommander Icon" />
+</p>
+
 # RustCommander
 
 A cross-platform dual-pane file manager written from scratch in **Rust + GPUI**, inspired by **Total Commander**, **Directory Opus**, and **XYplorer** (dual-licensed `MIT OR Apache-2.0`).

@@ -24,3 +24,6 @@ gpui-kit-assets.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[build-dependencies]
+embed-resource = "3"
