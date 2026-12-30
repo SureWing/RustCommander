@@ -348,6 +348,8 @@ pub struct RustCommanderWorkspace {
     pub(crate) quick_jump_cancel: Option<Arc<AtomicBool>>,
     quick_jump_gen: u64,
     pub(crate) quick_jump_scroll: UniformListScrollHandle,
+    pub(crate) quick_jump_pos: Option<(f32, f32)>,
+    pub(crate) dragging_quick_jump: Option<(f32, f32)>,
     pub(crate) modal: ActiveModal,
     pub(crate) status_note: String,
     item_click_consumed_pos: Option<Point<Pixels>>,
@@ -682,6 +684,8 @@ impl RustCommanderWorkspace {
             quick_jump_cancel: None,
             quick_jump_gen: 0,
             quick_jump_scroll: UniformListScrollHandle::new(),
+            quick_jump_pos: None,
+            dragging_quick_jump: None,
             modal: ActiveModal::None,
             status_note: String::new(),
             item_click_consumed_pos: None,
@@ -1011,6 +1015,7 @@ impl RustCommanderWorkspace {
         if let Some(cancel) = self.quick_jump_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
+        self.dragging_quick_jump = None;
         self.modal = ActiveModal::None;
         window.focus(&self.focus_handle, cx);
     }
@@ -4451,6 +4456,22 @@ impl Render for RustCommanderWorkspace {
                 },
             ))
             .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, window, cx| {
+                if let Some((dx, dy)) = this.dragging_quick_jump {
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        this.dragging_quick_jump = None;
+                        cx.notify();
+                        return;
+                    }
+                    let vp = window.viewport_size();
+                    let card_w = 780.0_f32.min((f32::from(vp.width) - 24.0).max(320.0));
+                    let nx = (f32::from(ev.position.x) - dx)
+                        .clamp(8.0, (f32::from(vp.width) - card_w - 8.0).max(8.0));
+                    let ny = (f32::from(ev.position.y) - dy)
+                        .clamp(8.0, (f32::from(vp.height) - 120.0).max(8.0));
+                    this.quick_jump_pos = Some((nx, ny));
+                    cx.notify();
+                    return;
+                }
                 if this.resizing_split {
                     if ev.pressed_button != Some(MouseButton::Left) {
                         this.resizing_split = false;
@@ -4487,9 +4508,16 @@ impl Render for RustCommanderWorkspace {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _ev, _w, cx| {
+                    let mut changed = false;
+                    if this.dragging_quick_jump.take().is_some() {
+                        changed = true;
+                    }
                     if this.resizing_split {
                         this.resizing_split = false;
                         this.persist_state();
+                        changed = true;
+                    }
+                    if changed {
                         cx.notify();
                     }
                 }),

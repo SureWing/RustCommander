@@ -3138,14 +3138,24 @@ impl RustCommanderWorkspace {
                     )
                 };
 
+                let vp = window.viewport_size();
+                let card_w = 780.0_f32.min((f32::from(vp.width) - 24.0).max(320.0));
+                let card_h_est = 540.0_f32;
+                let default_x = ((f32::from(vp.width) - card_w) * 0.5).max(8.0);
+                let default_y = ((f32::from(vp.height) - card_h_est) * 0.5).max(8.0);
+                let (card_x, card_y) = match self.quick_jump_pos {
+                    Some((x, y)) => (
+                        x.clamp(8.0, (f32::from(vp.width) - card_w - 8.0).max(8.0)),
+                        y.clamp(8.0, (f32::from(vp.height) - 120.0).max(8.0)),
+                    ),
+                    None => (default_x, default_y),
+                };
+                let is_dragging = self.dragging_quick_jump.is_some();
+
                 Some(
                     div()
                         .absolute()
                         .inset_0()
-                        .flex()
-                        .items_start()
-                        .justify_center()
-                        .pt(px(56.0))
                         .bg(gpui::hsla(0.0, 0.0, 0.0, 0.42))
                         .on_mouse_down(
                             MouseButton::Left,
@@ -3156,7 +3166,10 @@ impl RustCommanderWorkspace {
                         )
                         .child(
                             div()
-                                .w(px(780.0))
+                                .absolute()
+                                .left(px(card_x))
+                                .top(px(card_y))
+                                .w(px(card_w))
                                 .rounded(px(10.0))
                                 .bg(pal.bg_panel)
                                 .border_1()
@@ -3379,44 +3392,134 @@ impl RustCommanderWorkspace {
                                 ))
                                 .child(
                                     div()
+                                        .id("qj-titlebar")
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .px(px(12.0))
+                                        .py(px(6.0))
+                                        .bg(pal.bg_header)
+                                        .border_b_1()
+                                        .border_color(pal.border)
+                                        .when(is_dragging, |d| d.cursor_grabbing())
+                                        .when(!is_dragging, |d| d.cursor_grab())
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(
+                                                move |this, ev: &gpui::MouseDownEvent, _w, cx| {
+                                                    if ev.click_count >= 2 {
+                                                        this.quick_jump_pos = None;
+                                                        this.dragging_quick_jump = None;
+                                                    } else {
+                                                        this.dragging_quick_jump = Some((
+                                                            f32::from(ev.position.x) - card_x,
+                                                            f32::from(ev.position.y) - card_y,
+                                                        ));
+                                                    }
+                                                    cx.stop_propagation();
+                                                    cx.notify();
+                                                },
+                                            ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    Icon::new(IconName::Zap)
+                                                        .size(px(14.0))
+                                                        .text_color(pal.accent),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(ui_fs))
+                                                        .text_color(pal.text_primary)
+                                                        .child(t(locale, TextKey::BtnQuickJump)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .ml(px(6.0))
+                                                        .text_size(px((ui_fs - 2.0).max(9.5)))
+                                                        .text_color(pal.text_muted)
+                                                        .child(if locale == Locale::ZhCn {
+                                                            "按住拖动 · 双击居中"
+                                                        } else {
+                                                            "Drag to move · Double-click to center"
+                                                        }),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .px(px(7.0))
+                                                        .py(px(1.5))
+                                                        .rounded(px(999.0))
+                                                        .bg(pal.bg_panel)
+                                                        .border_1()
+                                                        .border_color(if engine_is_indexed {
+                                                            pal.success
+                                                        } else {
+                                                            pal.border
+                                                        })
+                                                        .text_size(px((ui_fs - 2.0).max(9.5)))
+                                                        .text_color(if engine_is_indexed {
+                                                            pal.success
+                                                        } else {
+                                                            pal.text_muted
+                                                        })
+                                                        .whitespace_nowrap()
+                                                        .child(engine_badge),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("qj-close-btn")
+                                                        .p(px(2.0))
+                                                        .rounded(px(4.0))
+                                                        .hover(|s| s.bg(pal.bg_button_hover))
+                                                        .cursor_pointer()
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(|this, _ev, window, cx| {
+                                                                cx.stop_propagation();
+                                                                this.close_modal(window, cx);
+                                                                cx.notify();
+                                                            }),
+                                                        )
+                                                        .child(
+                                                            Icon::new(IconName::X)
+                                                                .size(px(14.0))
+                                                                .text_color(pal.text_secondary),
+                                                        ),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
                                         .flex()
                                         .flex_row()
                                         .items_center()
                                         .gap(px(8.0))
                                         .px(px(12.0))
-                                        .py(px(10.0))
+                                        .py(px(9.0))
                                         .border_b_1()
                                         .border_color(pal.border)
                                         .child(
-                                            Icon::new(IconName::Zap)
-                                                .size(px(16.0))
-                                                .text_color(pal.accent),
+                                            Icon::new(IconName::Search)
+                                                .size(px(15.0))
+                                                .text_color(pal.text_muted),
                                         )
                                         .child(
                                             div()
                                                 .flex_1()
                                                 .child(Input::new(&qj_in).cleanable(true)),
-                                        )
-                                        .child(
-                                            div()
-                                                .px(px(7.0))
-                                                .py(px(2.0))
-                                                .rounded(px(999.0))
-                                                .bg(pal.bg_header)
-                                                .border_1()
-                                                .border_color(if engine_is_indexed {
-                                                    pal.success
-                                                } else {
-                                                    pal.border
-                                                })
-                                                .text_size(px((ui_fs - 2.0).max(9.5)))
-                                                .text_color(if engine_is_indexed {
-                                                    pal.success
-                                                } else {
-                                                    pal.text_muted
-                                                })
-                                                .whitespace_nowrap()
-                                                .child(engine_badge),
                                         ),
                                 )
                                 .child(
