@@ -121,11 +121,23 @@ jobs:
           (which SetFile >/dev/null 2>&1 && SetFile -a C dmg_stage) || true
           ln -s /Applications dmg_stage/Applications
           codesign --verify --verbose=2 dmg_stage/RustCommander.app
-          hdiutil create \
-            -volname "RustCommander" \
-            -srcfolder dmg_stage \
-            -ov -format UDZO \
-            RustCommander-macos-universal.dmg
+          for attempt in 1 2 3 4 5; do
+            hdiutil detach "/Volumes/RustCommander" -force >/dev/null 2>&1 || true
+            rm -f RustCommander-macos-universal.dmg
+            if hdiutil create \
+              -volname "RustCommander" \
+              -srcfolder dmg_stage \
+              -ov -format UDZO \
+              RustCommander-macos-universal.dmg; then
+              break
+            fi
+            if [ "$attempt" -eq 5 ]; then
+              echo "hdiutil create failed after 5 attempts"
+              exit 1
+            fi
+            echo "hdiutil create failed (attempt $attempt/5), retrying in 10s..."
+            sleep 10
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: RustCommander-macos-universal
