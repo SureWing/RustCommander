@@ -5,27 +5,29 @@ use std::time::{Duration, Instant};
 
 use flume::{Receiver, Sender};
 use gpui::{
-    div, prelude::*, px, relative, rgba, uniform_list, App, Context, Entity, ExternalPaths,
-    FocusHandle, Focusable, Image, ImageFormat, Modifiers, MouseButton, NavigationDirection,
-    Pixels, Point, ScrollStrategy, SharedString, StyleRefinement, Subscription,
-    UniformListScrollHandle, Window, WindowBounds,
+    div, prelude::*, px, relative, rgba, uniform_list, App, ClipboardItem, Context, Entity,
+    ExternalPaths, FocusHandle, Focusable, Image, ImageFormat, Modifiers, MouseButton,
+    NavigationDirection, Pixels, Point, ScrollStrategy, SharedString, StyleRefinement,
+    Subscription, UniformListScrollHandle, Window, WindowBounds,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::Icon;
 use gpui_kit_assets::IconName;
 use rc_core::{
     atomic_write_toml, calculate_folder_size, generate_copy_name, hits_to_virtual_entries,
-    rename_stem_range, resolve_drop_intent, t, AppConfig, BuiltinSearchEngine, ConflictInfo,
-    DirectoryWatcher, DragButton, DragModifiers, DropIntent, DropTargetKind, DualPaneModel,
-    ExtensionColumnMode, HitTestMode, HotlistConfig, KeymapConfig, Locale, PaneId, PaneState,
-    PaneTabManager, PersistedTabs, PortablePaths, SearchEvent, SearchHit, SearchQuery,
+    rank_and_dedup_quick_jump_hits, rename_stem_range, resolve_drop_intent, t, AppConfig,
+    BuiltinSearchEngine, ConflictInfo, DirectoryWatcher, DragButton, DragModifiers, DropIntent,
+    DropTargetKind, DualPaneModel, ExtensionColumnMode, HitTestMode, HotlistConfig, KeymapConfig,
+    Locale, PaneId, PaneState, PaneTabManager, PersistedTabs, PortablePaths, QuickFilter,
+    QuickJumpEngine, QuickJumpHit, QuickJumpScope, SearchEvent, SearchHit, SearchQuery,
     SortDirection, SortField, SortSpec, SplitLayout, TabCloseResult, TabColor, TabId, TabLockMode,
     TabState, TextKey, ThemeMode, TransferControl, TransferEngine, TransferEvent, TransferJob,
     TransferKind, TransferProgress, TransferStatus, WatchEvent,
 };
 use rc_platform::{
-    list_drives, open_default, read_file_clipboard, trash_paths, write_file_clipboard,
-    ClipboardFiles, ClipboardOp, DriveInfo, DriveKind, EverythingClient, InstanceMessage,
+    detect_index_backend, list_drives, open_default, open_terminal_at, read_file_clipboard,
+    reveal_in_system_explorer, search_index, trash_paths, write_file_clipboard, ClipboardFiles,
+    ClipboardOp, DriveInfo, DriveKind, IndexBackend, InstanceMessage,
 };
 use rc_vfs::{
     EntryKind, FileEntry, FileFlags, FileSystem, LocalFs, ReadDirOptions, VfsPath, VirtualListFs,
@@ -167,6 +169,61 @@ fn drop_action_badge(mode: DragVisualMode, locale: Locale, fs: f32, pal: Palette
         .child(label)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QuickJumpAction {
+    Open,
+    Locate,
+    NewTab,
+    OppositePane,
+    CopyPath,
+    OpenTerminal,
+    RevealInSystem,
+}
+
+impl QuickJumpAction {
+    pub const ALL: [Self; 7] = [
+        Self::Open,
+        Self::Locate,
+        Self::NewTab,
+        Self::OppositePane,
+        Self::CopyPath,
+        Self::OpenTerminal,
+        Self::RevealInSystem,
+    ];
+}
+
+pub(crate) fn index_backend_to_engine(backend: IndexBackend) -> QuickJumpEngine {
+    match backend {
+        IndexBackend::Everything => QuickJumpEngine::Everything,
+        IndexBackend::Spotlight => QuickJumpEngine::Spotlight,
+        IndexBackend::Plocate => QuickJumpEngine::Plocate,
+    }
+}
+
+fn quick_jump_hit_from_path(
+    path: PathBuf,
+    is_dir: bool,
+    current_dir: Option<&Path>,
+) -> QuickJumpHit {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+    let parent_display = path
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let in_current_tree = current_dir.is_some_and(|dir| path.starts_with(dir) && path != dir);
+    QuickJumpHit {
+        name,
+        path,
+        parent_display,
+        is_dir,
+        in_current_tree,
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum UiMessage {
     DirLoaded {
@@ -183,7 +240,13 @@ pub(crate) enum UiMessage {
     Transfer(TransferEvent),
     Search(SearchEvent),
     SearchEngineInfo {
-        used_everything: bool,
+        engine: QuickJumpEngine,
+    },
+    QuickJumpResults {
+        generation: u64,
+        hits: Vec<QuickJumpHit>,
+        engine: QuickJumpEngine,
+        done: bool,
     },
     FsChanged(PathBuf),
     IncomingInstancePaths(InstanceMessage),
@@ -212,8 +275,17 @@ pub(crate) enum ActiveModal {
         case_sensitive: bool,
         use_regex: bool,
         include_subdirs: bool,
-        used_everything: Option<bool>,
+        engine: Option<QuickJumpEngine>,
         error: Option<String>,
+    },
+    QuickJump {
+        scope: QuickJumpScope,
+        hits: Vec<QuickJumpHit>,
+        selected_idx: usize,
+        searching: bool,
+        engine: Option<QuickJumpEngine>,
+        action_menu_open: bool,
+        action_idx: usize,
     },
     Settings {
         active_tab: usize, // 0 = fonts/theme, 1 = behavior/list, 2 = tools
@@ -273,6 +345,9 @@ pub struct RustCommanderWorkspace {
     active_transfer: Option<(TransferProgress, TransferControl)>,
     next_job_id: u64,
     pub(crate) search_cancel: Option<Arc<AtomicBool>>,
+    pub(crate) quick_jump_cancel: Option<Arc<AtomicBool>>,
+    quick_jump_gen: u64,
+    pub(crate) quick_jump_scroll: UniformListScrollHandle,
     pub(crate) modal: ActiveModal,
     pub(crate) status_note: String,
     item_click_consumed_pos: Option<Point<Pixels>>,
@@ -290,6 +365,7 @@ pub struct RustCommanderWorkspace {
     pending_select_cursor: (bool, bool),
     pub(crate) app_icon: Arc<Image>,
     // Native IME-capable inputs (gpui-component)
+    pub(crate) quick_jump_input: Entity<InputState>,
     pub(crate) search_root_input: Entity<InputState>,
     pub(crate) search_name_input: Entity<InputState>,
     pub(crate) search_content_input: Entity<InputState>,
@@ -409,6 +485,9 @@ impl RustCommanderWorkspace {
         }
 
         let locale = config.locale;
+        let quick_jump_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t(locale, TextKey::QuickJumpPlaceholder))
+        });
         let search_root_input = cx.new(|cx| InputState::new(window, cx));
         let search_name_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(t(locale, TextKey::SearchNamePlaceholder))
@@ -426,6 +505,17 @@ impl RustCommanderWorkspace {
         let settings_terminal_input = cx.new(|cx| InputState::new(window, cx));
 
         let mut subs = Vec::new();
+        subs.push(cx.subscribe_in(
+            &quick_jump_input,
+            window,
+            |this, state, ev: &InputEvent, _window, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    let query = state.read(cx).value().to_string();
+                    this.on_quick_jump_query_changed(query, cx);
+                    cx.notify();
+                }
+            },
+        ));
         subs.push(cx.subscribe_in(
             &modal_text_input,
             window,
@@ -589,6 +679,9 @@ impl RustCommanderWorkspace {
             active_transfer: None,
             next_job_id: 1,
             search_cancel: None,
+            quick_jump_cancel: None,
+            quick_jump_gen: 0,
+            quick_jump_scroll: UniformListScrollHandle::new(),
             modal: ActiveModal::None,
             status_note: String::new(),
             item_click_consumed_pos: None,
@@ -605,6 +698,7 @@ impl RustCommanderWorkspace {
             pending_activate_window: false,
             pending_select_cursor: (false, false),
             app_icon,
+            quick_jump_input,
             search_root_input,
             search_name_input,
             search_content_input,
@@ -698,7 +792,13 @@ impl RustCommanderWorkspace {
         }
     }
 
-    fn open_external_path(&mut self, pane: PaneId, path: PathBuf, select: bool, new_tab: bool) {
+    pub(crate) fn open_external_path(
+        &mut self,
+        pane: PaneId,
+        path: PathBuf,
+        select: bool,
+        new_tab: bool,
+    ) {
         if (select || path.is_file()) && path.parent().is_some() && path.file_name().is_some() {
             let parent = path.parent().unwrap().to_path_buf();
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
@@ -823,13 +923,39 @@ impl RustCommanderWorkspace {
                     self.reload_pane(PaneId::Right);
                 }
             },
-            UiMessage::SearchEngineInfo { used_everything } => {
-                if let ActiveModal::Search {
-                    used_everything: flag,
+            UiMessage::SearchEngineInfo { engine } => {
+                if let ActiveModal::Search { engine: flag, .. } = &mut self.modal {
+                    *flag = Some(engine);
+                }
+            }
+            UiMessage::QuickJumpResults {
+                generation,
+                hits,
+                engine,
+                done,
+            } => {
+                if generation != self.quick_jump_gen {
+                    return;
+                }
+                if let ActiveModal::QuickJump {
+                    hits: cur_hits,
+                    selected_idx,
+                    searching,
+                    engine: cur_engine,
                     ..
                 } = &mut self.modal
                 {
-                    *flag = Some(used_everything);
+                    let len = hits.len();
+                    *cur_hits = hits;
+                    *cur_engine = Some(engine);
+                    if done {
+                        *searching = false;
+                    }
+                    if len == 0 {
+                        *selected_idx = 0;
+                    } else if *selected_idx >= len {
+                        *selected_idx = len - 1;
+                    }
                 }
             }
             UiMessage::Search(ev) => {
@@ -882,15 +1008,23 @@ impl RustCommanderWorkspace {
     }
 
     pub(crate) fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.quick_jump_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
         self.modal = ActiveModal::None;
         window.focus(&self.focus_handle, cx);
     }
 
     fn any_input_focused(&self, window: &Window, cx: &App) -> bool {
-        self.search_root_input
+        self.quick_jump_input
             .read(cx)
             .focus_handle(cx)
             .is_focused(window)
+            || self
+                .search_root_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
             || self
                 .search_name_input
                 .read(cx)
@@ -1417,6 +1551,380 @@ impl RustCommanderWorkspace {
         self.modal = ActiveModal::Settings { active_tab: 0 };
     }
 
+    pub(crate) fn open_quick_jump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(prev) = self.quick_jump_cancel.take() {
+            prev.store(true, Ordering::Relaxed);
+        }
+        self.quick_jump_gen += 1;
+        let detected = detect_index_backend(self.config.everything_instance.as_deref())
+            .map(index_backend_to_engine);
+        self.modal = ActiveModal::QuickJump {
+            scope: QuickJumpScope::AllDrives,
+            hits: Vec::new(),
+            selected_idx: 0,
+            searching: false,
+            engine: detected,
+            action_menu_open: false,
+            action_idx: 0,
+        };
+        self.quick_jump_input.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.focus(window, cx);
+        });
+    }
+
+    fn collect_current_pane_quick_hits(&self, query: &str) -> Vec<QuickJumpHit> {
+        let cur_dir = self.model.active_pane().current_path().as_local();
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        self.model
+            .active_pane()
+            .entries
+            .iter()
+            .filter(|e| QuickFilter::matches(&e.name, trimmed))
+            .take(40)
+            .map(|e| quick_jump_hit_from_path(e.path.clone(), e.is_dir(), cur_dir))
+            .collect()
+    }
+
+    fn on_quick_jump_query_changed(&mut self, query: String, cx: &mut Context<Self>) {
+        if !matches!(self.modal, ActiveModal::QuickJump { .. }) {
+            return;
+        }
+        if let Some(prev) = self.quick_jump_cancel.take() {
+            prev.store(true, Ordering::Relaxed);
+        }
+        self.quick_jump_gen += 1;
+        let my_gen = self.quick_jump_gen;
+        let trimmed = query.trim().to_string();
+        if trimmed.is_empty() {
+            if let ActiveModal::QuickJump {
+                hits,
+                selected_idx,
+                searching,
+                action_menu_open,
+                action_idx,
+                ..
+            } = &mut self.modal
+            {
+                hits.clear();
+                *selected_idx = 0;
+                *searching = false;
+                *action_menu_open = false;
+                *action_idx = 0;
+            }
+            return;
+        }
+
+        let in_mem = self.collect_current_pane_quick_hits(&trimmed);
+        if let ActiveModal::QuickJump {
+            hits,
+            selected_idx,
+            searching,
+            action_menu_open,
+            action_idx,
+            ..
+        } = &mut self.modal
+        {
+            *hits = in_mem;
+            *selected_idx = 0;
+            *searching = true;
+            *action_menu_open = false;
+            *action_idx = 0;
+        }
+        self.quick_jump_scroll
+            .scroll_to_item(0, ScrollStrategy::Top);
+
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(90))
+                .await;
+            let _ = this.update(cx, |ws, cx| {
+                if ws.quick_jump_gen == my_gen && matches!(ws.modal, ActiveModal::QuickJump { .. })
+                {
+                    ws.launch_quick_jump_worker(my_gen, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn set_quick_jump_scope(
+        &mut self,
+        scope: QuickJumpScope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let ActiveModal::QuickJump {
+            scope: cur_scope,
+            selected_idx,
+            action_menu_open,
+            action_idx,
+            ..
+        } = &mut self.modal
+        {
+            *cur_scope = scope;
+            *selected_idx = 0;
+            *action_menu_open = false;
+            *action_idx = 0;
+        }
+        self.quick_jump_input
+            .update(cx, |s, cx| s.focus(window, cx));
+        let query = self.quick_jump_input.read(cx).value().trim().to_string();
+        if !query.is_empty() {
+            self.quick_jump_gen += 1;
+            let g = self.quick_jump_gen;
+            self.launch_quick_jump_worker(g, cx);
+        }
+    }
+
+    pub(crate) fn launch_quick_jump_worker(&mut self, generation: u64, cx: &mut Context<Self>) {
+        let query = self.quick_jump_input.read(cx).value().trim().to_string();
+        if query.is_empty() {
+            return;
+        }
+        let scope = match &self.modal {
+            ActiveModal::QuickJump { scope, .. } => *scope,
+            _ => return,
+        };
+        if let Some(prev) = self.quick_jump_cancel.take() {
+            prev.store(true, Ordering::Relaxed);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.quick_jump_cancel = Some(cancel.clone());
+        if let ActiveModal::QuickJump { searching, .. } = &mut self.modal {
+            *searching = true;
+        }
+
+        let current_dir = self
+            .model
+            .active_pane()
+            .current_path()
+            .as_local()
+            .map(PathBuf::from);
+        #[cfg(windows)]
+        let drive_or_home = current_dir
+            .as_deref()
+            .and_then(|p| p.ancestors().last().map(PathBuf::from));
+        #[cfg(not(windows))]
+        let drive_or_home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .or_else(|| current_dir.clone());
+
+        let in_mem = self.collect_current_pane_quick_hits(&query);
+        let ev_inst = self.config.everything_instance.clone();
+        let tx = self.msg_tx.clone();
+
+        std::thread::spawn(move || {
+            let scope_path = match scope {
+                QuickJumpScope::AllDrives => None,
+                QuickJumpScope::CurrentDir => current_dir.as_deref(),
+                QuickJumpScope::CurrentDrive => drive_or_home.as_deref(),
+            };
+
+            let indexed_res: Option<(IndexBackend, Vec<QuickJumpHit>)> = if scope
+                == QuickJumpScope::AllDrives
+            {
+                let mut combined = Vec::new();
+                let mut used_backend = None;
+                if let Some(cur) = current_dir.as_deref() {
+                    if let Some((backend, local_hits)) = search_index(
+                        &query,
+                        Some(cur),
+                        false,
+                        false,
+                        40,
+                        ev_inst.as_deref(),
+                        &cancel,
+                    ) {
+                        used_backend = Some(backend);
+                        for h in local_hits {
+                            combined.push(quick_jump_hit_from_path(
+                                h.path,
+                                h.is_dir,
+                                current_dir.as_deref(),
+                            ));
+                        }
+                    }
+                }
+                if !cancel.load(Ordering::Relaxed) {
+                    if let Some((backend, global_hits)) =
+                        search_index(&query, None, false, false, 160, ev_inst.as_deref(), &cancel)
+                    {
+                        used_backend = Some(backend);
+                        for h in global_hits {
+                            combined.push(quick_jump_hit_from_path(
+                                h.path,
+                                h.is_dir,
+                                current_dir.as_deref(),
+                            ));
+                        }
+                    }
+                }
+                used_backend.map(|b| (b, combined))
+            } else {
+                search_index(
+                    &query,
+                    scope_path,
+                    false,
+                    false,
+                    150,
+                    ev_inst.as_deref(),
+                    &cancel,
+                )
+                .map(|(b, list)| {
+                    let mapped = list
+                        .into_iter()
+                        .map(|h| quick_jump_hit_from_path(h.path, h.is_dir, current_dir.as_deref()))
+                        .collect();
+                    (b, mapped)
+                })
+            };
+
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+
+            if let Some((backend, mut raw_hits)) = indexed_res {
+                raw_hits.extend(in_mem);
+                let ranked =
+                    rank_and_dedup_quick_jump_hits(raw_hits, current_dir.as_deref(), &query, 150);
+                let _ = tx.send(UiMessage::QuickJumpResults {
+                    generation,
+                    hits: ranked,
+                    engine: index_backend_to_engine(backend),
+                    done: true,
+                });
+                return;
+            }
+
+            // Fallback to built-in multi-threaded walker when no index engine is available.
+            let walk_root = match scope {
+                QuickJumpScope::CurrentDir => current_dir.clone(),
+                QuickJumpScope::CurrentDrive | QuickJumpScope::AllDrives => {
+                    drive_or_home.clone().or_else(|| current_dir.clone())
+                }
+            }
+            .unwrap_or_else(|| PathBuf::from("/"));
+
+            let q = SearchQuery {
+                root: walk_root,
+                name_pattern: query.clone(),
+                content_pattern: None,
+                use_regex: false,
+                case_sensitive: false,
+                include_subdirs: true,
+                max_results: 120,
+            };
+            let rx = BuiltinSearchEngine::spawn(q, cancel.clone());
+            let mut collected = in_mem;
+            while let Ok(ev) = rx.recv() {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                match ev {
+                    SearchEvent::Hit(h) => {
+                        let is_dir = h.entry.is_dir();
+                        collected.push(quick_jump_hit_from_path(
+                            h.entry.path,
+                            is_dir,
+                            current_dir.as_deref(),
+                        ));
+                        if collected.len() % 15 == 0 {
+                            let snap = rank_and_dedup_quick_jump_hits(
+                                collected.clone(),
+                                current_dir.as_deref(),
+                                &query,
+                                120,
+                            );
+                            let _ = tx.send(UiMessage::QuickJumpResults {
+                                generation,
+                                hits: snap,
+                                engine: QuickJumpEngine::Builtin,
+                                done: false,
+                            });
+                        }
+                    }
+                    SearchEvent::Done { .. } | SearchEvent::Error(_) => break,
+                }
+            }
+            if !cancel.load(Ordering::Relaxed) {
+                let ranked =
+                    rank_and_dedup_quick_jump_hits(collected, current_dir.as_deref(), &query, 120);
+                let _ = tx.send(UiMessage::QuickJumpResults {
+                    generation,
+                    hits: ranked,
+                    engine: QuickJumpEngine::Builtin,
+                    done: true,
+                });
+            }
+        });
+    }
+
+    pub(crate) fn execute_quick_jump_action(
+        &mut self,
+        path: PathBuf,
+        is_dir: bool,
+        action: QuickJumpAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let q = self.quick_jump_input.read(cx).value().to_string();
+        if !q.trim().is_empty() {
+            self.config.record_recent_search(&q);
+            self.persist_state();
+        }
+        let pane = self.model.active;
+        let locale = self.config.locale;
+        match action {
+            QuickJumpAction::Open => {
+                if is_dir {
+                    self.navigate_pane(pane, VfsPath::Local(path));
+                } else if let Err(e) = open_default(&path) {
+                    self.status_note = e.to_string();
+                }
+            }
+            QuickJumpAction::Locate => {
+                self.open_external_path(pane, path, true, false);
+            }
+            QuickJumpAction::NewTab => {
+                self.open_external_path(pane, path, !is_dir, true);
+            }
+            QuickJumpAction::OppositePane => {
+                let opp = pane.opposite();
+                if is_dir {
+                    self.navigate_pane(opp, VfsPath::Local(path));
+                } else {
+                    self.open_external_path(opp, path, true, false);
+                }
+            }
+            QuickJumpAction::CopyPath => {
+                cx.write_to_clipboard(ClipboardItem::new_string(
+                    path.to_string_lossy().into_owned(),
+                ));
+                self.status_note = t(locale, TextKey::StatusPathCopied).into();
+            }
+            QuickJumpAction::OpenTerminal => {
+                let dir = if is_dir {
+                    path.as_path()
+                } else {
+                    path.parent().unwrap_or(&path)
+                };
+                if let Err(e) = open_terminal_at(dir, self.config.custom_terminal.as_deref()) {
+                    self.status_note = e.to_string();
+                }
+            }
+            QuickJumpAction::RevealInSystem => {
+                if let Err(e) = reveal_in_system_explorer(&path) {
+                    self.status_note = e.to_string();
+                }
+            }
+        }
+        self.close_modal(window, cx);
+    }
+
     pub(crate) fn open_global_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let root_str = self
             .model
@@ -1437,7 +1945,8 @@ impl RustCommanderWorkspace {
             case_sensitive: false,
             use_regex: false,
             include_subdirs: true,
-            used_everything: None,
+            engine: detect_index_backend(self.config.everything_instance.as_deref())
+                .map(index_backend_to_engine),
             error: None,
         };
     }
@@ -1496,31 +2005,32 @@ impl RustCommanderWorkspace {
             case_sensitive,
             use_regex,
             include_subdirs,
-            used_everything: None,
+            engine: None,
             error: None,
         };
 
         std::thread::spawn(move || {
-            let can_use_everything = q.content_pattern.is_none()
-                && !q.use_regex
-                && !name_query.trim().is_empty()
-                && !name_query.contains('*')
-                && !name_query.contains('?');
-            if can_use_everything {
-                if let Some(found) = EverythingClient::probe_and_search(
+            let can_use_index =
+                q.content_pattern.is_none() && q.include_subdirs && !name_query.trim().is_empty();
+            if can_use_index {
+                if let Some((backend, found)) = search_index(
                     &name_query,
+                    Some(&q.root),
+                    q.case_sensitive,
+                    q.use_regex,
+                    q.max_results,
                     everything_instance.as_deref(),
-                    3_000,
+                    &cancel,
                 ) {
                     let _ = tx.send(UiMessage::SearchEngineInfo {
-                        used_everything: true,
+                        engine: index_backend_to_engine(backend),
                     });
                     let count = found.len();
-                    for p in found {
+                    for item in found {
                         if cancel.load(Ordering::Relaxed) {
                             break;
                         }
-                        if let Ok(entry) = LocalFs::stat_sync(&p) {
+                        if let Ok(entry) = LocalFs::stat_sync(&item.path) {
                             let _ = tx.send(UiMessage::Search(SearchEvent::Hit(SearchHit {
                                 entry,
                                 matched_line: None,
@@ -1536,7 +2046,7 @@ impl RustCommanderWorkspace {
                 }
             }
             let _ = tx.send(UiMessage::SearchEngineInfo {
-                used_everything: false,
+                engine: QuickJumpEngine::Builtin,
             });
             let rx = BuiltinSearchEngine::spawn(q, cancel);
             while let Ok(ev) = rx.recv() {
@@ -1551,7 +2061,13 @@ impl RustCommanderWorkspace {
         if let Some(cancel) = self.search_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
+        if let Some(cancel) = self.quick_jump_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
         if let ActiveModal::Search { searching, .. } = &mut self.modal {
+            *searching = false;
+        }
+        if let ActiveModal::QuickJump { searching, .. } = &mut self.modal {
             *searching = false;
         }
     }
@@ -3507,10 +4023,22 @@ impl Render for RustCommanderWorkspace {
                 }),
             ))
             .child(toolbar_btn(
+                "act-qjump",
+                t(locale, TextKey::BtnQuickJump),
+                Some(IconName::Zap),
+                matches!(self.modal, ActiveModal::QuickJump { .. }),
+                ui_fs,
+                pal,
+                cx.listener(|this, _ev, window, cx| {
+                    this.open_quick_jump(window, cx);
+                    cx.notify();
+                }),
+            ))
+            .child(toolbar_btn(
                 "act-search",
                 t(locale, TextKey::BtnSearch),
                 Some(IconName::Search),
-                false,
+                matches!(self.modal, ActiveModal::Search { .. }),
                 ui_fs,
                 pal,
                 cx.listener(|this, _ev, window, cx| {
@@ -4181,7 +4709,9 @@ impl Render for RustCommanderWorkspace {
                     }
                 } else if primary && key == "," {
                     this.open_settings_modal(window, cx);
-                } else if primary && key == "f" && !m.shift || key == "/" && !primary {
+                } else if primary && key == "f" && !m.shift {
+                    this.open_quick_jump(window, cx);
+                } else if key == "/" && !primary {
                     this.quick_filter_visible = true;
                     let cur_q = this.model.pane(pane).quick_filter.clone();
                     this.quick_filter_input.update(cx, |s, cx| {

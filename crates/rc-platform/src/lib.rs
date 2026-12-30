@@ -1,13 +1,15 @@
 pub mod clipboard;
 pub mod drives;
 pub mod everything;
+pub mod index_search;
 pub mod single_instance;
 pub mod system;
 pub mod win_shell;
 
 pub use clipboard::{read_file_clipboard, write_file_clipboard, ClipboardFiles, ClipboardOp};
 pub use drives::{list_drives, DriveInfo, DriveKind};
-pub use everything::EverythingClient;
+pub use everything::{EverythingClient, EverythingQueryOptions, IndexBackend, IndexedHit};
+pub use index_search::{detect_index_backend, search_index};
 pub use single_instance::{InstanceMessage, SingleInstanceGuard};
 pub use system::{
     format_system_time_local, open_default, open_terminal_at, open_url, reveal_in_system_explorer,

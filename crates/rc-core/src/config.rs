@@ -122,6 +122,8 @@ pub struct AppConfig {
     pub list_font_size: f32,
     pub everything_instance: Option<String>,
     pub custom_terminal: Option<String>,
+    #[serde(default)]
+    pub recent_searches: Vec<String>,
 }
 
 fn default_font_family() -> String {
@@ -161,6 +163,7 @@ impl Default for AppConfig {
             list_font_size: 13.0,
             everything_instance: None,
             custom_terminal: None,
+            recent_searches: Vec::new(),
         }
     }
 }
@@ -188,6 +191,18 @@ impl AppConfig {
         self.split_ratio = self.split_ratio.clamp(0.2, 0.8);
         self.window_geometry.width = self.window_geometry.width.clamp(640.0, 7680.0);
         self.window_geometry.height = self.window_geometry.height.clamp(420.0, 4320.0);
+    }
+
+    pub fn record_recent_search(&mut self, query: &str) {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let lower = trimmed.to_lowercase();
+        self.recent_searches
+            .retain(|existing| existing.to_lowercase() != lower);
+        self.recent_searches.insert(0, trimmed.to_string());
+        self.recent_searches.truncate(10);
     }
 }
 
@@ -517,5 +532,27 @@ hit_test_mode = "name_only"
         assert_eq!(loaded.window_start_mode, WindowStartMode::AlwaysMaximized);
         assert_eq!(loaded.window_geometry, cfg.window_geometry);
         assert_eq!(loaded.split_ratio, 0.8);
+    }
+
+    #[test]
+    fn record_recent_search_dedups_and_caps_at_ten() {
+        let mut cfg = AppConfig::default();
+        cfg.record_recent_search("   ");
+        assert!(cfg.recent_searches.is_empty());
+        for i in 0..12 {
+            cfg.record_recent_search(&format!("query-{i}"));
+        }
+        assert_eq!(cfg.recent_searches.len(), 10);
+        assert_eq!(cfg.recent_searches[0], "query-11");
+        cfg.record_recent_search("QUERY-5");
+        assert_eq!(cfg.recent_searches.len(), 10);
+        assert_eq!(cfg.recent_searches[0], "QUERY-5");
+        assert_eq!(
+            cfg.recent_searches
+                .iter()
+                .filter(|s| s.eq_ignore_ascii_case("query-5"))
+                .count(),
+            1
+        );
     }
 }

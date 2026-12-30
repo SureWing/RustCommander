@@ -1,6 +1,7 @@
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -9,7 +10,7 @@ use ignore::WalkBuilder;
 use rc_vfs::{FileEntry, LocalFs};
 use regex::Regex;
 
-use crate::sort_filter::QuickFilter;
+use crate::sort_filter::{natural_pinyin_cmp, QuickFilter};
 
 const MAX_CONTENT_SEARCH_BYTES: u64 = 20 * 1024 * 1024;
 const MAX_PREVIEW_CHARS: usize = 120;
@@ -252,6 +253,95 @@ pub fn hits_to_virtual_entries(hits: Vec<SearchHit>) -> Vec<FileEntry> {
     hits.into_iter().map(|h| h.entry).collect()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QuickJumpScope {
+    #[default]
+    AllDrives,
+    CurrentDir,
+    CurrentDrive,
+}
+
+impl QuickJumpScope {
+    pub fn next(self) -> Self {
+        match self {
+            Self::AllDrives => Self::CurrentDir,
+            Self::CurrentDir => Self::CurrentDrive,
+            Self::CurrentDrive => Self::AllDrives,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickJumpEngine {
+    Everything,
+    Spotlight,
+    Plocate,
+    Builtin,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickJumpHit {
+    pub name: String,
+    pub path: PathBuf,
+    pub parent_display: String,
+    pub is_dir: bool,
+    pub in_current_tree: bool,
+}
+
+fn filename_match_tier(name_lower: &str, needle_lower: &str) -> u8 {
+    if needle_lower.is_empty() {
+        return 3;
+    }
+    if name_lower == needle_lower {
+        0
+    } else if name_lower.starts_with(needle_lower) {
+        1
+    } else if name_lower.contains(needle_lower) {
+        2
+    } else {
+        3
+    }
+}
+
+/// Deduplicate Quick-Jump hits by path, pin matches inside `current_dir` tree to the top,
+/// and rank by direct child, filename match quality, folders first, path length, and natural pinyin order.
+pub fn rank_and_dedup_quick_jump_hits(
+    hits: Vec<QuickJumpHit>,
+    current_dir: Option<&Path>,
+    query: &str,
+    max_results: usize,
+) -> Vec<QuickJumpHit> {
+    let mut map: HashMap<PathBuf, QuickJumpHit> = HashMap::with_capacity(hits.len());
+    for mut hit in hits {
+        let in_tree = current_dir.is_some_and(|dir| hit.path.starts_with(dir) && hit.path != dir);
+        hit.in_current_tree |= in_tree;
+        map.entry(hit.path.clone())
+            .and_modify(|existing| {
+                existing.in_current_tree |= hit.in_current_tree;
+                existing.is_dir |= hit.is_dir;
+            })
+            .or_insert(hit);
+    }
+
+    let needle = query.trim().to_lowercase();
+    let mut out: Vec<QuickJumpHit> = map.into_values().collect();
+    out.sort_by(|a, b| {
+        let a_direct = current_dir.is_some_and(|d| a.path.parent() == Some(d));
+        let b_direct = current_dir.is_some_and(|d| b.path.parent() == Some(d));
+        let a_tier = filename_match_tier(&a.name.to_lowercase(), &needle);
+        let b_tier = filename_match_tier(&b.name.to_lowercase(), &needle);
+        (!a.in_current_tree)
+            .cmp(&(!b.in_current_tree))
+            .then_with(|| (!a_direct).cmp(&(!b_direct)))
+            .then_with(|| a_tier.cmp(&b_tier))
+            .then_with(|| (!a.is_dir).cmp(&(!b.is_dir)))
+            .then_with(|| a.path.as_os_str().len().cmp(&b.path.as_os_str().len()))
+            .then_with(|| natural_pinyin_cmp(&a.name, &b.name))
+    });
+    out.truncate(max_results);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -313,5 +403,58 @@ mod tests {
         let deep_hits = collect(q_deep);
         assert_eq!(deep_hits.len(), 1);
         assert_eq!(deep_hits[0].entry.name, "报告.txt");
+    }
+
+    #[test]
+    fn quick_jump_scope_cycles_and_ranks_current_tree_first() {
+        assert_eq!(QuickJumpScope::AllDrives.next(), QuickJumpScope::CurrentDir);
+        assert_eq!(
+            QuickJumpScope::CurrentDir.next(),
+            QuickJumpScope::CurrentDrive
+        );
+        assert_eq!(
+            QuickJumpScope::CurrentDrive.next(),
+            QuickJumpScope::AllDrives
+        );
+
+        let cur = Path::new("/work/proj");
+        let hits = vec![
+            QuickJumpHit {
+                name: "main.rs".into(),
+                path: PathBuf::from("/other/main.rs"),
+                parent_display: "/other".into(),
+                is_dir: false,
+                in_current_tree: false,
+            },
+            QuickJumpHit {
+                name: "main.rs".into(),
+                path: PathBuf::from("/work/proj/sub/main.rs"),
+                parent_display: "/work/proj/sub".into(),
+                is_dir: false,
+                in_current_tree: false,
+            },
+            QuickJumpHit {
+                name: "main_helper.rs".into(),
+                path: PathBuf::from("/work/proj/main_helper.rs"),
+                parent_display: "/work/proj".into(),
+                is_dir: false,
+                in_current_tree: false,
+            },
+            QuickJumpHit {
+                name: "main.rs".into(),
+                path: PathBuf::from("/work/proj/sub/main.rs"),
+                parent_display: "/work/proj/sub".into(),
+                is_dir: false,
+                in_current_tree: true,
+            },
+        ];
+        let ranked = rank_and_dedup_quick_jump_hits(hits, Some(cur), "main", 10);
+        assert_eq!(ranked.len(), 3);
+        assert_eq!(ranked[0].path, PathBuf::from("/work/proj/main_helper.rs"));
+        assert!(ranked[0].in_current_tree);
+        assert_eq!(ranked[1].path, PathBuf::from("/work/proj/sub/main.rs"));
+        assert!(ranked[1].in_current_tree);
+        assert_eq!(ranked[2].path, PathBuf::from("/other/main.rs"));
+        assert!(!ranked[2].in_current_tree);
     }
 }

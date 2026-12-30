@@ -21,7 +21,8 @@ pub use pane::{
     DualPaneModel, PaneId, PaneState,
 };
 pub use search::{
-    hits_to_virtual_entries, BuiltinSearchEngine, SearchEvent, SearchHit, SearchQuery,
+    hits_to_virtual_entries, rank_and_dedup_quick_jump_hits, BuiltinSearchEngine, QuickJumpEngine,
+    QuickJumpHit, QuickJumpScope, SearchEvent, SearchHit, SearchQuery,
 };
 pub use sort_filter::{
     natural_pinyin_cmp, rename_stem_range, sort_entries, QuickFilter, SortDirection, SortField,

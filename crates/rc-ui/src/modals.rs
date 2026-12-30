@@ -1,14 +1,14 @@
 use gpui::{
-    div, img, prelude::*, px, uniform_list, ClipboardItem, Context, MouseButton, SharedString,
-    Window,
+    div, img, prelude::*, px, uniform_list, ClipboardItem, Context, MouseButton, ScrollStrategy,
+    SharedString, Window,
 };
 use gpui_component::input::Input;
 use gpui_component::Icon;
 use gpui_kit_assets::IconName;
 use rc_core::{
     t, AppConfig, ConflictChoice, ConflictDecision, ExtensionColumnMode, HitTestMode, Locale,
-    PaneId, SortDirection, SortField, SplitLayout, TabCloseResult, TabColor, TabLockMode, TextKey,
-    ThemeMode, TransferKind, WindowStartMode,
+    PaneId, QuickJumpEngine, QuickJumpScope, SortDirection, SortField, SplitLayout, TabCloseResult,
+    TabColor, TabLockMode, TextKey, ThemeMode, TransferKind, WindowStartMode,
 };
 use rc_platform::{
     open_default, open_terminal_at, open_url, reveal_in_system_explorer, ClipboardOp,
@@ -19,7 +19,7 @@ use crate::pane_view::{entry_icon_name, format_modified, format_size};
 use crate::theme::{sync_component_theme, tab_color_hsla, Palette};
 use crate::workspace_view::{
     ctx_divider, ctx_menu_item, delete_shortcut, menu_item, primary_shortcut, ActiveModal,
-    ContextMenuKind, RustCommanderWorkspace,
+    ContextMenuKind, QuickJumpAction, RustCommanderWorkspace,
 };
 
 fn pill_btn(
@@ -2112,7 +2112,7 @@ impl RustCommanderWorkspace {
                 case_sensitive,
                 use_regex,
                 include_subdirs,
-                used_everything,
+                engine,
                 error,
             } => {
                 let root_in = self.search_root_input.clone();
@@ -2142,9 +2142,11 @@ impl RustCommanderWorkspace {
                     std::env::var("HOME").unwrap_or_else(|_| cur_dir_str.clone()),
                 );
 
-                let engine_badge = match used_everything {
-                    Some(true) => t(locale, TextKey::SearchUsingEverything),
-                    Some(false) => t(locale, TextKey::SearchUsingBuiltin),
+                let engine_badge = match engine {
+                    Some(QuickJumpEngine::Everything) => t(locale, TextKey::SearchUsingEverything),
+                    Some(QuickJumpEngine::Spotlight) => t(locale, TextKey::SearchUsingSpotlight),
+                    Some(QuickJumpEngine::Plocate) => t(locale, TextKey::SearchUsingPlocate),
+                    Some(QuickJumpEngine::Builtin) => t(locale, TextKey::SearchUsingBuiltin),
                     None => "",
                 };
 
@@ -2522,6 +2524,1001 @@ impl RustCommanderWorkspace {
                                                 cx.notify();
                                             }),
                                         )),
+                                ),
+                        ),
+                )
+            }
+            ActiveModal::QuickJump {
+                scope,
+                hits,
+                selected_idx,
+                searching,
+                engine,
+                action_menu_open,
+                action_idx,
+            } => {
+                let qj_in = self.quick_jump_input.clone();
+                let qj_scroll = self.quick_jump_scroll.clone();
+                let query_text = self.quick_jump_input.read(cx).value().to_string();
+                let query_empty = query_text.trim().is_empty();
+
+                #[cfg(windows)]
+                let scope_drive_label = t(locale, TextKey::QuickJumpScopeDrive);
+                #[cfg(not(windows))]
+                let scope_drive_label = t(locale, TextKey::QuickJumpScopeHome);
+
+                let engine_badge = match engine {
+                    Some(QuickJumpEngine::Everything) => {
+                        t(locale, TextKey::QuickJumpEngineEverything)
+                    }
+                    Some(QuickJumpEngine::Spotlight) => {
+                        t(locale, TextKey::QuickJumpEngineSpotlight)
+                    }
+                    Some(QuickJumpEngine::Plocate) => t(locale, TextKey::QuickJumpEnginePlocate),
+                    Some(QuickJumpEngine::Builtin) | None => {
+                        if cfg!(windows) {
+                            t(locale, TextKey::QuickJumpEngineNoEverything)
+                        } else {
+                            t(locale, TextKey::QuickJumpEngineBuiltin)
+                        }
+                    }
+                };
+                let engine_is_indexed = matches!(
+                    engine,
+                    Some(
+                        QuickJumpEngine::Everything
+                            | QuickJumpEngine::Spotlight
+                            | QuickJumpEngine::Plocate
+                    )
+                );
+
+                // Build unified empty-state rows (hotlist favorites + recent searches)
+                let hotlist_items: Vec<(String, std::path::PathBuf)> = self
+                    .hotlist
+                    .items
+                    .iter()
+                    .map(|it| (it.title.clone(), it.path.clone()))
+                    .collect();
+                let recent_items: Vec<String> = self.config.recent_searches.clone();
+                let empty_total = hotlist_items.len() + recent_items.len();
+                let hits_count_total = hits.len();
+                let active_count = if query_empty {
+                    empty_total
+                } else {
+                    hits_count_total
+                };
+                let safe_sel = if active_count == 0 {
+                    0
+                } else {
+                    selected_idx.min(active_count - 1)
+                };
+
+                // Target path for the right-side action drawer (if applicable)
+                let selected_target: Option<(String, std::path::PathBuf, bool)> = if query_empty {
+                    hotlist_items
+                        .get(safe_sel)
+                        .map(|(title, path)| (title.clone(), path.clone(), true))
+                } else {
+                    hits.get(safe_sel)
+                        .map(|h| (h.name.clone(), h.path.clone(), h.is_dir))
+                };
+                let show_drawer = action_menu_open && selected_target.is_some();
+
+                let hits_for_key = hits.clone();
+                let hotlist_for_key = hotlist_items.clone();
+                let recent_for_key = recent_items.clone();
+                let selected_target_for_key = selected_target.clone();
+
+                let action_label = |act: QuickJumpAction| -> (&'static str, IconName) {
+                    match act {
+                        QuickJumpAction::Open => {
+                            (t(locale, TextKey::QuickJumpActOpen), IconName::ExternalLink)
+                        }
+                        QuickJumpAction::Locate => (
+                            t(locale, TextKey::QuickJumpActLocate),
+                            IconName::LocateFixed,
+                        ),
+                        QuickJumpAction::NewTab => {
+                            (t(locale, TextKey::QuickJumpActNewTab), IconName::Plus)
+                        }
+                        QuickJumpAction::OppositePane => (
+                            t(locale, TextKey::QuickJumpActOpposite),
+                            IconName::PanelRight,
+                        ),
+                        QuickJumpAction::CopyPath => (
+                            t(locale, TextKey::QuickJumpActCopyPath),
+                            IconName::Clipboard,
+                        ),
+                        QuickJumpAction::OpenTerminal => (
+                            t(locale, TextKey::QuickJumpActTerminal),
+                            IconName::SquareTerminal,
+                        ),
+                        QuickJumpAction::RevealInSystem => {
+                            (t(locale, TextKey::QuickJumpActReveal), IconName::FolderOpen)
+                        }
+                    }
+                };
+
+                let left_body = if query_empty {
+                    let mut col = div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .h_full()
+                        .p(px(6.0))
+                        .gap(px(2.0))
+                        .overflow_hidden();
+
+                    if !hotlist_items.is_empty() {
+                        col = col.child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .text_size(px((ui_fs - 1.5).max(10.0)))
+                                .text_color(pal.text_muted)
+                                .child(t(locale, TextKey::QuickJumpSectionHotlist)),
+                        );
+                        for (i, (title, p)) in hotlist_items.iter().enumerate() {
+                            let is_sel = i == safe_sel && active_count > 0;
+                            let p_open = p.clone();
+                            let p_loc = p.clone();
+                            let p_sub = p.display().to_string();
+                            col = col.child(
+                                div()
+                                    .id(SharedString::from(format!("qj-hl-{i}")))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .px(px(8.0))
+                                    .py(px(5.0))
+                                    .rounded(px(5.0))
+                                    .bg(if is_sel {
+                                        pal.bg_row_selected
+                                    } else {
+                                        gpui::rgba(0x00000000).into()
+                                    })
+                                    .hover(|s| s.bg(pal.bg_row_hover))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _ev, window, cx| {
+                                            this.execute_quick_jump_action(
+                                                p_open.clone(),
+                                                true,
+                                                QuickJumpAction::Open,
+                                                window,
+                                                cx,
+                                            );
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(move |this, _ev, _w, cx| {
+                                            if let ActiveModal::QuickJump {
+                                                selected_idx,
+                                                action_menu_open,
+                                                action_idx,
+                                                ..
+                                            } = &mut this.modal
+                                            {
+                                                *selected_idx = i;
+                                                *action_menu_open = true;
+                                                *action_idx = 0;
+                                            }
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(
+                                        Icon::new(IconName::Star)
+                                            .size(px(14.0))
+                                            .text_color(pal.warning),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(list_fs - 0.5))
+                                            .text_color(pal.text_primary)
+                                            .child(SharedString::from(title.clone())),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .text_size(px((ui_fs - 1.5).max(10.0)))
+                                            .text_color(pal.text_muted)
+                                            .overflow_hidden()
+                                            .child(SharedString::from(p_sub)),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("qj-hl-loc-{i}")))
+                                            .p(px(2.0))
+                                            .rounded(px(3.0))
+                                            .hover(|s| s.bg(pal.bg_button_hover))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _ev, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.execute_quick_jump_action(
+                                                        p_loc.clone(),
+                                                        true,
+                                                        QuickJumpAction::Locate,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(
+                                                Icon::new(IconName::LocateFixed)
+                                                    .size(px(13.0))
+                                                    .text_color(pal.text_muted),
+                                            ),
+                                    ),
+                            );
+                        }
+                    }
+
+                    if !recent_items.is_empty() {
+                        let base_idx = hotlist_items.len();
+                        col = col.child(
+                            div()
+                                .mt(px(6.0))
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .text_size(px((ui_fs - 1.5).max(10.0)))
+                                .text_color(pal.text_muted)
+                                .child(t(locale, TextKey::QuickJumpSectionRecent)),
+                        );
+                        for (j, rq) in recent_items.iter().enumerate() {
+                            let is_sel = base_idx + j == safe_sel && active_count > 0;
+                            let rq_c = rq.clone();
+                            col = col.child(
+                                div()
+                                    .id(SharedString::from(format!("qj-rec-{j}")))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .px(px(8.0))
+                                    .py(px(5.0))
+                                    .rounded(px(5.0))
+                                    .bg(if is_sel {
+                                        pal.bg_row_selected
+                                    } else {
+                                        gpui::rgba(0x00000000).into()
+                                    })
+                                    .hover(|s| s.bg(pal.bg_row_hover))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _ev, window, cx| {
+                                            let q = rq_c.clone();
+                                            this.quick_jump_input.update(cx, |s, cx| {
+                                                s.set_value(q, window, cx);
+                                                s.focus(window, cx);
+                                            });
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(
+                                        Icon::new(IconName::Clock)
+                                            .size(px(13.0))
+                                            .text_color(pal.text_muted),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(list_fs - 0.5))
+                                            .text_color(pal.text_primary)
+                                            .child(SharedString::from(rq.clone())),
+                                    ),
+                            );
+                        }
+                    }
+
+                    if active_count == 0 {
+                        col = col.items_center().justify_center().child(
+                            div()
+                                .text_size(px(ui_fs))
+                                .text_color(pal.text_muted)
+                                .child(t(locale, TextKey::QuickJumpPlaceholder)),
+                        );
+                    }
+                    col.into_any_element()
+                } else if hits.is_empty() {
+                    div()
+                        .flex()
+                        .flex_1()
+                        .h_full()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(ui_fs))
+                        .text_color(pal.text_muted)
+                        .child(if searching {
+                            t(locale, TextKey::QuickJumpSearching)
+                        } else {
+                            t(locale, TextKey::QuickJumpNoHits)
+                        })
+                        .into_any_element()
+                } else {
+                    let hit_count = hits.len();
+                    let entity = cx.entity().clone();
+                    let list = uniform_list("qj-hits", hit_count, move |range, _w, _cx| {
+                        range
+                            .map(|i| {
+                                let hit = &hits[i];
+                                let is_sel = i == safe_sel;
+                                let p_open = hit.path.clone();
+                                let p_loc = hit.path.clone();
+                                let is_dir = hit.is_dir;
+                                let icon_name = if is_dir {
+                                    IconName::Folder
+                                } else {
+                                    IconName::File
+                                };
+                                let icon_color = if is_dir {
+                                    pal.folder_icon
+                                } else {
+                                    pal.file_icon
+                                };
+                                let ent_l = entity.clone();
+                                let ent_r = entity.clone();
+                                let ent_loc = entity.clone();
+                                div()
+                                    .id(SharedString::from(format!("qj-h-{i}")))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .w_full()
+                                    .h(px(44.0))
+                                    .px(px(10.0))
+                                    .gap(px(8.0))
+                                    .bg(if is_sel {
+                                        pal.bg_row_selected
+                                    } else if i % 2 == 1 {
+                                        pal.bg_row_alt
+                                    } else {
+                                        pal.bg_panel
+                                    })
+                                    .hover(|s| s.bg(pal.bg_row_hover))
+                                    .cursor_pointer()
+                                    .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                                        let p = p_open.clone();
+                                        let dbl = ev.click_count >= 2;
+                                        ent_l.update(cx, |this, cx| {
+                                            if dbl {
+                                                this.execute_quick_jump_action(
+                                                    p,
+                                                    is_dir,
+                                                    QuickJumpAction::Open,
+                                                    window,
+                                                    cx,
+                                                );
+                                            } else if let ActiveModal::QuickJump {
+                                                selected_idx,
+                                                action_menu_open,
+                                                ..
+                                            } = &mut this.modal
+                                            {
+                                                *selected_idx = i;
+                                                *action_menu_open = false;
+                                            }
+                                            cx.notify();
+                                        });
+                                    })
+                                    .on_mouse_down(MouseButton::Right, move |_ev, _w, cx| {
+                                        ent_r.update(cx, |this, cx| {
+                                            if let ActiveModal::QuickJump {
+                                                selected_idx,
+                                                action_menu_open,
+                                                action_idx,
+                                                ..
+                                            } = &mut this.modal
+                                            {
+                                                *selected_idx = i;
+                                                *action_menu_open = true;
+                                                *action_idx = 0;
+                                            }
+                                            cx.notify();
+                                        });
+                                        cx.stop_propagation();
+                                    })
+                                    .child(
+                                        Icon::new(icon_name).size(px(16.0)).text_color(icon_color),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .flex_1()
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(list_fs - 0.5))
+                                                            .text_color(pal.text_primary)
+                                                            .child(SharedString::from(
+                                                                hit.name.clone(),
+                                                            )),
+                                                    )
+                                                    .when(hit.in_current_tree, |d| {
+                                                        d.child(
+                                                            div()
+                                                                .px(px(5.0))
+                                                                .py(px(1.0))
+                                                                .rounded(px(3.0))
+                                                                .bg(pal.bg_button_active)
+                                                                .text_size(px(
+                                                                    (ui_fs - 2.0).max(9.5)
+                                                                ))
+                                                                .text_color(pal.accent)
+                                                                .child(t(
+                                                                    locale,
+                                                                    TextKey::QuickJumpInCurrentTag,
+                                                                )),
+                                                        )
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px((ui_fs - 1.5).max(10.0)))
+                                                    .text_color(pal.text_muted)
+                                                    .overflow_hidden()
+                                                    .child(SharedString::from(
+                                                        hit.parent_display.clone(),
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("qj-loc-{i}")))
+                                            .p(px(4.0))
+                                            .rounded(px(4.0))
+                                            .hover(|s| s.bg(pal.bg_button_hover))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                move |_ev, window, cx| {
+                                                    cx.stop_propagation();
+                                                    let p = p_loc.clone();
+                                                    ent_loc.update(cx, |this, cx| {
+                                                        this.execute_quick_jump_action(
+                                                            p,
+                                                            is_dir,
+                                                            QuickJumpAction::Locate,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                        cx.notify();
+                                                    });
+                                                },
+                                            )
+                                            .child(
+                                                Icon::new(IconName::LocateFixed)
+                                                    .size(px(14.0))
+                                                    .text_color(if is_sel {
+                                                        pal.accent
+                                                    } else {
+                                                        pal.text_muted
+                                                    }),
+                                            ),
+                                    )
+                                    .when(is_sel, |d| {
+                                        d.child(
+                                            Icon::new(IconName::ChevronRight)
+                                                .size(px(14.0))
+                                                .text_color(pal.accent),
+                                        )
+                                    })
+                                    .into_any_element()
+                            })
+                            .collect()
+                    })
+                    .track_scroll(&qj_scroll)
+                    .flex_1()
+                    .w_full()
+                    .h_full();
+                    list.into_any_element()
+                };
+
+                let right_drawer = if show_drawer {
+                    let (target_name, target_path, target_is_dir) =
+                        selected_target.clone().unwrap();
+                    Some(
+                        div()
+                            .w(px(244.0))
+                            .h_full()
+                            .p(px(8.0))
+                            .bg(pal.bg_header)
+                            .border_l_1()
+                            .border_color(pal.border)
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .text_size(px((ui_fs - 1.5).max(10.0)))
+                                    .text_color(pal.text_muted)
+                                    .child(t(locale, TextKey::QuickJumpActionTitle)),
+                            )
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .pb(px(6.0))
+                                    .mb(px(2.0))
+                                    .border_b_1()
+                                    .border_color(pal.border)
+                                    .text_size(px(ui_fs))
+                                    .text_color(pal.text_primary)
+                                    .overflow_hidden()
+                                    .child(SharedString::from(target_name)),
+                            )
+                            .children(QuickJumpAction::ALL.into_iter().enumerate().map(
+                                |(idx, act)| {
+                                    let (lbl, ic) = action_label(act);
+                                    let is_act_sel = idx == action_idx;
+                                    let p_act = target_path.clone();
+                                    div()
+                                        .id(SharedString::from(format!("qj-act-{idx}")))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .px(px(8.0))
+                                        .py(px(6.0))
+                                        .rounded(px(5.0))
+                                        .bg(if is_act_sel {
+                                            pal.bg_row_selected
+                                        } else {
+                                            gpui::rgba(0x00000000).into()
+                                        })
+                                        .hover(|s| s.bg(pal.bg_row_hover))
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _ev, window, cx| {
+                                                this.execute_quick_jump_action(
+                                                    p_act.clone(),
+                                                    target_is_dir,
+                                                    act,
+                                                    window,
+                                                    cx,
+                                                );
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(16.0))
+                                                .h(px(16.0))
+                                                .rounded(px(3.0))
+                                                .bg(pal.bg_panel)
+                                                .border_1()
+                                                .border_color(pal.border)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(px(10.0))
+                                                .text_color(pal.text_muted)
+                                                .child(SharedString::from(format!("{}", idx + 1))),
+                                        )
+                                        .child(
+                                            Icon::new(ic)
+                                                .size(px(13.0))
+                                                .text_color(pal.text_secondary),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(ui_fs - 0.5))
+                                                .text_color(pal.text_primary)
+                                                .child(lbl),
+                                        )
+                                },
+                            )),
+                    )
+                } else {
+                    None
+                };
+
+                let footer_hint = if locale == Locale::ZhCn {
+                    format!(
+                        "Enter 打开 · {}+Enter 定位所在目录 · Shift+Enter 新标签 · Alt+Enter 另一面板 · → 操作菜单 · Tab 切范围 · Esc 关闭",
+                        if cfg!(target_os = "macos") { "⌘" } else { "Ctrl" }
+                    )
+                } else {
+                    format!(
+                        "Enter Open · {}+Enter Locate · Shift+Enter New Tab · Alt+Enter Other Pane · → Actions · Tab Scope · Esc Close",
+                        if cfg!(target_os = "macos") { "⌘" } else { "Ctrl" }
+                    )
+                };
+
+                Some(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_start()
+                        .justify_center()
+                        .pt(px(56.0))
+                        .bg(gpui::hsla(0.0, 0.0, 0.0, 0.42))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, window, cx| {
+                                this.close_modal(window, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .w(px(780.0))
+                                .rounded(px(10.0))
+                                .bg(pal.bg_panel)
+                                .border_1()
+                                .border_color(pal.border)
+                                .shadow_lg()
+                                .overflow_hidden()
+                                .flex()
+                                .flex_col()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .capture_key_down(cx.listener(
+                                    move |this, ev: &gpui::KeyDownEvent, window, cx| {
+                                        let key = ev.keystroke.key.as_str();
+                                        let m = &ev.keystroke.modifiers;
+                                        let primary = m.control || m.platform;
+
+                                        if key == "escape" {
+                                            if action_menu_open {
+                                                if let ActiveModal::QuickJump {
+                                                    action_menu_open: open,
+                                                    ..
+                                                } = &mut this.modal
+                                                {
+                                                    *open = false;
+                                                }
+                                            } else {
+                                                this.close_modal(window, cx);
+                                            }
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                            return;
+                                        }
+                                        if key == "tab" {
+                                            let next = scope.next();
+                                            this.set_quick_jump_scope(next, window, cx);
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                            return;
+                                        }
+                                        if action_menu_open {
+                                            if key == "left" {
+                                                if let ActiveModal::QuickJump {
+                                                    action_menu_open: open,
+                                                    ..
+                                                } = &mut this.modal
+                                                {
+                                                    *open = false;
+                                                }
+                                                cx.stop_propagation();
+                                                cx.notify();
+                                                return;
+                                            }
+                                            if key == "up" {
+                                                if let ActiveModal::QuickJump {
+                                                    action_idx: ai,
+                                                    ..
+                                                } = &mut this.modal
+                                                {
+                                                    *ai = ai.saturating_sub(1);
+                                                }
+                                                cx.stop_propagation();
+                                                cx.notify();
+                                                return;
+                                            }
+                                            if key == "down" {
+                                                if let ActiveModal::QuickJump {
+                                                    action_idx: ai,
+                                                    ..
+                                                } = &mut this.modal
+                                                {
+                                                    *ai = (*ai + 1)
+                                                        .min(QuickJumpAction::ALL.len() - 1);
+                                                }
+                                                cx.stop_propagation();
+                                                cx.notify();
+                                                return;
+                                            }
+                                            if let Some(digit) = key
+                                                .bytes()
+                                                .next()
+                                                .filter(|_| key.len() == 1)
+                                                .and_then(|b| {
+                                                    (b'1'..=b'7')
+                                                        .contains(&b)
+                                                        .then_some((b - b'1') as usize)
+                                                })
+                                            {
+                                                if let Some((_, p, is_d)) =
+                                                    selected_target_for_key.clone()
+                                                {
+                                                    let act = QuickJumpAction::ALL[digit];
+                                                    this.execute_quick_jump_action(
+                                                        p, is_d, act, window, cx,
+                                                    );
+                                                    cx.stop_propagation();
+                                                    cx.notify();
+                                                    return;
+                                                }
+                                            }
+                                            if key == "enter" {
+                                                if let Some((_, p, is_d)) =
+                                                    selected_target_for_key.clone()
+                                                {
+                                                    let act = QuickJumpAction::ALL[action_idx
+                                                        .min(QuickJumpAction::ALL.len() - 1)];
+                                                    this.execute_quick_jump_action(
+                                                        p, is_d, act, window, cx,
+                                                    );
+                                                    cx.stop_propagation();
+                                                    cx.notify();
+                                                    return;
+                                                }
+                                            }
+                                            return;
+                                        }
+
+                                        if key == "right" && selected_target_for_key.is_some() {
+                                            let st = this.quick_jump_input.read(cx);
+                                            let at_end = st.cursor() >= st.value().len()
+                                                && st.selected_range().is_empty();
+                                            if at_end {
+                                                if let ActiveModal::QuickJump {
+                                                    action_menu_open: open,
+                                                    action_idx: ai,
+                                                    ..
+                                                } = &mut this.modal
+                                                {
+                                                    *open = true;
+                                                    *ai = 0;
+                                                }
+                                                cx.stop_propagation();
+                                                cx.notify();
+                                                return;
+                                            }
+                                        }
+                                        if key == "up" && active_count > 0 {
+                                            let next = safe_sel.saturating_sub(1);
+                                            if let ActiveModal::QuickJump {
+                                                selected_idx: si, ..
+                                            } = &mut this.modal
+                                            {
+                                                *si = next;
+                                            }
+                                            if !query_empty {
+                                                this.quick_jump_scroll
+                                                    .scroll_to_item(next, ScrollStrategy::Nearest);
+                                            }
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                            return;
+                                        }
+                                        if key == "down" && active_count > 0 {
+                                            let next = (safe_sel + 1).min(active_count - 1);
+                                            if let ActiveModal::QuickJump {
+                                                selected_idx: si, ..
+                                            } = &mut this.modal
+                                            {
+                                                *si = next;
+                                            }
+                                            if !query_empty {
+                                                this.quick_jump_scroll
+                                                    .scroll_to_item(next, ScrollStrategy::Nearest);
+                                            }
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                            return;
+                                        }
+                                        if key == "enter" {
+                                            if query_empty {
+                                                if let Some((_, p)) = hotlist_for_key.get(safe_sel)
+                                                {
+                                                    let act = if primary {
+                                                        QuickJumpAction::Locate
+                                                    } else if m.shift {
+                                                        QuickJumpAction::NewTab
+                                                    } else if m.alt {
+                                                        QuickJumpAction::OppositePane
+                                                    } else {
+                                                        QuickJumpAction::Open
+                                                    };
+                                                    this.execute_quick_jump_action(
+                                                        p.clone(),
+                                                        true,
+                                                        act,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                } else if let Some(rq) = recent_for_key.get(
+                                                    safe_sel.saturating_sub(hotlist_for_key.len()),
+                                                ) {
+                                                    let q = rq.clone();
+                                                    this.quick_jump_input.update(cx, |s, cx| {
+                                                        s.set_value(q, window, cx);
+                                                        s.focus(window, cx);
+                                                    });
+                                                }
+                                            } else if let Some(hit) = hits_for_key.get(safe_sel) {
+                                                let act = if primary {
+                                                    QuickJumpAction::Locate
+                                                } else if m.shift {
+                                                    QuickJumpAction::NewTab
+                                                } else if m.alt {
+                                                    QuickJumpAction::OppositePane
+                                                } else {
+                                                    QuickJumpAction::Open
+                                                };
+                                                this.execute_quick_jump_action(
+                                                    hit.path.clone(),
+                                                    hit.is_dir,
+                                                    act,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                        }
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .px(px(12.0))
+                                        .py(px(10.0))
+                                        .border_b_1()
+                                        .border_color(pal.border)
+                                        .child(
+                                            Icon::new(IconName::Zap)
+                                                .size(px(16.0))
+                                                .text_color(pal.accent),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .child(Input::new(&qj_in).cleanable(true)),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(7.0))
+                                                .py(px(2.0))
+                                                .rounded(px(999.0))
+                                                .bg(pal.bg_header)
+                                                .border_1()
+                                                .border_color(if engine_is_indexed {
+                                                    pal.success
+                                                } else {
+                                                    pal.border
+                                                })
+                                                .text_size(px((ui_fs - 2.0).max(9.5)))
+                                                .text_color(if engine_is_indexed {
+                                                    pal.success
+                                                } else {
+                                                    pal.text_muted
+                                                })
+                                                .whitespace_nowrap()
+                                                .child(engine_badge),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .px(px(12.0))
+                                        .py(px(6.0))
+                                        .bg(pal.bg_header)
+                                        .border_b_1()
+                                        .border_color(pal.border)
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(pill_btn(
+                                                    "qj-sc-all".into(),
+                                                    t(locale, TextKey::QuickJumpScopeAll),
+                                                    scope == QuickJumpScope::AllDrives,
+                                                    ui_fs - 1.0,
+                                                    pal,
+                                                    cx.listener(|this, _ev, window, cx| {
+                                                        this.set_quick_jump_scope(
+                                                            QuickJumpScope::AllDrives,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                        cx.notify();
+                                                    }),
+                                                ))
+                                                .child(pill_btn(
+                                                    "qj-sc-cur".into(),
+                                                    t(locale, TextKey::QuickJumpScopeCurrent),
+                                                    scope == QuickJumpScope::CurrentDir,
+                                                    ui_fs - 1.0,
+                                                    pal,
+                                                    cx.listener(|this, _ev, window, cx| {
+                                                        this.set_quick_jump_scope(
+                                                            QuickJumpScope::CurrentDir,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                        cx.notify();
+                                                    }),
+                                                ))
+                                                .child(pill_btn(
+                                                    "qj-sc-drv".into(),
+                                                    scope_drive_label,
+                                                    scope == QuickJumpScope::CurrentDrive,
+                                                    ui_fs - 1.0,
+                                                    pal,
+                                                    cx.listener(|this, _ev, window, cx| {
+                                                        this.set_quick_jump_scope(
+                                                            QuickJumpScope::CurrentDrive,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                        cx.notify();
+                                                    }),
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px((ui_fs - 1.5).max(10.0)))
+                                                .text_color(pal.text_muted)
+                                                .child(SharedString::from(if searching {
+                                                    t(locale, TextKey::QuickJumpSearching)
+                                                        .to_string()
+                                                } else if !query_empty {
+                                                    format!(
+                                                        "{hits_count_total} {}",
+                                                        t(locale, TextKey::StatusItems)
+                                                    )
+                                                } else {
+                                                    String::new()
+                                                })),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .w_full()
+                                        .h(px(390.0))
+                                        .overflow_hidden()
+                                        .child(left_body)
+                                        .when_some(right_drawer, |d, dr| d.child(dr)),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(12.0))
+                                        .py(px(6.0))
+                                        .bg(pal.bg_header)
+                                        .border_t_1()
+                                        .border_color(pal.border)
+                                        .text_size(px((ui_fs - 2.0).max(9.5)))
+                                        .text_color(pal.text_muted)
+                                        .child(SharedString::from(footer_hint)),
                                 ),
                         ),
                 )
@@ -3042,17 +4039,17 @@ impl RustCommanderWorkspace {
                             (
                                 primary_shortcut("F"),
                                 if locale == Locale::ZhCn {
-                                    "当前目录筛选"
+                                    "跨目录快速定位"
                                 } else {
-                                    "Quick filter"
+                                    "Quick Jump"
                                 },
                             ),
                             (
                                 primary_shortcut("Shift+F"),
                                 if locale == Locale::ZhCn {
-                                    "全局搜索"
+                                    "高级/内容搜索"
                                 } else {
-                                    "Global search"
+                                    "Advanced search"
                                 },
                             ),
                             (primary_shortcut("D"), t(locale, TextKey::BtnHotlist)),
