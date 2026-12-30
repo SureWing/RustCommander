@@ -5,9 +5,10 @@ use std::time::{Duration, Instant};
 
 use flume::{Receiver, Sender};
 use gpui::{
-    div, prelude::*, px, rgba, uniform_list, App, Context, Entity, ExternalPaths, FocusHandle,
-    Focusable, Modifiers, MouseButton, NavigationDirection, Pixels, Point, SharedString,
-    StyleRefinement, Subscription, Window,
+    div, prelude::*, px, relative, rgba, uniform_list, App, Context, Entity, ExternalPaths,
+    FocusHandle, Focusable, Image, ImageFormat, Modifiers, MouseButton, NavigationDirection,
+    Pixels, Point, ScrollStrategy, SharedString, StyleRefinement, Subscription,
+    UniformListScrollHandle, Window, WindowBounds,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::Icon;
@@ -185,7 +186,7 @@ pub(crate) enum UiMessage {
         used_everything: bool,
     },
     FsChanged(PathBuf),
-    IncomingInstancePaths(Vec<PathBuf>),
+    IncomingInstancePaths(InstanceMessage),
 }
 
 #[derive(Debug, Clone)]
@@ -245,6 +246,13 @@ pub(crate) enum ActiveModal {
         sources: Vec<PathBuf>,
         target_dir: PathBuf,
     },
+    ConfirmPermanentDelete {
+        pane: PaneId,
+        paths: Vec<PathBuf>,
+    },
+    About {
+        active_tab: usize, // 0 = Info, 1 = Shortcuts
+    },
 }
 
 pub struct RustCommanderWorkspace {
@@ -274,6 +282,13 @@ pub struct RustCommanderWorkspace {
     drag_hover_candidate: Option<DragHoverState>,
     drag_active_feedback: Option<Arc<RwLock<DragFeedbackState>>>,
     drag_active_source: Option<(PaneId, MouseButton)>,
+    created_at: Instant,
+    left_scroll: UniformListScrollHandle,
+    right_scroll: UniformListScrollHandle,
+    resizing_split: bool,
+    pending_activate_window: bool,
+    pending_select_cursor: (bool, bool),
+    pub(crate) app_icon: Arc<Image>,
     // Native IME-capable inputs (gpui-component)
     pub(crate) search_root_input: Entity<InputState>,
     pub(crate) search_name_input: Entity<InputState>,
@@ -304,6 +319,7 @@ impl RustCommanderWorkspace {
         persisted_tabs: PersistedTabs,
         initial_left: Option<PathBuf>,
         initial_right: Option<PathBuf>,
+        initial_select: bool,
         incoming_rx: Option<std::sync::mpsc::Receiver<InstanceMessage>>,
         persist_enabled: bool,
         rt: tokio::runtime::Handle,
@@ -323,8 +339,30 @@ impl RustCommanderWorkspace {
                     .map(PathBuf::from)
             })
             .unwrap_or_else(|| PathBuf::from("/"));
-        let fallback_left = VfsPath::Local(initial_left.unwrap_or_else(|| default_dir.clone()));
-        let fallback_right = VfsPath::Local(initial_right.unwrap_or(default_dir));
+        let initial_left_arg = initial_left.clone();
+        let initial_right_arg = initial_right.clone();
+        let fallback_left = VfsPath::Local(
+            initial_left
+                .and_then(|p| {
+                    if initial_select || p.is_file() {
+                        p.parent().map(PathBuf::from)
+                    } else {
+                        Some(p)
+                    }
+                })
+                .unwrap_or_else(|| default_dir.clone()),
+        );
+        let fallback_right = VfsPath::Local(
+            initial_right
+                .and_then(|p| {
+                    if p.is_file() {
+                        p.parent().map(PathBuf::from)
+                    } else {
+                        Some(p)
+                    }
+                })
+                .unwrap_or(default_dir),
+        );
 
         let left_tabs = PaneTabManager::from_persisted(
             persisted_tabs.left,
@@ -365,7 +403,7 @@ impl RustCommanderWorkspace {
             let tx = msg_tx.clone();
             std::thread::spawn(move || {
                 while let Ok(msg) = rx.recv() {
-                    let _ = tx.send(UiMessage::IncomingInstancePaths(msg.paths));
+                    let _ = tx.send(UiMessage::IncomingInstancePaths(msg));
                 }
             });
         }
@@ -495,6 +533,27 @@ impl RustCommanderWorkspace {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
 
+        subs.push(cx.observe_window_bounds(window, |this, window, _cx| {
+            this.capture_window_bounds(window, false);
+        }));
+        subs.push(cx.on_app_quit(|this, _cx| {
+            this.persist_state();
+            async {}
+        }));
+        let ws_weak = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            let _ = ws_weak.update(cx, |this, _cx| {
+                this.capture_window_bounds(window, true);
+                this.persist_state();
+            });
+            true
+        });
+
+        let app_icon = Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            include_bytes!("../../rc-app/resources/icons/rust-commander-256.png").to_vec(),
+        ));
+
         let async_rx = msg_rx.clone();
         cx.spawn(async move |this, cx| {
             while let Ok(msg) = async_rx.recv_async().await {
@@ -539,6 +598,13 @@ impl RustCommanderWorkspace {
             drag_hover_candidate: None,
             drag_active_feedback: None,
             drag_active_source: None,
+            created_at: Instant::now(),
+            left_scroll: UniformListScrollHandle::new(),
+            right_scroll: UniformListScrollHandle::new(),
+            resizing_split: false,
+            pending_activate_window: false,
+            pending_select_cursor: (false, false),
+            app_icon,
             search_root_input,
             search_name_input,
             search_content_input,
@@ -553,13 +619,121 @@ impl RustCommanderWorkspace {
         };
 
         this.refresh_drives();
-        this.reload_pane(PaneId::Left);
-        this.reload_pane(PaneId::Right);
+        let mut left_loaded = false;
+        let mut right_loaded = false;
+        if let Some(p) = initial_left_arg {
+            this.open_external_path(PaneId::Left, p, initial_select, false);
+            left_loaded = true;
+        }
+        if let Some(p) = initial_right_arg {
+            this.open_external_path(PaneId::Right, p, false, false);
+            right_loaded = true;
+        }
+        if !left_loaded {
+            this.reload_pane(PaneId::Left);
+        }
+        if !right_loaded {
+            this.reload_pane(PaneId::Right);
+        }
         this.sync_watched_dirs();
         if migrated {
             this.persist_state();
         }
         this
+    }
+
+    fn capture_window_bounds(&mut self, window: &Window, force: bool) {
+        if !force && self.created_at.elapsed() < Duration::from_millis(600) {
+            return;
+        }
+        let wb = window.window_bounds();
+        match wb {
+            WindowBounds::Windowed(b) => {
+                self.config.window_geometry.maximized = false;
+                self.config.window_geometry.x = Some(f32::from(b.origin.x));
+                self.config.window_geometry.y = Some(f32::from(b.origin.y));
+                self.config.window_geometry.width = f32::from(b.size.width);
+                self.config.window_geometry.height = f32::from(b.size.height);
+            }
+            WindowBounds::Maximized(b) | WindowBounds::Fullscreen(b) => {
+                self.config.window_geometry.maximized = true;
+                let w = f32::from(b.size.width);
+                let h = f32::from(b.size.height);
+                if w >= 640.0 && h >= 420.0 {
+                    self.config.window_geometry.x = Some(f32::from(b.origin.x));
+                    self.config.window_geometry.y = Some(f32::from(b.origin.y));
+                    self.config.window_geometry.width = w;
+                    self.config.window_geometry.height = h;
+                }
+            }
+        }
+        self.config.clamp_metrics();
+    }
+
+    fn scroll_handle(&self, pane: PaneId) -> &UniformListScrollHandle {
+        match pane {
+            PaneId::Left => &self.left_scroll,
+            PaneId::Right => &self.right_scroll,
+        }
+    }
+
+    fn scroll_cursor_into_view(&self, pane: PaneId, strategy: ScrollStrategy) {
+        let state = self.model.pane(pane);
+        let entry_offset = usize::from(!matches!(state.current_path(), VfsPath::Drives));
+        self.scroll_handle(pane)
+            .scroll_to_item(state.cursor_index + entry_offset, strategy);
+    }
+
+    fn set_pending_select_flag(&mut self, pane: PaneId, value: bool) {
+        match pane {
+            PaneId::Left => self.pending_select_cursor.0 = value,
+            PaneId::Right => self.pending_select_cursor.1 = value,
+        }
+    }
+
+    fn take_pending_select_flag(&mut self, pane: PaneId) -> bool {
+        match pane {
+            PaneId::Left => std::mem::take(&mut self.pending_select_cursor.0),
+            PaneId::Right => std::mem::take(&mut self.pending_select_cursor.1),
+        }
+    }
+
+    fn open_external_path(&mut self, pane: PaneId, path: PathBuf, select: bool, new_tab: bool) {
+        if (select || path.is_file()) && path.parent().is_some() && path.file_name().is_some() {
+            let parent = path.parent().unwrap().to_path_buf();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let target = VfsPath::Local(parent);
+            self.model.active = pane;
+            if new_tab {
+                self.model.pane_mut(pane).tabs.open_tab(target, true);
+            } else {
+                self.model.pane_mut(pane).tabs.navigate(target);
+            }
+            let state = self.model.pane_mut(pane);
+            state.pending_cursor_name = Some(name);
+            state.quick_filter.clear();
+            state.selected_paths.clear();
+            state.selection_anchor = None;
+            self.set_pending_select_flag(pane, true);
+            self.reload_pane(pane);
+            self.sync_watched_dirs();
+            self.persist_state();
+        } else if path.exists() {
+            let target = VfsPath::Local(path);
+            if new_tab {
+                self.model.active = pane;
+                self.model.pane_mut(pane).tabs.open_tab(target, true);
+                let state = self.model.pane_mut(pane);
+                state.quick_filter.clear();
+                state.selected_paths.clear();
+                state.selection_anchor = None;
+                self.reload_pane(pane);
+                self.sync_watched_dirs();
+                self.persist_state();
+            } else {
+                self.navigate_pane(pane, target);
+            }
+        }
     }
 
     fn drain_messages(&mut self) {
@@ -582,11 +756,28 @@ impl RustCommanderWorkspace {
                 state.is_loading = false;
                 match result {
                     Ok(entries) => {
+                        let had_pending = state.pending_cursor_name.is_some();
                         state.last_error = None;
                         state.set_entries(entries);
+                        let should_select = self.take_pending_select_flag(pane);
+                        if had_pending {
+                            if should_select {
+                                let pstate = self.model.pane_mut(pane);
+                                if let Some(entry) = pstate.cursor_entry().cloned() {
+                                    pstate.selected_paths.clear();
+                                    pstate.selected_paths.insert(entry.path);
+                                    pstate.selection_anchor = Some(pstate.cursor_index);
+                                }
+                            }
+                            self.scroll_cursor_into_view(pane, ScrollStrategy::Center);
+                        } else {
+                            self.scroll_handle(pane)
+                                .scroll_to_item(0, ScrollStrategy::Top);
+                        }
                     }
                     Err(err) => {
                         state.last_error = Some(err);
+                        self.set_pending_select_flag(pane, false);
                     }
                 }
             }
@@ -681,9 +872,10 @@ impl RustCommanderWorkspace {
                     self.reload_pane(PaneId::Right);
                 }
             }
-            UiMessage::IncomingInstancePaths(paths) => {
-                if let Some(first) = paths.first() {
-                    self.navigate_pane(self.model.active, VfsPath::Local(first.clone()));
+            UiMessage::IncomingInstancePaths(msg) => {
+                self.pending_activate_window = true;
+                if let Some(first) = msg.paths.first().cloned() {
+                    self.open_external_path(self.model.active, first, msg.select, msg.new_tab);
                 }
             }
         }
@@ -1110,20 +1302,31 @@ impl RustCommanderWorkspace {
         }
         let pane = self.model.active;
         if permanent {
-            for p in paths {
-                if p.is_dir() {
-                    let _ = std::fs::remove_dir_all(&p);
-                } else {
-                    let _ = std::fs::remove_file(&p);
-                }
-            }
-            self.reload_pane(pane);
+            self.modal = ActiveModal::ConfirmPermanentDelete { pane, paths };
         } else {
             match trash_paths(&paths) {
                 Ok(()) => self.reload_pane(pane),
                 Err(e) => self.status_note = e.to_string(),
             }
         }
+    }
+
+    pub(crate) fn execute_permanent_delete(&mut self, pane: PaneId, paths: Vec<PathBuf>) {
+        let mut errors = Vec::new();
+        for p in paths {
+            let res = if p.is_dir() {
+                std::fs::remove_dir_all(&p)
+            } else {
+                std::fs::remove_file(&p)
+            };
+            if let Err(e) = res {
+                errors.push(format!("{}: {e}", p.display()));
+            }
+        }
+        if !errors.is_empty() {
+            self.status_note = errors.join("; ");
+        }
+        self.reload_pane(pane);
     }
 
     pub(crate) fn open_rename_modal(
@@ -1496,13 +1699,17 @@ impl RustCommanderWorkspace {
                         && now.duration_since(*t) <= Duration::from_millis(450)
                 });
         let pstate = self.model.pane_mut(pane);
-        if ev.modifiers.control || ev.modifiers.platform {
+        if ev.modifiers.shift {
+            pstate.select_range_to(idx, ev.modifiers.control || ev.modifiers.platform);
+        } else if ev.modifiers.control || ev.modifiers.platform {
             if !pstate.selected_paths.remove(&path) {
                 pstate.selected_paths.insert(path.clone());
             }
+            pstate.selection_anchor = Some(idx);
         } else if !is_double {
             pstate.selected_paths.clear();
             pstate.selected_paths.insert(path.clone());
+            pstate.selection_anchor = Some(idx);
         }
         if is_double {
             self.last_item_click = None;
@@ -1666,8 +1873,11 @@ impl RustCommanderWorkspace {
         let state = self.model.pane(pane);
         let tabs_snapshot = state.tabs.tabs().to_vec();
         let active_tab_idx = state.tabs.active_index();
+        let can_back = state.tabs.can_go_back();
+        let can_forward = state.tabs.can_go_forward();
         let cur_vfs = state.current_path().clone();
         let is_drives_view = matches!(cur_vfs, VfsPath::Drives);
+        let sort_spec = state.sort_spec;
         let bread_segs = breadcrumb_segments(&cur_vfs);
         let visible_entries: Vec<FileEntry> = state.visible_entries().cloned().collect();
         let cursor_idx = state.cursor_index;
@@ -1676,6 +1886,7 @@ impl RustCommanderWorkspace {
         let filter_text = state.quick_filter.clone();
         let error_text = state.last_error.clone();
         let loading = state.is_loading;
+        let scroll_handle = self.scroll_handle(pane).clone();
         let drag_hover_snapshot = self.drag_hover.clone();
         let drives_snapshot = self.drives.clone();
 
@@ -1748,6 +1959,7 @@ impl RustCommanderWorkspace {
                         if this.model.pane_mut(pane).tabs.click_tab_header(idx) {
                             this.reload_pane(pane);
                             this.sync_watched_dirs();
+                            this.persist_state();
                         }
                         cx.notify();
                     }),
@@ -1856,6 +2068,36 @@ impl RustCommanderWorkspace {
                 );
             }
             item = item.child(SharedString::from(title));
+            if !lock_mode.is_locked() && tabs_snapshot.len() > 1 {
+                item = item.child(
+                    div()
+                        .id(SharedString::from(format!("tab-x-{pane:?}-{}", tab_id.0)))
+                        .ml(px(2.0))
+                        .p(px(1.0))
+                        .rounded(px(3.0))
+                        .hover(|s| s.bg(pal.bg_button_hover))
+                        .cursor_pointer()
+                        .child(
+                            Icon::new(IconName::X)
+                                .size(px((ui_fs - 1.5).max(10.0)))
+                                .text_color(pal.text_muted),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev, _w, cx| {
+                                cx.stop_propagation();
+                                if let TabCloseResult::Closed(_) =
+                                    this.model.pane_mut(pane).tabs.close_tab(idx)
+                                {
+                                    this.reload_pane(pane);
+                                    this.sync_watched_dirs();
+                                    this.persist_state();
+                                }
+                                cx.notify();
+                            }),
+                        ),
+                );
+            }
             tab_bar = tab_bar.child(item);
         }
 
@@ -1881,6 +2123,7 @@ impl RustCommanderWorkspace {
         );
 
         // Breadcrumb bar
+        let nav_icon_sz = (ui_fs).max(12.0);
         let mut bread = div()
             .flex()
             .flex_row()
@@ -1897,6 +2140,88 @@ impl RustCommanderWorkspace {
             .border_b_1()
             .border_color(pal.border)
             .overflow_hidden()
+            .child(
+                div()
+                    .id(SharedString::from(format!("nav-back-{pane:?}")))
+                    .p(px(3.0))
+                    .rounded(px(3.0))
+                    .when(can_back, |d| {
+                        d.hover(|s| s.bg(pal.bg_button_hover)).cursor_pointer()
+                    })
+                    .child(
+                        Icon::new(IconName::ArrowLeft)
+                            .size(px(nav_icon_sz))
+                            .text_color(if can_back {
+                                pal.text_primary
+                            } else {
+                                pal.text_muted
+                            }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _ev, _w, cx| {
+                            if can_back {
+                                this.go_back(pane);
+                                cx.notify();
+                            }
+                        }),
+                    ),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("nav-fwd-{pane:?}")))
+                    .p(px(3.0))
+                    .rounded(px(3.0))
+                    .when(can_forward, |d| {
+                        d.hover(|s| s.bg(pal.bg_button_hover)).cursor_pointer()
+                    })
+                    .child(
+                        Icon::new(IconName::ArrowRight)
+                            .size(px(nav_icon_sz))
+                            .text_color(if can_forward {
+                                pal.text_primary
+                            } else {
+                                pal.text_muted
+                            }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _ev, _w, cx| {
+                            if can_forward {
+                                this.go_forward(pane);
+                                cx.notify();
+                            }
+                        }),
+                    ),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("nav-up-{pane:?}")))
+                    .p(px(3.0))
+                    .mr(px(2.0))
+                    .rounded(px(3.0))
+                    .when(!is_drives_view, |d| {
+                        d.hover(|s| s.bg(pal.bg_button_hover)).cursor_pointer()
+                    })
+                    .child(
+                        Icon::new(IconName::ArrowUp)
+                            .size(px(nav_icon_sz))
+                            .text_color(if !is_drives_view {
+                                pal.text_primary
+                            } else {
+                                pal.text_muted
+                            }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _ev, _w, cx| {
+                            if !is_drives_view {
+                                this.navigate_up(pane);
+                                cx.notify();
+                            }
+                        }),
+                    ),
+            )
             .child(
                 div()
                     .id(SharedString::from(format!("bc-root-{pane:?}")))
@@ -2082,6 +2407,18 @@ impl RustCommanderWorkspace {
             });
 
         // Sortable column headers
+        let col_label = |base: &'static str, field: SortField| -> SharedString {
+            if sort_spec.field == field {
+                let arrow = if sort_spec.direction == SortDirection::Asc {
+                    " ↑"
+                } else {
+                    " ↓"
+                };
+                SharedString::from(format!("{base}{arrow}"))
+            } else {
+                SharedString::from(base)
+            }
+        };
         let header = div()
             .flex()
             .flex_row()
@@ -2100,6 +2437,9 @@ impl RustCommanderWorkspace {
                     .id(SharedString::from(format!("hdr-name-{pane:?}")))
                     .flex_1()
                     .cursor_pointer()
+                    .when(sort_spec.field == SortField::Name, |d| {
+                        d.text_color(pal.text_primary)
+                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _ev, _w, cx| {
@@ -2107,11 +2447,14 @@ impl RustCommanderWorkspace {
                             cx.notify();
                         }),
                     )
-                    .child(if is_drives_view {
-                        t(locale, TextKey::DrivesSection)
-                    } else {
-                        t(locale, TextKey::ColName)
-                    }),
+                    .child(col_label(
+                        if is_drives_view {
+                            t(locale, TextKey::DrivesSection)
+                        } else {
+                            t(locale, TextKey::ColName)
+                        },
+                        SortField::Name,
+                    )),
             )
             .when(
                 ext_mode == ExtensionColumnMode::Separate || is_drives_view,
@@ -2121,6 +2464,9 @@ impl RustCommanderWorkspace {
                             .id(SharedString::from(format!("hdr-ext-{pane:?}")))
                             .w(px(if is_drives_view { 90.0 } else { 64.0 }))
                             .cursor_pointer()
+                            .when(sort_spec.field == SortField::Extension, |d| {
+                                d.text_color(pal.text_primary)
+                            })
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _ev, _w, cx| {
@@ -2128,11 +2474,14 @@ impl RustCommanderWorkspace {
                                     cx.notify();
                                 }),
                             )
-                            .child(if is_drives_view {
-                                t(locale, TextKey::ColDriveType)
-                            } else {
-                                t(locale, TextKey::ColExt)
-                            }),
+                            .child(col_label(
+                                if is_drives_view {
+                                    t(locale, TextKey::ColDriveType)
+                                } else {
+                                    t(locale, TextKey::ColExt)
+                                },
+                                SortField::Extension,
+                            )),
                     )
                 },
             )
@@ -2142,6 +2491,9 @@ impl RustCommanderWorkspace {
                     .w(px(86.0))
                     .text_right()
                     .cursor_pointer()
+                    .when(sort_spec.field == SortField::Size, |d| {
+                        d.text_color(pal.text_primary)
+                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _ev, _w, cx| {
@@ -2149,11 +2501,14 @@ impl RustCommanderWorkspace {
                             cx.notify();
                         }),
                     )
-                    .child(if is_drives_view {
-                        t(locale, TextKey::ColDriveFree)
-                    } else {
-                        t(locale, TextKey::ColSize)
-                    }),
+                    .child(col_label(
+                        if is_drives_view {
+                            t(locale, TextKey::ColDriveFree)
+                        } else {
+                            t(locale, TextKey::ColSize)
+                        },
+                        SortField::Size,
+                    )),
             )
             .child(
                 div()
@@ -2161,6 +2516,9 @@ impl RustCommanderWorkspace {
                     .w(px(126.0))
                     .pl(px(8.0))
                     .cursor_pointer()
+                    .when(sort_spec.field == SortField::Modified, |d| {
+                        d.text_color(pal.text_primary)
+                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _ev, _w, cx| {
@@ -2168,11 +2526,14 @@ impl RustCommanderWorkspace {
                             cx.notify();
                         }),
                     )
-                    .child(if is_drives_view {
-                        t(locale, TextKey::ColDriveTotal)
-                    } else {
-                        t(locale, TextKey::ColModified)
-                    }),
+                    .child(col_label(
+                        if is_drives_view {
+                            t(locale, TextKey::ColDriveTotal)
+                        } else {
+                            t(locale, TextKey::ColModified)
+                        },
+                        SortField::Modified,
+                    )),
             );
 
         // Virtualized file list (+1 row for `..` and 2 scrollable trailing blank rows in folder views)
@@ -2712,6 +3073,7 @@ impl RustCommanderWorkspace {
                 rows
             },
         )
+        .track_scroll(&scroll_handle)
         .flex_1()
         .w_full()
         .h_full();
@@ -3020,6 +3382,10 @@ fn toolbar_btn(
 impl Render for RustCommanderWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.drain_messages();
+        if std::mem::take(&mut self.pending_activate_window) {
+            window.activate_window();
+            window.focus(&self.focus_handle, cx);
+        }
         if !cx.has_active_drag()
             && (self.drag_hover.is_some() || self.drag_active_feedback.is_some())
         {
@@ -3260,6 +3626,18 @@ impl Render for RustCommanderWorkspace {
                     this.open_settings_modal(window, cx);
                     cx.notify();
                 }),
+            ))
+            .child(toolbar_btn(
+                "act-about",
+                t(locale, TextKey::BtnAbout),
+                Some(IconName::Info),
+                matches!(self.modal, ActiveModal::About { .. }),
+                ui_fs,
+                pal,
+                cx.listener(|this, _ev, _w, cx| {
+                    this.modal = ActiveModal::About { active_tab: 0 };
+                    cx.notify();
+                }),
             ));
 
         let drive_bar = div()
@@ -3282,6 +3660,7 @@ impl Render for RustCommanderWorkspace {
             .child(menu_bar)
             .child(drive_bar);
 
+        let split_ratio = self.config.split_ratio.clamp(0.2, 0.8);
         let left_el = self.render_pane(PaneId::Left, pal, cx);
         let right_el = self.render_pane(PaneId::Right, pal, cx);
         let panes = match self.model.split {
@@ -3289,20 +3668,84 @@ impl Render for RustCommanderWorkspace {
                 .flex()
                 .flex_row()
                 .flex_1()
+                .min_w(px(0.0))
                 .h_full()
-                .gap(px(4.0))
                 .p(px(4.0))
-                .child(left_el)
-                .child(right_el),
+                .child(
+                    div()
+                        .w(relative(split_ratio))
+                        .min_w(px(0.0))
+                        .h_full()
+                        .child(left_el),
+                )
+                .child(
+                    div()
+                        .id("split-divider")
+                        .w(px(6.0))
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_col_resize()
+                        .hover(|s| s.bg(pal.accent))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, ev: &gpui::MouseDownEvent, _w, cx| {
+                                if ev.click_count >= 2 {
+                                    this.config.split_ratio = 0.5;
+                                    this.resizing_split = false;
+                                    this.persist_state();
+                                } else {
+                                    this.resizing_split = true;
+                                }
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
+                        .child(div().w(px(2.0)).h(px(32.0)).rounded_full().bg(pal.border)),
+                )
+                .child(div().flex_1().min_w(px(0.0)).h_full().child(right_el)),
             SplitLayout::Horizontal => div()
                 .flex()
                 .flex_col()
                 .flex_1()
+                .min_h(px(0.0))
                 .h_full()
-                .gap(px(4.0))
                 .p(px(4.0))
-                .child(left_el)
-                .child(right_el),
+                .child(
+                    div()
+                        .h(relative(split_ratio))
+                        .min_h(px(0.0))
+                        .w_full()
+                        .child(left_el),
+                )
+                .child(
+                    div()
+                        .id("split-divider")
+                        .h(px(6.0))
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_row_resize()
+                        .hover(|s| s.bg(pal.accent))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, ev: &gpui::MouseDownEvent, _w, cx| {
+                                if ev.click_count >= 2 {
+                                    this.config.split_ratio = 0.5;
+                                    this.resizing_split = false;
+                                    this.persist_state();
+                                } else {
+                                    this.resizing_split = true;
+                                }
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
+                        .child(div().h(px(2.0)).w(px(32.0)).rounded_full().bg(pal.border)),
+                )
+                .child(div().flex_1().min_h(px(0.0)).w_full().child(right_el)),
             SplitLayout::Single => div().flex().flex_row().flex_1().h_full().p(px(4.0)).child(
                 if self.model.active == PaneId::Left {
                     left_el
@@ -3323,20 +3766,41 @@ impl Render for RustCommanderWorkspace {
             })
             .child(panes);
 
-        let status_left = if self.status_note.is_empty() {
-            format!(
-                "{} {}",
-                self.model.active_pane().visible_len(),
-                t(locale, TextKey::StatusItems)
-            )
-        } else {
-            format!(
-                "{} {}  |  {}",
-                self.model.active_pane().visible_len(),
+        let active_pane = self.model.active_pane();
+        let total_items = active_pane.visible_len();
+        let (sel_count, sel_bytes) = active_pane.selected_stats();
+        let mut status_parts = Vec::new();
+        if sel_count > 0 {
+            status_parts.push(format!(
+                "{} {sel_count} / {total_items} {} ({})",
+                t(locale, TextKey::StatusSelected),
                 t(locale, TextKey::StatusItems),
-                self.status_note
-            )
-        };
+                format_size(sel_bytes)
+            ));
+        } else {
+            status_parts.push(format!("{total_items} {}", t(locale, TextKey::StatusItems)));
+        }
+        if let Some(cur_local) = active_pane.current_path().as_local() {
+            let matching_drive = self
+                .drives
+                .iter()
+                .filter(|d| cur_local.starts_with(&d.path))
+                .max_by_key(|d| d.path.as_os_str().len());
+            if let Some(drv) = matching_drive {
+                if let (Some(free), Some(total)) = (drv.free_bytes, drv.total_bytes) {
+                    status_parts.push(format!(
+                        "{} {} / {}",
+                        t(locale, TextKey::StatusFreeSpace),
+                        format_size(free),
+                        format_size(total)
+                    ));
+                }
+            }
+        }
+        if !self.status_note.is_empty() {
+            status_parts.push(self.status_note.clone());
+        }
+        let status_left = status_parts.join("  |  ");
         let mut status_bar = div()
             .flex()
             .flex_row()
@@ -3458,13 +3922,50 @@ impl Render for RustCommanderWorkspace {
                     this.drag_active_source = Some((payload.source_pane, payload.button));
                 },
             ))
-            .on_mouse_move(cx.listener(|this, _ev: &gpui::MouseMoveEvent, _w, cx| {
+            .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, window, cx| {
+                if this.resizing_split {
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        this.resizing_split = false;
+                        this.persist_state();
+                        cx.notify();
+                        return;
+                    }
+                    let vp = window.viewport_size();
+                    let new_ratio = match this.model.split {
+                        SplitLayout::Vertical => {
+                            let sidebar_w = if this.config.show_sidebar { 184.0 } else { 0.0 };
+                            let avail = (f32::from(vp.width) - sidebar_w - 8.0).max(1.0);
+                            (f32::from(ev.position.x) - sidebar_w - 4.0) / avail
+                        }
+                        SplitLayout::Horizontal => {
+                            let ui_fs = this.config.ui_font_size;
+                            let top_h = (ui_fs + 20.0).max(32.0) + (ui_fs + 16.0).max(26.0);
+                            let bot_h = (ui_fs + 14.0).max(26.0);
+                            let avail = (f32::from(vp.height) - top_h - bot_h - 8.0).max(1.0);
+                            (f32::from(ev.position.y) - top_h - 4.0) / avail
+                        }
+                        SplitLayout::Single => this.config.split_ratio,
+                    };
+                    this.config.split_ratio = new_ratio.clamp(0.2, 0.8);
+                    cx.notify();
+                    return;
+                }
                 if cx.has_active_drag() && this.drag_hover != this.drag_hover_candidate {
                     this.drag_hover = this.drag_hover_candidate.clone();
                     this.sync_drag_feedback();
                     cx.notify();
                 }
             }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _ev, _w, cx| {
+                    if this.resizing_split {
+                        this.resizing_split = false;
+                        this.persist_state();
+                        cx.notify();
+                    }
+                }),
+            )
             .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
                 this.active_modifiers = ev.keystroke.modifiers;
                 let key = ev.keystroke.key.as_str();
@@ -3486,6 +3987,17 @@ impl Render for RustCommanderWorkspace {
                     }
                     cx.notify();
                     return;
+                }
+
+                // Confirm permanent delete with Enter inside confirmation modal.
+                if key == "enter" {
+                    if let ActiveModal::ConfirmPermanentDelete { pane, paths } = this.modal.clone()
+                    {
+                        this.execute_permanent_delete(pane, paths);
+                        this.close_modal(window, cx);
+                        cx.notify();
+                        return;
+                    }
                 }
 
                 // Special F2 toggle inside Rename modal: stem <-> full filename selection.
@@ -3521,11 +4033,21 @@ impl Render for RustCommanderWorkspace {
                 let pane = this.model.active;
                 let primary = m.control || m.platform;
                 if m.platform && key == "q" {
+                    this.capture_window_bounds(window, true);
                     this.persist_state();
                     cx.quit();
                     return;
                 }
-                if key == "tab" {
+                if key == "f1" {
+                    this.modal = ActiveModal::About { active_tab: 1 };
+                } else if primary && key == "tab" {
+                    let delta = if m.shift { -1 } else { 1 };
+                    if this.model.pane_mut(pane).tabs.cycle_tab(delta) {
+                        this.reload_pane(pane);
+                        this.sync_watched_dirs();
+                        this.persist_state();
+                    }
+                } else if key == "tab" {
                     this.model.switch_active();
                 } else if key == "enter" {
                     this.open_cursor_entry(pane);
@@ -3540,22 +4062,65 @@ impl Render for RustCommanderWorkspace {
                         this.navigate_up(pane);
                     }
                 } else if key == "up" {
-                    this.model.pane_mut(pane).move_cursor(-1);
+                    if m.shift {
+                        this.model.pane_mut(pane).shift_move_cursor(-1);
+                    } else {
+                        let pstate = this.model.pane_mut(pane);
+                        pstate.move_cursor(-1);
+                        pstate.selection_anchor = Some(pstate.cursor_index);
+                    }
+                    this.scroll_cursor_into_view(pane, ScrollStrategy::Nearest);
                 } else if key == "down" {
-                    this.model.pane_mut(pane).move_cursor(1);
+                    if m.shift {
+                        this.model.pane_mut(pane).shift_move_cursor(1);
+                    } else {
+                        let pstate = this.model.pane_mut(pane);
+                        pstate.move_cursor(1);
+                        pstate.selection_anchor = Some(pstate.cursor_index);
+                    }
+                    this.scroll_cursor_into_view(pane, ScrollStrategy::Nearest);
                 } else if key == "home" {
-                    this.model.pane_mut(pane).cursor_index = 0;
+                    if m.shift {
+                        this.model.pane_mut(pane).select_range_to(0, false);
+                    } else {
+                        let pstate = this.model.pane_mut(pane);
+                        pstate.cursor_index = 0;
+                        pstate.selection_anchor = Some(0);
+                    }
+                    this.scroll_cursor_into_view(pane, ScrollStrategy::Nearest);
                 } else if key == "end" {
-                    let len = this.model.pane(pane).visible_len();
-                    this.model.pane_mut(pane).cursor_index = len.saturating_sub(1);
+                    let last = this.model.pane(pane).visible_len().saturating_sub(1);
+                    if m.shift {
+                        this.model.pane_mut(pane).select_range_to(last, false);
+                    } else {
+                        let pstate = this.model.pane_mut(pane);
+                        pstate.cursor_index = last;
+                        pstate.selection_anchor = Some(last);
+                    }
+                    this.scroll_cursor_into_view(pane, ScrollStrategy::Nearest);
                 } else if key == "pageup" {
-                    this.model.pane_mut(pane).move_cursor(-20);
+                    if m.shift {
+                        this.model.pane_mut(pane).shift_move_cursor(-20);
+                    } else {
+                        let pstate = this.model.pane_mut(pane);
+                        pstate.move_cursor(-20);
+                        pstate.selection_anchor = Some(pstate.cursor_index);
+                    }
+                    this.scroll_cursor_into_view(pane, ScrollStrategy::Nearest);
                 } else if key == "pagedown" {
-                    this.model.pane_mut(pane).move_cursor(20);
+                    if m.shift {
+                        this.model.pane_mut(pane).shift_move_cursor(20);
+                    } else {
+                        let pstate = this.model.pane_mut(pane);
+                        pstate.move_cursor(20);
+                        pstate.selection_anchor = Some(pstate.cursor_index);
+                    }
+                    this.scroll_cursor_into_view(pane, ScrollStrategy::Nearest);
                 } else if key == "space" {
                     if let Some(dir) = this.model.pane_mut(pane).toggle_select_and_advance() {
                         this.measure_folder(pane, dir);
                     }
+                    this.scroll_cursor_into_view(pane, ScrollStrategy::Nearest);
                 } else if key == "f2" {
                     if !matches!(this.model.pane(pane).current_path(), VfsPath::Drives) {
                         if let Some(entry) = this.model.pane(pane).cursor_entry().cloned() {
@@ -3644,6 +4209,13 @@ impl Render for RustCommanderWorkspace {
                     if this.model.pane_mut(pane).tabs.click_tab_header(idx) {
                         this.reload_pane(pane);
                     }
+                } else if primary && key == "u" {
+                    this.model.swap_panes();
+                    this.sync_watched_dirs();
+                    this.persist_state();
+                } else if primary && (key == "=" || key == "+") {
+                    let cur = this.model.active_pane().current_path().clone();
+                    this.navigate_pane(pane.opposite(), cur);
                 } else if primary && key == "h" {
                     let v = !this.config.show_hidden;
                     this.config.show_hidden = v;
@@ -3651,18 +4223,24 @@ impl Render for RustCommanderWorkspace {
                     this.model.right.show_hidden = v;
                     this.reload_pane(PaneId::Left);
                     this.reload_pane(PaneId::Right);
+                    this.persist_state();
                 } else if primary && key == "t" && !m.shift {
                     let p = this.model.pane(pane).current_path().clone();
                     this.model.pane_mut(pane).tabs.open_tab(p, true);
+                    this.persist_state();
                 } else if primary && key == "t" && m.shift {
                     if this.model.pane_mut(pane).tabs.reopen_closed_tab().is_some() {
                         this.reload_pane(pane);
+                        this.sync_watched_dirs();
+                        this.persist_state();
                     }
                 } else if primary && key == "w" {
                     let idx = this.model.pane(pane).tabs.active_index();
                     if let TabCloseResult::Closed(_) = this.model.pane_mut(pane).tabs.close_tab(idx)
                     {
                         this.reload_pane(pane);
+                        this.sync_watched_dirs();
+                        this.persist_state();
                     }
                 } else if !primary && !m.alt && key.len() == 1 {
                     let mut q = this.model.pane(pane).quick_filter.clone();

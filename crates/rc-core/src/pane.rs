@@ -116,6 +116,7 @@ pub struct PaneState {
     pub visible_indices: Vec<usize>,
     /// Keyboard cursor row within `visible_indices` (separated from `selected_paths`).
     pub cursor_index: usize,
+    pub selection_anchor: Option<usize>,
     pub selected_paths: HashSet<PathBuf>,
     pub quick_filter: String,
     pub sort_spec: SortSpec,
@@ -133,6 +134,7 @@ impl PaneState {
             entries: Vec::new(),
             visible_indices: Vec::new(),
             cursor_index: 0,
+            selection_anchor: None,
             selected_paths: HashSet::new(),
             quick_filter: String::new(),
             sort_spec,
@@ -151,6 +153,7 @@ impl PaneState {
     pub fn set_entries(&mut self, mut entries: Vec<FileEntry>) {
         sort_entries(&mut entries, &self.sort_spec);
         self.entries = entries;
+        self.selection_anchor = None;
         self.selected_paths
             .retain(|p| self.entries.iter().any(|e| &e.path == p));
         self.rebuild_visible_indices();
@@ -174,6 +177,7 @@ impl PaneState {
 
     pub fn set_quick_filter(&mut self, query: String) {
         self.quick_filter = query;
+        self.selection_anchor = None;
         self.rebuild_visible_indices();
         self.cursor_index = 0;
     }
@@ -248,7 +252,58 @@ impl PaneState {
     }
 
     pub fn clear_selection(&mut self) {
+        self.selection_anchor = None;
         self.selected_paths.clear();
+    }
+
+    pub fn select_range_to(&mut self, target_idx: usize, keep_existing: bool) {
+        if self.visible_indices.is_empty() {
+            return;
+        }
+        let max_idx = self.visible_indices.len() - 1;
+        let target = target_idx.min(max_idx);
+        let anchor = self
+            .selection_anchor
+            .unwrap_or(self.cursor_index)
+            .min(max_idx);
+        self.selection_anchor = Some(anchor);
+        if !keep_existing {
+            self.selected_paths.clear();
+        }
+        let (lo, hi) = (anchor.min(target), anchor.max(target));
+        for i in lo..=hi {
+            self.selected_paths
+                .insert(self.entries[self.visible_indices[i]].path.clone());
+        }
+        self.cursor_index = target;
+    }
+
+    pub fn shift_move_cursor(&mut self, delta: isize) {
+        if self.visible_indices.is_empty() {
+            return;
+        }
+        if self.selection_anchor.is_none() {
+            self.selection_anchor = Some(self.cursor_index);
+        }
+        let max = (self.visible_indices.len() - 1) as isize;
+        let target = (self.cursor_index as isize + delta).clamp(0, max) as usize;
+        self.select_range_to(target, false);
+    }
+
+    pub fn selected_stats(&self) -> (usize, u64) {
+        let mut count = 0usize;
+        let mut total_bytes = 0u64;
+        for entry in &self.entries {
+            if self.selected_paths.contains(&entry.path) {
+                count += 1;
+                total_bytes += if entry.is_dir() {
+                    self.folder_sizes.get(&entry.path).copied().unwrap_or(0)
+                } else {
+                    entry.size
+                };
+            }
+        }
+        (count, total_bytes)
     }
 
     pub fn select_all(&mut self) {
@@ -276,6 +331,7 @@ impl PaneState {
         let (target, child_name) = self.tabs.navigate_up()?;
         self.pending_cursor_name = Some(child_name);
         self.quick_filter.clear();
+        self.selection_anchor = None;
         self.selected_paths.clear();
         Some(target)
     }
@@ -327,6 +383,10 @@ impl DualPaneModel {
 
     pub fn switch_active(&mut self) {
         self.active = self.active.opposite();
+    }
+
+    pub fn swap_panes(&mut self) {
+        std::mem::swap(&mut self.left, &mut self.right);
     }
 
     pub fn cycle_split(&mut self) {
@@ -468,5 +528,54 @@ mod tests {
             generate_copy_name(dir.path(), "note.txt", false, Locale::EnUs),
             "note - Copy.txt"
         );
+    }
+
+    #[test]
+    fn range_selection_shift_move_and_stats() {
+        let mut pane = PaneState::new(
+            PaneTabManager::new(VfsPath::Local("/root".into())),
+            SortSpec::default(),
+            false,
+        );
+        pane.set_entries(vec![
+            entry("a", false),
+            entry("b", false),
+            entry("c", true),
+            entry("d", false),
+        ]);
+        pane.folder_sizes.insert(PathBuf::from("/root/c"), 100);
+        // Order: dir "c" first, then files "a", "b", "d".
+        pane.cursor_index = 1; // "a"
+        pane.shift_move_cursor(2); // selects a, b, d
+        assert_eq!(pane.cursor_index, 3);
+        assert_eq!(pane.selected_paths.len(), 3);
+        assert_eq!(pane.selected_stats(), (3, 30));
+
+        // Extend with keep_existing starting from anchor (1) to index 0 ("c")
+        pane.select_range_to(0, true);
+        assert_eq!(pane.selected_stats(), (4, 130));
+        assert_eq!(pane.cursor_index, 0);
+
+        // Replace range without keep_existing (anchor 1 -> target 0: "c", "a")
+        pane.select_range_to(0, false);
+        assert_eq!(pane.selected_stats(), (2, 110));
+    }
+
+    #[test]
+    fn swap_panes_exchanges_left_and_right() {
+        let left = PaneState::new(
+            PaneTabManager::new(VfsPath::Local("/left".into())),
+            SortSpec::default(),
+            false,
+        );
+        let right = PaneState::new(
+            PaneTabManager::new(VfsPath::Local("/right".into())),
+            SortSpec::default(),
+            false,
+        );
+        let mut model = DualPaneModel::new(left, right, SplitLayout::Vertical);
+        model.swap_panes();
+        assert_eq!(model.left.current_path(), &VfsPath::Local("/right".into()));
+        assert_eq!(model.right.current_path(), &VfsPath::Local("/left".into()));
     }
 }

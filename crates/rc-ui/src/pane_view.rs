@@ -182,33 +182,9 @@ pub fn format_size(bytes: u64) -> String {
     }
 }
 
-/// Format `SystemTime` as `YYYY-MM-DD HH:MM` (UTC) using Howard Hinnant's civil-from-days formula.
+/// Format `SystemTime` as `YYYY-MM-DD HH:MM` in the OS local timezone.
 pub fn format_modified(time: Option<std::time::SystemTime>) -> String {
-    let Some(t) = time else {
-        return "-".to_string();
-    };
-    let secs = match t.duration_since(std::time::UNIX_EPOCH) {
-        Ok(d) => d.as_secs() as i64,
-        Err(_) => return "-".to_string(),
-    };
-    let days = secs.div_euclid(86_400);
-    let day_secs = secs.rem_euclid(86_400);
-    let hour = day_secs / 3600;
-    let min = (day_secs % 3600) / 60;
-
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let mut y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    if m <= 2 {
-        y += 1;
-    }
-    format!("{y:04}-{m:02}-{d:02} {hour:02}:{min:02}")
+    rc_platform::format_system_time_local(time)
 }
 
 pub fn tab_lock_badge(mode: TabLockMode) -> &'static str {

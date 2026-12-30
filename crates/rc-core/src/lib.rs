@@ -11,7 +11,7 @@ pub mod watcher;
 
 pub use config::{
     atomic_write_toml, load_toml_or_default, AppConfig, ConfigError, ExtensionColumnMode,
-    HitTestMode, Locale, PortablePaths, SplitLayout, ThemeMode,
+    HitTestMode, Locale, PortablePaths, SplitLayout, ThemeMode, WindowGeometry, WindowStartMode,
 };
 pub use hotlist::{HotlistConfig, HotlistItem};
 pub use i18n::{t, TextKey};

@@ -12,9 +12,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::PlatformError;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstanceMessage {
     pub paths: Vec<PathBuf>,
+    #[serde(default)]
+    pub select: bool,
+    #[serde(default)]
+    pub new_tab: bool,
 }
 
 pub struct SingleInstanceGuard {
@@ -115,22 +119,42 @@ impl Drop for SingleInstanceGuard {
 
 // Lightweight line protocol avoids pulling serde_json just for one message struct.
 fn serde_json_line(msg: &InstanceMessage) -> String {
-    let joined = msg
-        .paths
-        .iter()
-        .map(|p| p.to_string_lossy().replace(['\t', '\n'], " "))
-        .collect::<Vec<_>>()
-        .join("\t");
-    format!("{joined}\n")
+    let mut fields = Vec::with_capacity(msg.paths.len() + 3);
+    fields.push("v2".to_string());
+    fields.push(if msg.select { "1" } else { "0" }.to_string());
+    fields.push(if msg.new_tab { "1" } else { "0" }.to_string());
+    for p in &msg.paths {
+        fields.push(p.to_string_lossy().replace(['\t', '\n'], " "));
+    }
+    format!("{}\n", fields.join("\t"))
 }
 
 fn parse_json_line(line: &str) -> Option<InstanceMessage> {
     let trimmed = line.trim_end_matches(['\r', '\n']);
     if trimmed.is_empty() {
-        return Some(InstanceMessage { paths: Vec::new() });
+        return Some(InstanceMessage::default());
     }
-    let paths = trimmed.split('\t').map(PathBuf::from).collect();
-    Some(InstanceMessage { paths })
+    let parts: Vec<&str> = trimmed.split('\t').collect();
+    if parts.first() == Some(&"v2") && parts.len() >= 3 {
+        let select = parts[1] == "1";
+        let new_tab = parts[2] == "1";
+        let paths = parts[3..]
+            .iter()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .collect();
+        return Some(InstanceMessage {
+            paths,
+            select,
+            new_tab,
+        });
+    }
+    let paths = parts.into_iter().map(PathBuf::from).collect();
+    Some(InstanceMessage {
+        paths,
+        select: false,
+        new_tab: false,
+    })
 }
 
 #[cfg(test)]
@@ -140,17 +164,17 @@ mod tests {
     #[test]
     fn single_instance_forwards_paths_to_primary() {
         let key = format!("rc-test-{}.sock", uuid::Uuid::new_v4());
-        let primary = SingleInstanceGuard::acquire_or_forward_with_key(
-            &key,
-            &InstanceMessage { paths: Vec::new() },
-        )
-        .unwrap()
-        .expect("first launch should become primary");
+        let primary =
+            SingleInstanceGuard::acquire_or_forward_with_key(&key, &InstanceMessage::default())
+                .unwrap()
+                .expect("first launch should become primary");
 
         let forwarded = SingleInstanceGuard::acquire_or_forward_with_key(
             &key,
             &InstanceMessage {
                 paths: vec![PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")],
+                select: true,
+                new_tab: true,
             },
         )
         .unwrap();
@@ -166,5 +190,18 @@ mod tests {
             msg.paths,
             vec![PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")]
         );
+        assert!(msg.select);
+        assert!(msg.new_tab);
+    }
+
+    #[test]
+    fn parse_legacy_ipc_line() {
+        let msg = parse_json_line("/tmp/foo\t/tmp/bar\n").unwrap();
+        assert_eq!(
+            msg.paths,
+            vec![PathBuf::from("/tmp/foo"), PathBuf::from("/tmp/bar")]
+        );
+        assert!(!msg.select);
+        assert!(!msg.new_tab);
     }
 }

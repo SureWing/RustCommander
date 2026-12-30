@@ -4,10 +4,13 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
 
-use gpui::{px, size, AppContext, Bounds, Global, TitlebarOptions, WindowBounds, WindowOptions};
+use gpui::{
+    px, size, App, AppContext, Bounds, Global, Point, TitlebarOptions, WindowBounds, WindowOptions,
+};
 use gpui_component::Root;
 use rc_core::{
     load_toml_or_default, AppConfig, HotlistConfig, KeymapConfig, PersistedTabs, PortablePaths,
+    WindowStartMode,
 };
 use rc_platform::{InstanceMessage, SingleInstanceGuard};
 use rc_ui::RustCommanderWorkspace;
@@ -23,15 +26,26 @@ impl Global for AppResources {}
 struct CliArgs {
     config_dir: Option<PathBuf>,
     new_window: bool,
+    select: bool,
+    new_tab: bool,
     paths: Vec<PathBuf>,
+}
+
+fn strip_wrapping_quotes(s: &str) -> &str {
+    s.strip_prefix('"')
+        .and_then(|inner| inner.strip_suffix('"'))
+        .unwrap_or(s)
 }
 
 fn parse_args() -> CliArgs {
     let mut args = std::env::args().skip(1);
     let mut config_dir = None;
     let mut new_window = false;
+    let mut select = false;
+    let mut new_tab = false;
     let mut paths = Vec::new();
     while let Some(arg) = args.next() {
+        let lower = arg.to_ascii_lowercase();
         match arg.as_str() {
             "--config-dir" => {
                 if let Some(p) = args.next() {
@@ -39,13 +53,66 @@ fn parse_args() -> CliArgs {
                 }
             }
             "--new-window" => new_window = true,
+            "--select" | "-s" | "/S" | "/s" => select = true,
+            "--new-tab" | "-t" | "/T" | "/t" => new_tab = true,
+            "/O" | "/o" => {} // Single-instance is already the default behavior.
+            _ if lower.starts_with("--select=") => {
+                select = true;
+                let rest = strip_wrapping_quotes(&arg["--select=".len()..]);
+                if !rest.is_empty() {
+                    paths.push(PathBuf::from(rest));
+                }
+            }
+            _ if lower.starts_with("/select,") || lower.starts_with("/select=") => {
+                select = true;
+                let rest = strip_wrapping_quotes(&arg["/select,".len()..]);
+                if !rest.is_empty() {
+                    paths.push(PathBuf::from(rest));
+                }
+            }
             _ => paths.push(PathBuf::from(arg)),
         }
     }
     CliArgs {
         config_dir,
         new_window,
+        select,
+        new_tab,
         paths,
+    }
+}
+
+fn initial_window_bounds(config: &AppConfig, cx: &App) -> WindowBounds {
+    let geo = config.window_geometry;
+    let w = geo.width.clamp(640.0, 7680.0);
+    let h = geo.height.clamp(420.0, 4320.0);
+    let centered = Bounds::centered(None, size(px(w), px(h)), cx);
+
+    let restore_bounds = if let (Some(x), Some(y)) = (geo.x, geo.y) {
+        let candidate = Bounds::new(Point { x: px(x), y: px(y) }, size(px(w), px(h)));
+        let visible = cx.displays().iter().any(|d| {
+            let db = d.bounds();
+            let dx0 = f32::from(db.origin.x);
+            let dy0 = f32::from(db.origin.y);
+            let dx1 = dx0 + f32::from(db.size.width);
+            let dy1 = dy0 + f32::from(db.size.height);
+            let overlap_x = (x + w).min(dx1) - x.max(dx0);
+            let overlap_y = (y + h).min(dy1) - y.max(dy0);
+            overlap_x >= 80.0 && overlap_y >= 60.0
+        });
+        if visible {
+            candidate
+        } else {
+            centered
+        }
+    } else {
+        centered
+    };
+
+    if config.window_start_mode == WindowStartMode::AlwaysMaximized || geo.maximized {
+        WindowBounds::Maximized(restore_bounds)
+    } else {
+        WindowBounds::Windowed(restore_bounds)
     }
 }
 
@@ -88,6 +155,8 @@ fn main() {
             &paths.config_dir,
             &InstanceMessage {
                 paths: cli.paths.clone(),
+                select: cli.select,
+                new_tab: cli.new_tab,
             },
         ) {
             Ok(Some(guard)) => Some(guard),
@@ -114,6 +183,7 @@ fn main() {
 
     let initial_left = cli.paths.first().cloned();
     let initial_right = cli.paths.get(1).cloned();
+    let initial_select = cli.select;
     let incoming_rx = instance_guard.as_mut().and_then(|g| g.take_incoming());
 
     gpui_platform::application()
@@ -134,9 +204,9 @@ fn main() {
             let right_c = initial_right.clone();
             let rt_h = rt_handle.clone();
 
-            let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
+            let window_bounds = initial_window_bounds(&config_c, cx);
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_bounds: Some(window_bounds),
                 titlebar: Some(TitlebarOptions {
                     title: Some("RustCommander".into()),
                     ..Default::default()
@@ -156,6 +226,7 @@ fn main() {
                             tabs_c,
                             left_c,
                             right_c,
+                            initial_select,
                             incoming_rx,
                             persist_enabled,
                             rt_h,

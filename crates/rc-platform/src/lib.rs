@@ -9,7 +9,10 @@ pub use clipboard::{read_file_clipboard, write_file_clipboard, ClipboardFiles, C
 pub use drives::{list_drives, DriveInfo, DriveKind};
 pub use everything::EverythingClient;
 pub use single_instance::{InstanceMessage, SingleInstanceGuard};
-pub use system::{open_default, open_terminal_at, reveal_in_system_explorer, trash_paths};
+pub use system::{
+    format_system_time_local, open_default, open_terminal_at, open_url, reveal_in_system_explorer,
+    trash_paths,
+};
 pub use win_shell::show_native_context_menu;
 
 #[derive(Debug, thiserror::Error)]

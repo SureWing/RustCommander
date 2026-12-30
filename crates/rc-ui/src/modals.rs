@@ -1,5 +1,6 @@
 use gpui::{
-    div, prelude::*, px, uniform_list, ClipboardItem, Context, MouseButton, SharedString, Window,
+    div, img, prelude::*, px, uniform_list, ClipboardItem, Context, MouseButton, SharedString,
+    Window,
 };
 use gpui_component::input::Input;
 use gpui_component::Icon;
@@ -7,9 +8,11 @@ use gpui_kit_assets::IconName;
 use rc_core::{
     t, AppConfig, ConflictChoice, ConflictDecision, ExtensionColumnMode, HitTestMode, Locale,
     PaneId, SortDirection, SortField, SplitLayout, TabCloseResult, TabColor, TabLockMode, TextKey,
-    ThemeMode, TransferKind,
+    ThemeMode, TransferKind, WindowStartMode,
 };
-use rc_platform::{open_default, open_terminal_at, reveal_in_system_explorer, ClipboardOp};
+use rc_platform::{
+    open_default, open_terminal_at, open_url, reveal_in_system_explorer, ClipboardOp,
+};
 use rc_vfs::{LocalFs, VfsPath};
 
 use crate::pane_view::{entry_icon_name, format_modified, format_size};
@@ -774,6 +777,47 @@ impl RustCommanderWorkspace {
                                     cx.listener(|this, _ev, _w, cx| {
                                         this.model.split = SplitLayout::Single;
                                         this.config.split_layout = SplitLayout::Single;
+                                        this.persist_state();
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .w(px(130.0))
+                                        .text_size(px(ui_fs))
+                                        .text_color(pal.text_secondary)
+                                        .child(t(locale, TextKey::SettingsWindowStart)),
+                                )
+                                .child(pill_btn(
+                                    "st-ws-rem".into(),
+                                    t(locale, TextKey::SettingsWindowRemember),
+                                    self.config.window_start_mode == WindowStartMode::RememberLast,
+                                    ui_fs,
+                                    pal,
+                                    cx.listener(|this, _ev, _w, cx| {
+                                        this.config.window_start_mode =
+                                            WindowStartMode::RememberLast;
+                                        this.persist_state();
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(pill_btn(
+                                    "st-ws-max".into(),
+                                    t(locale, TextKey::SettingsWindowAlwaysMax),
+                                    self.config.window_start_mode
+                                        == WindowStartMode::AlwaysMaximized,
+                                    ui_fs,
+                                    pal,
+                                    cx.listener(|this, _ev, _w, cx| {
+                                        this.config.window_start_mode =
+                                            WindowStartMode::AlwaysMaximized;
                                         this.persist_state();
                                         cx.notify();
                                     }),
@@ -2479,6 +2523,655 @@ impl RustCommanderWorkspace {
                                             }),
                                         )),
                                 ),
+                        ),
+                )
+            }
+            ActiveModal::ConfirmPermanentDelete { pane, paths } => {
+                let preview_limit = 5usize;
+                let count = paths.len();
+                let preview_names: Vec<String> = paths
+                    .iter()
+                    .take(preview_limit)
+                    .map(|p| {
+                        p.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| p.display().to_string())
+                    })
+                    .collect();
+                let extra = count.saturating_sub(preview_limit);
+                let paths_exec = paths;
+
+                Some(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(gpui::hsla(0.0, 0.0, 0.0, 0.5))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, window, cx| {
+                                this.close_modal(window, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .w(px(460.0))
+                                .p(px(16.0))
+                                .rounded(px(8.0))
+                                .bg(pal.bg_panel)
+                                .border_1()
+                                .border_color(pal.danger)
+                                .flex()
+                                .flex_col()
+                                .gap(px(10.0))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            Icon::new(IconName::TriangleAlert)
+                                                .size(px(18.0))
+                                                .text_color(pal.danger),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(ui_fs + 2.0))
+                                                .text_color(pal.text_primary)
+                                                .child(t(locale, TextKey::ConfirmPermDeleteTitle)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(ui_fs))
+                                        .text_color(pal.text_secondary)
+                                        .child(SharedString::from(format!(
+                                            "{} ({count})",
+                                            t(locale, TextKey::ConfirmPermDeleteBody)
+                                        ))),
+                                )
+                                .child(
+                                    div()
+                                        .p(px(8.0))
+                                        .rounded(px(4.0))
+                                        .bg(pal.bg_header)
+                                        .border_1()
+                                        .border_color(pal.border)
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .children(preview_names.into_iter().map(|nm| {
+                                            div()
+                                                .text_size(px(ui_fs - 0.5))
+                                                .text_color(pal.text_primary)
+                                                .child(SharedString::from(format!("• {nm}")))
+                                        }))
+                                        .when(extra > 0, |d| {
+                                            d.child(
+                                                div()
+                                                    .text_size(px(ui_fs - 1.0))
+                                                    .text_color(pal.text_muted)
+                                                    .child(SharedString::from(
+                                                        if locale == Locale::ZhCn {
+                                                            format!("… 以及另外 {extra} 项")
+                                                        } else {
+                                                            format!("… and {extra} more")
+                                                        },
+                                                    )),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .justify_end()
+                                        .gap(px(8.0))
+                                        .child(pill_btn(
+                                            "pdel-cancel".into(),
+                                            t(locale, TextKey::Cancel),
+                                            false,
+                                            ui_fs,
+                                            pal,
+                                            cx.listener(|this, _ev, window, cx| {
+                                                this.close_modal(window, cx);
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(
+                                            div()
+                                                .id("pdel-ok")
+                                                .px(px(12.0))
+                                                .py(px(4.0))
+                                                .rounded(px(4.0))
+                                                .bg(pal.danger)
+                                                .cursor_pointer()
+                                                .text_size(px(ui_fs))
+                                                .text_color(pal.badge_text)
+                                                .child(t(locale, TextKey::ConfirmPermDeleteBtn))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _ev, window, cx| {
+                                                        this.execute_permanent_delete(
+                                                            pane,
+                                                            paths_exec.clone(),
+                                                        );
+                                                        this.close_modal(window, cx);
+                                                        cx.notify();
+                                                    }),
+                                                ),
+                                        ),
+                                ),
+                        ),
+                )
+            }
+            ActiveModal::About { active_tab } => {
+                const REPO_URL: &str = "https://github.com/SureWing/RustCommander";
+                const RELEASES_URL: &str =
+                    "https://github.com/SureWing/RustCommander/releases/latest";
+
+                let app_icon = self.app_icon.clone();
+                let shortcut_group =
+                    |title: &'static str, rows: Vec<(SharedString, &'static str)>| {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .p(px(10.0))
+                            .rounded(px(6.0))
+                            .bg(pal.bg_header)
+                            .border_1()
+                            .border_color(pal.border)
+                            .child(
+                                div()
+                                    .text_size(px(ui_fs))
+                                    .text_color(pal.accent)
+                                    .mb(px(2.0))
+                                    .child(title),
+                            )
+                            .children(rows.into_iter().map(|(keys, desc)| {
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .px(px(5.0))
+                                            .py(px(1.0))
+                                            .rounded(px(3.0))
+                                            .bg(pal.bg_panel)
+                                            .border_1()
+                                            .border_color(pal.border)
+                                            .text_size(px((ui_fs - 1.5).max(10.0)))
+                                            .text_color(pal.text_primary)
+                                            .whitespace_nowrap()
+                                            .child(keys),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .text_right()
+                                            .text_size(px((ui_fs - 1.0).max(10.5)))
+                                            .text_color(pal.text_secondary)
+                                            .child(desc),
+                                    )
+                            }))
+                    };
+
+                let info_row = |label: &'static str, value: &'static str| {
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .w(px(90.0))
+                                .text_size(px(ui_fs))
+                                .text_color(pal.text_muted)
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(ui_fs))
+                                .text_color(pal.text_primary)
+                                .child(value),
+                        )
+                };
+
+                let link_card = |id_prefix: &'static str,
+                                 label: &'static str,
+                                 url: &'static str,
+                                 open_label: &'static str,
+                                 cx: &mut Context<Self>| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .p(px(10.0))
+                        .rounded(px(6.0))
+                        .bg(pal.bg_header)
+                        .border_1()
+                        .border_color(pal.border)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(ui_fs - 0.5))
+                                        .text_color(pal.text_secondary)
+                                        .child(label),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .gap(px(6.0))
+                                        .child(pill_btn(
+                                            SharedString::from(format!("{id_prefix}-open")),
+                                            open_label,
+                                            true,
+                                            ui_fs - 0.5,
+                                            pal,
+                                            cx.listener(move |this, _ev, _w, cx| {
+                                                if let Err(e) = open_url(url) {
+                                                    this.status_note = e.to_string();
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(pill_btn(
+                                            SharedString::from(format!("{id_prefix}-copy")),
+                                            t(locale, TextKey::AboutCopyLink),
+                                            false,
+                                            ui_fs - 0.5,
+                                            pal,
+                                            cx.listener(move |this, _ev, _w, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    url.to_string(),
+                                                ));
+                                                this.status_note =
+                                                    t(locale, TextKey::AboutLinkCopied).into();
+                                                cx.notify();
+                                            }),
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("{id_prefix}-url")))
+                                .text_size(px((ui_fs - 1.0).max(10.5)))
+                                .text_color(pal.accent)
+                                .cursor_pointer()
+                                .child(url)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _ev, _w, cx| {
+                                        if let Err(e) = open_url(url) {
+                                            this.status_note = e.to_string();
+                                        }
+                                        cx.notify();
+                                    }),
+                                ),
+                        )
+                };
+
+                let about_body = if active_tab == 0 {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(14.0))
+                                .child(img(app_icon).w(px(64.0)).h(px(64.0)).rounded(px(14.0)))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(3.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(ui_fs + 6.0))
+                                                        .text_color(pal.text_primary)
+                                                        .child("RustCommander"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .px(px(6.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(pal.bg_button_active)
+                                                        .text_size(px((ui_fs - 1.5).max(10.0)))
+                                                        .text_color(pal.text_primary)
+                                                        .child(concat!(
+                                                            "v",
+                                                            env!("CARGO_PKG_VERSION")
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(ui_fs - 0.5))
+                                                .text_color(pal.text_secondary)
+                                                .child(t(locale, TextKey::AboutDesc)),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .px(px(4.0))
+                                .child(info_row(t(locale, TextKey::AboutAuthorLabel), "SureWing"))
+                                .child(info_row(
+                                    t(locale, TextKey::AboutVersionLabel),
+                                    concat!("v", env!("CARGO_PKG_VERSION")),
+                                ))
+                                .child(info_row(
+                                    t(locale, TextKey::AboutLicenseLabel),
+                                    "MIT / Apache-2.0  ·  Rust + GPUI",
+                                )),
+                        )
+                        .child(link_card(
+                            "ab-repo",
+                            t(locale, TextKey::AboutRepoLabel),
+                            REPO_URL,
+                            t(locale, TextKey::AboutOpenGithub),
+                            cx,
+                        ))
+                        .child(link_card(
+                            "ab-rel",
+                            t(locale, TextKey::AboutDownloadLabel),
+                            RELEASES_URL,
+                            t(locale, TextKey::AboutOpenReleases),
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .p(px(8.0))
+                                .rounded(px(6.0))
+                                .bg(pal.bg_header)
+                                .border_1()
+                                .border_color(pal.border)
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(ui_fs - 0.5))
+                                        .text_color(pal.text_primary)
+                                        .child(t(locale, TextKey::AboutListaryTipTitle)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px((ui_fs - 1.5).max(10.0)))
+                                        .text_color(pal.text_secondary)
+                                        .child(t(locale, TextKey::AboutListaryTipBody)),
+                                ),
+                        )
+                } else {
+                    let g1 = shortcut_group(
+                        t(locale, TextKey::ShortcutSecFile),
+                        vec![
+                            ("F2".into(), t(locale, TextKey::CtxRename)),
+                            ("F5".into(), t(locale, TextKey::CtxCopyToOpposite)),
+                            ("F6".into(), t(locale, TextKey::CtxMoveToOpposite)),
+                            ("F7".into(), t(locale, TextKey::CtxNewFolder)),
+                            ("Shift+F4".into(), t(locale, TextKey::CtxNewFile)),
+                            (delete_shortcut(), t(locale, TextKey::CtxDelete)),
+                        ],
+                    );
+                    let g2 = shortcut_group(
+                        t(locale, TextKey::ShortcutSecNav),
+                        vec![
+                            (
+                                "Tab".into(),
+                                if locale == Locale::ZhCn {
+                                    "切换左右面板"
+                                } else {
+                                    "Switch pane"
+                                },
+                            ),
+                            (
+                                "Backspace".into(),
+                                if locale == Locale::ZhCn {
+                                    "返回上级目录"
+                                } else {
+                                    "Parent folder"
+                                },
+                            ),
+                            (
+                                "Alt+← / →".into(),
+                                if locale == Locale::ZhCn {
+                                    "后退 / 前进"
+                                } else {
+                                    "Back / Forward"
+                                },
+                            ),
+                            (
+                                primary_shortcut("U"),
+                                if locale == Locale::ZhCn {
+                                    "交换左右面板"
+                                } else {
+                                    "Swap panes"
+                                },
+                            ),
+                            (
+                                primary_shortcut("="),
+                                if locale == Locale::ZhCn {
+                                    "另一面板同步"
+                                } else {
+                                    "Sync other pane"
+                                },
+                            ),
+                            (
+                                primary_shortcut("L"),
+                                if locale == Locale::ZhCn {
+                                    "跳转路径"
+                                } else {
+                                    "Go to path"
+                                },
+                            ),
+                        ],
+                    );
+                    let g3 = shortcut_group(
+                        t(locale, TextKey::ShortcutSecTabSel),
+                        vec![
+                            (
+                                "Space".into(),
+                                if locale == Locale::ZhCn {
+                                    "勾选并下移"
+                                } else {
+                                    "Select & advance"
+                                },
+                            ),
+                            (
+                                "Shift+↑/↓/Click".into(),
+                                if locale == Locale::ZhCn {
+                                    "范围连选"
+                                } else {
+                                    "Range select"
+                                },
+                            ),
+                            (
+                                primary_shortcut("A"),
+                                if locale == Locale::ZhCn {
+                                    "全选"
+                                } else {
+                                    "Select all"
+                                },
+                            ),
+                            (primary_shortcut("T"), t(locale, TextKey::CtxNewTab)),
+                            (primary_shortcut("W"), t(locale, TextKey::BtnCloseTab)),
+                            (
+                                primary_shortcut("Tab"),
+                                if locale == Locale::ZhCn {
+                                    "切换标签"
+                                } else {
+                                    "Cycle tab"
+                                },
+                            ),
+                        ],
+                    );
+                    let g4 = shortcut_group(
+                        t(locale, TextKey::ShortcutSecTools),
+                        vec![
+                            (
+                                primary_shortcut("F"),
+                                if locale == Locale::ZhCn {
+                                    "当前目录筛选"
+                                } else {
+                                    "Quick filter"
+                                },
+                            ),
+                            (
+                                primary_shortcut("Shift+F"),
+                                if locale == Locale::ZhCn {
+                                    "全局搜索"
+                                } else {
+                                    "Global search"
+                                },
+                            ),
+                            (primary_shortcut("D"), t(locale, TextKey::BtnHotlist)),
+                            (primary_shortcut("H"), t(locale, TextKey::CtxShowHidden)),
+                            (primary_shortcut("R"), t(locale, TextKey::CtxRefresh)),
+                            ("F1".into(), t(locale, TextKey::AboutTabShortcuts)),
+                        ],
+                    );
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap(px(8.0))
+                                .child(div().flex_1().child(g1))
+                                .child(div().flex_1().child(g2)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap(px(8.0))
+                                .child(div().flex_1().child(g3))
+                                .child(div().flex_1().child(g4)),
+                        )
+                };
+
+                Some(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(gpui::hsla(0.0, 0.0, 0.0, 0.45))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, window, cx| {
+                                this.close_modal(window, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .w(px(590.0))
+                                .p(px(16.0))
+                                .rounded(px(8.0))
+                                .bg(pal.bg_panel)
+                                .border_1()
+                                .border_color(pal.border)
+                                .flex()
+                                .flex_col()
+                                .gap(px(12.0))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .border_b_1()
+                                        .border_color(pal.border)
+                                        .pb(px(8.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .mr(px(8.0))
+                                                        .text_size(px(ui_fs + 3.0))
+                                                        .text_color(pal.text_primary)
+                                                        .child(t(locale, TextKey::AboutTitle)),
+                                                )
+                                                .child(pill_btn(
+                                                    "ab-tab-0".into(),
+                                                    t(locale, TextKey::AboutTabInfo),
+                                                    active_tab == 0,
+                                                    ui_fs,
+                                                    pal,
+                                                    cx.listener(|this, _ev, _w, cx| {
+                                                        this.modal =
+                                                            ActiveModal::About { active_tab: 0 };
+                                                        cx.notify();
+                                                    }),
+                                                ))
+                                                .child(pill_btn(
+                                                    "ab-tab-1".into(),
+                                                    t(locale, TextKey::AboutTabShortcuts),
+                                                    active_tab == 1,
+                                                    ui_fs,
+                                                    pal,
+                                                    cx.listener(|this, _ev, _w, cx| {
+                                                        this.modal =
+                                                            ActiveModal::About { active_tab: 1 };
+                                                        cx.notify();
+                                                    }),
+                                                )),
+                                        )
+                                        .child(pill_btn(
+                                            "ab-close".into(),
+                                            t(locale, TextKey::AboutClose),
+                                            false,
+                                            ui_fs,
+                                            pal,
+                                            cx.listener(|this, _ev, window, cx| {
+                                                this.close_modal(window, cx);
+                                                cx.notify();
+                                            }),
+                                        )),
+                                )
+                                .child(about_body),
                         ),
                 )
             }

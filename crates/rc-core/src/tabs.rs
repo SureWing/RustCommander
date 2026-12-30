@@ -396,6 +396,25 @@ impl PaneTabManager {
         Some(next)
     }
 
+    pub fn cycle_tab(&mut self, delta: isize) -> bool {
+        if self.tabs.len() <= 1 {
+            return false;
+        }
+        let next =
+            (self.active_index as isize + delta).rem_euclid(self.tabs.len() as isize) as usize;
+        self.click_tab_header(next)
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        self.active_tab().lock_mode != TabLockMode::Locked
+            && !self.active_tab().back_stack.is_empty()
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        self.active_tab().lock_mode != TabLockMode::Locked
+            && !self.active_tab().forward_stack.is_empty()
+    }
+
     pub fn target_path_for_tab(&self, id: TabId) -> Option<PathBuf> {
         let tab = self.tab_by_id(id)?;
         tab.current_path.as_local().map(PathBuf::from)
@@ -569,5 +588,33 @@ mod tests {
         assert_eq!(mgr.tabs()[0].current_path, VfsPath::Local("/a".into()));
         assert_eq!(mgr.tabs()[1].current_path, VfsPath::Local("/c".into()));
         assert_eq!(mgr.active_index(), 0);
+    }
+
+    #[test]
+    fn cycle_tab_and_history_availability() {
+        let mut mgr = PaneTabManager::new(VfsPath::Local("/a".into()));
+        assert!(!mgr.can_go_back());
+        assert!(!mgr.can_go_forward());
+        assert!(!mgr.cycle_tab(1));
+
+        mgr.navigate(VfsPath::Local("/b".into()));
+        assert!(mgr.can_go_back());
+        assert!(!mgr.can_go_forward());
+        mgr.go_back();
+        assert!(!mgr.can_go_back());
+        assert!(mgr.can_go_forward());
+
+        mgr.open_tab(VfsPath::Local("/c".into()), true);
+        assert_eq!(mgr.active_index(), 1);
+        assert!(mgr.cycle_tab(1));
+        assert_eq!(mgr.active_index(), 0);
+        assert!(mgr.cycle_tab(-1));
+        assert_eq!(mgr.active_index(), 1);
+
+        mgr.active_tab_mut().set_lock_mode(TabLockMode::Locked);
+        mgr.active_tab_mut()
+            .back_stack
+            .push(VfsPath::Local("/x".into()));
+        assert!(!mgr.can_go_back());
     }
 }

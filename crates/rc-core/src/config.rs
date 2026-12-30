@@ -65,6 +65,36 @@ pub enum ExtensionColumnMode {
     Combined,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowStartMode {
+    #[default]
+    RememberLast,
+    AlwaysMaximized,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowGeometry {
+    pub x: Option<f32>,
+    pub y: Option<f32>,
+    pub width: f32,
+    pub height: f32,
+    pub maximized: bool,
+}
+
+impl Default for WindowGeometry {
+    fn default() -> Self {
+        Self {
+            x: None,
+            y: None,
+            width: 1280.0,
+            height: 800.0,
+            maximized: true,
+        }
+    }
+}
+
 fn legacy_config_version() -> u32 {
     0
 }
@@ -77,6 +107,9 @@ pub struct AppConfig {
     pub theme: ThemeMode,
     pub locale: Locale,
     pub split_layout: SplitLayout,
+    pub split_ratio: f32,
+    pub window_start_mode: WindowStartMode,
+    pub window_geometry: WindowGeometry,
     pub hit_test_mode: HitTestMode,
     pub ext_column_mode: ExtensionColumnMode,
     pub show_hidden: bool,
@@ -113,6 +146,9 @@ impl Default for AppConfig {
             theme: ThemeMode::Dark,
             locale: Locale::ZhCn,
             split_layout: SplitLayout::Vertical,
+            split_ratio: 0.5,
+            window_start_mode: WindowStartMode::RememberLast,
+            window_geometry: WindowGeometry::default(),
             hit_test_mode: HitTestMode::FullRow,
             ext_column_mode: ExtensionColumnMode::Separate,
             show_hidden: false,
@@ -149,6 +185,9 @@ impl AppConfig {
         self.ui_font_size = self.ui_font_size.clamp(10.0, 20.0);
         self.list_font_size = self.list_font_size.clamp(10.0, 24.0);
         self.row_height = self.row_height.clamp(18.0, 48.0);
+        self.split_ratio = self.split_ratio.clamp(0.2, 0.8);
+        self.window_geometry.width = self.window_geometry.width.clamp(640.0, 7680.0);
+        self.window_geometry.height = self.window_geometry.height.clamp(420.0, 4320.0);
     }
 }
 
@@ -439,5 +478,44 @@ hit_test_mode = "name_only"
         assert_eq!(resolved.base_dir, fallback_base);
         assert!(resolved.config_dir.is_dir());
         assert!(resolved.logs_dir.is_dir());
+    }
+
+    #[test]
+    fn legacy_config_defaults_to_maximized_and_remember_last() {
+        let legacy_toml = r#"row_height = 24.0"#;
+        let cfg: AppConfig = toml::from_str(legacy_toml).unwrap();
+        assert_eq!(cfg.window_start_mode, WindowStartMode::RememberLast);
+        assert!(cfg.window_geometry.maximized);
+        assert_eq!(cfg.window_geometry.width, 1280.0);
+        assert_eq!(cfg.window_geometry.height, 800.0);
+        assert_eq!(cfg.split_ratio, 0.5);
+    }
+
+    #[test]
+    fn window_geometry_and_split_ratio_roundtrip_and_clamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        let mut cfg = AppConfig {
+            window_start_mode: WindowStartMode::AlwaysMaximized,
+            window_geometry: WindowGeometry {
+                x: Some(120.0),
+                y: Some(80.0),
+                width: 200.0,
+                height: 9999.0,
+                maximized: false,
+            },
+            split_ratio: 0.95,
+            ..Default::default()
+        };
+        cfg.clamp_metrics();
+        assert_eq!(cfg.split_ratio, 0.8);
+        assert_eq!(cfg.window_geometry.width, 640.0);
+        assert_eq!(cfg.window_geometry.height, 4320.0);
+
+        atomic_write_toml(&file, &cfg).unwrap();
+        let loaded: AppConfig = load_toml_or_default(&file);
+        assert_eq!(loaded.window_start_mode, WindowStartMode::AlwaysMaximized);
+        assert_eq!(loaded.window_geometry, cfg.window_geometry);
+        assert_eq!(loaded.split_ratio, 0.8);
     }
 }
