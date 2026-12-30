@@ -73,6 +73,15 @@ pub enum WindowStartMode {
     AlwaysMaximized,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TabWidthMode {
+    #[default]
+    AutoFill,
+    Fixed,
+    Compact,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WindowGeometry {
@@ -116,6 +125,10 @@ pub struct AppConfig {
     pub show_sidebar: bool,
     pub dirs_first: bool,
     pub row_height: f32,
+    pub tab_width_mode: TabWidthMode,
+    pub tab_fixed_width: f32,
+    pub tab_multi_row: bool,
+    pub confirm_trash_delete: bool,
     pub ui_font_family: String,
     pub ui_font_size: f32,
     pub list_font_family: String,
@@ -157,6 +170,10 @@ impl Default for AppConfig {
             show_sidebar: false,
             dirs_first: true,
             row_height: 26.0,
+            tab_width_mode: TabWidthMode::AutoFill,
+            tab_fixed_width: 160.0,
+            tab_multi_row: true,
+            confirm_trash_delete: true,
             ui_font_family: default_font_family(),
             ui_font_size: 12.0,
             list_font_family: default_font_family(),
@@ -188,6 +205,7 @@ impl AppConfig {
         self.ui_font_size = self.ui_font_size.clamp(10.0, 20.0);
         self.list_font_size = self.list_font_size.clamp(10.0, 24.0);
         self.row_height = self.row_height.clamp(18.0, 48.0);
+        self.tab_fixed_width = self.tab_fixed_width.clamp(90.0, 320.0);
         self.split_ratio = self.split_ratio.clamp(0.2, 0.8);
         self.window_geometry.width = self.window_geometry.width.clamp(640.0, 7680.0);
         self.window_geometry.height = self.window_geometry.height.clamp(420.0, 4320.0);
@@ -504,6 +522,35 @@ hit_test_mode = "name_only"
         assert_eq!(cfg.window_geometry.width, 1280.0);
         assert_eq!(cfg.window_geometry.height, 800.0);
         assert_eq!(cfg.split_ratio, 0.5);
+        assert_eq!(cfg.tab_width_mode, TabWidthMode::AutoFill);
+        assert_eq!(cfg.tab_fixed_width, 160.0);
+        assert!(cfg.tab_multi_row);
+        assert!(cfg.confirm_trash_delete);
+    }
+
+    #[test]
+    fn tab_width_and_delete_confirm_roundtrip_and_clamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        let mut cfg = AppConfig {
+            tab_width_mode: TabWidthMode::Fixed,
+            tab_fixed_width: 480.0,
+            tab_multi_row: false,
+            confirm_trash_delete: false,
+            ..Default::default()
+        };
+        cfg.clamp_metrics();
+        assert_eq!(cfg.tab_fixed_width, 320.0);
+        cfg.tab_fixed_width = 40.0;
+        cfg.clamp_metrics();
+        assert_eq!(cfg.tab_fixed_width, 90.0);
+
+        atomic_write_toml(&file, &cfg).unwrap();
+        let loaded: AppConfig = load_toml_or_default(&file);
+        assert_eq!(loaded.tab_width_mode, TabWidthMode::Fixed);
+        assert_eq!(loaded.tab_fixed_width, 90.0);
+        assert!(!loaded.tab_multi_row);
+        assert!(!loaded.confirm_trash_delete);
     }
 
     #[test]

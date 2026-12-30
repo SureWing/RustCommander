@@ -145,6 +145,32 @@ impl Render for FileDragPayload {
     }
 }
 
+/// Payload carried when dragging a tab header to reorder tabs within the same pane.
+#[derive(Debug, Clone)]
+pub struct TabDragPayload {
+    pub pane: PaneId,
+    pub tab_id: TabId,
+    pub from_index: usize,
+    pub title: String,
+}
+
+impl Render for TabDragPayload {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(10.0))
+            .py(px(5.0))
+            .rounded(px(6.0))
+            .bg(rgb(0x1b2029))
+            .border_2()
+            .border_color(rgb(0x4c8dff))
+            .shadow_md()
+            .text_size(px(12.0))
+            .text_color(rgb(0xf0f4f8))
+            .whitespace_nowrap()
+            .child(SharedString::from(self.title.clone()))
+    }
+}
+
 /// Pointer tracking state for resolving left-drag files vs. marquee vs. right-drag menu.
 #[derive(Debug, Clone)]
 pub enum PointerGesture {

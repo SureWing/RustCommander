@@ -405,6 +405,20 @@ impl PaneTabManager {
         self.click_tab_header(next)
     }
 
+    /// Move the tab at `from` to index `to`, keeping the currently active tab selected.
+    pub fn move_tab(&mut self, from: usize, to: usize) -> bool {
+        if from >= self.tabs.len() || to >= self.tabs.len() || from == to {
+            return false;
+        }
+        let active_id = self.tabs[self.active_index].id;
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        if let Some(pos) = self.tabs.iter().position(|t| t.id == active_id) {
+            self.active_index = pos;
+        }
+        true
+    }
+
     pub fn can_go_back(&self) -> bool {
         self.active_tab().lock_mode != TabLockMode::Locked
             && !self.active_tab().back_stack.is_empty()
@@ -616,5 +630,37 @@ mod tests {
             .back_stack
             .push(VfsPath::Local("/x".into()));
         assert!(!mgr.can_go_back());
+    }
+
+    #[test]
+    fn move_tab_reorders_and_preserves_active_tab() {
+        let mut mgr = PaneTabManager::new(VfsPath::Local("/a".into()));
+        let id_a = mgr.tabs()[0].id;
+        let id_b = mgr.open_tab(VfsPath::Local("/b".into()), false);
+        let id_c = mgr.open_tab(VfsPath::Local("/c".into()), true);
+        assert_eq!(mgr.active_index(), 2);
+
+        // No-op & out-of-bounds
+        assert!(!mgr.move_tab(1, 1));
+        assert!(!mgr.move_tab(0, 5));
+        assert!(!mgr.move_tab(5, 0));
+
+        // Move active tab /c from 2 -> 0
+        assert!(mgr.move_tab(2, 0));
+        assert_eq!(
+            mgr.tabs().iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![id_c, id_a, id_b]
+        );
+        assert_eq!(mgr.active_index(), 0);
+        assert_eq!(mgr.active_tab().id, id_c);
+
+        // Move inactive tab /b from 2 -> 0 (shifts active /c from 0 -> 1)
+        assert!(mgr.move_tab(2, 0));
+        assert_eq!(
+            mgr.tabs().iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![id_b, id_c, id_a]
+        );
+        assert_eq!(mgr.active_index(), 1);
+        assert_eq!(mgr.active_tab().id, id_c);
     }
 }

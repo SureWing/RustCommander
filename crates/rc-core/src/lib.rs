@@ -11,14 +11,15 @@ pub mod watcher;
 
 pub use config::{
     atomic_write_toml, load_toml_or_default, AppConfig, ConfigError, ExtensionColumnMode,
-    HitTestMode, Locale, PortablePaths, SplitLayout, ThemeMode, WindowGeometry, WindowStartMode,
+    HitTestMode, Locale, PortablePaths, SplitLayout, TabWidthMode, ThemeMode, WindowGeometry,
+    WindowStartMode,
 };
 pub use hotlist::{HotlistConfig, HotlistItem};
 pub use i18n::{t, TextKey};
 pub use keymap::{Action, KeyStroke, KeymapConfig};
 pub use pane::{
-    generate_copy_name, resolve_drop_intent, DragButton, DragModifiers, DropIntent, DropTargetKind,
-    DualPaneModel, PaneId, PaneState,
+    collapse_breadcrumb_segments, generate_copy_name, resolve_drop_intent, DragButton,
+    DragModifiers, DropIntent, DropTargetKind, DualPaneModel, PaneId, PaneState,
 };
 pub use search::{
     hits_to_virtual_entries, rank_and_dedup_quick_jump_hits, BuiltinSearchEngine, QuickJumpEngine,

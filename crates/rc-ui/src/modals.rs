@@ -3,12 +3,13 @@ use gpui::{
     SharedString, Window,
 };
 use gpui_component::input::Input;
+use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_component::Icon;
 use gpui_kit_assets::IconName;
 use rc_core::{
     t, AppConfig, ConflictChoice, ConflictDecision, ExtensionColumnMode, HitTestMode, Locale,
     PaneId, QuickJumpEngine, QuickJumpScope, SortDirection, SortField, SplitLayout, TabCloseResult,
-    TabColor, TabLockMode, TextKey, ThemeMode, TransferKind, WindowStartMode,
+    TabColor, TabLockMode, TabWidthMode, TextKey, ThemeMode, TransferKind, WindowStartMode,
 };
 use rc_platform::{
     open_default, open_terminal_at, open_url, reveal_in_system_explorer, ClipboardOp,
@@ -21,6 +22,35 @@ use crate::workspace_view::{
     ctx_divider, ctx_menu_item, delete_shortcut, menu_item, primary_shortcut, ActiveModal,
     ContextMenuKind, QuickJumpAction, RustCommanderWorkspace,
 };
+
+fn permanent_delete_shortcut() -> SharedString {
+    #[cfg(target_os = "macos")]
+    {
+        SharedString::from("⇧⌘⌫")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        SharedString::from("Shift+Del")
+    }
+}
+
+fn modal_card_origin(
+    window: &Window,
+    card_w: f32,
+    est_h: f32,
+    saved_pos: Option<(f32, f32)>,
+) -> (f32, f32) {
+    let vp = window.viewport_size();
+    let max_x = (f32::from(vp.width) - card_w - 8.0).max(8.0);
+    let max_y = (f32::from(vp.height) - 100.0).max(8.0);
+    match saved_pos {
+        Some((x, y)) => (x.clamp(8.0, max_x), y.clamp(8.0, max_y)),
+        None => (
+            ((f32::from(vp.width) - card_w) * 0.5).clamp(8.0, max_x),
+            ((f32::from(vp.height) - est_h) * 0.5).clamp(8.0, max_y),
+        ),
+    }
+}
 
 fn pill_btn(
     id: SharedString,
@@ -49,6 +79,90 @@ fn pill_btn(
 }
 
 impl RustCommanderWorkspace {
+    #[allow(clippy::too_many_arguments)]
+    fn modal_drag_bar(
+        &self,
+        id: &'static str,
+        title: impl IntoElement,
+        card_w: f32,
+        card_x: f32,
+        card_y: f32,
+        is_qj: bool,
+        closable: bool,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let is_dragging = self.dragging_modal.is_some();
+        div()
+            .id(id)
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .px(px(14.0))
+            .py(px(8.0))
+            .bg(pal.bg_header)
+            .border_b_1()
+            .border_color(pal.border)
+            .when(is_dragging, |d| d.cursor_grabbing())
+            .when(!is_dragging, |d| d.cursor_grab())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, _w, cx| {
+                    if ev.click_count >= 2 {
+                        if is_qj {
+                            this.quick_jump_pos = None;
+                        } else {
+                            this.modal_pos = None;
+                        }
+                        this.dragging_modal = None;
+                    } else {
+                        this.dragging_modal = Some((
+                            f32::from(ev.position.x) - card_x,
+                            f32::from(ev.position.y) - card_y,
+                            card_w,
+                            is_qj,
+                        ));
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(title),
+            )
+            .when(closable, |d| {
+                d.child(
+                    div()
+                        .id(SharedString::from(format!("{id}-x")))
+                        .p(px(2.0))
+                        .rounded(px(4.0))
+                        .hover(|s| s.bg(pal.bg_button_hover))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, window, cx| {
+                                cx.stop_propagation();
+                                this.stop_search();
+                                this.close_modal(window, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            Icon::new(IconName::X)
+                                .size(px(14.0))
+                                .text_color(pal.text_secondary),
+                        ),
+                )
+            })
+    }
+
     pub(crate) fn render_modal(
         &mut self,
         window: &Window,
@@ -91,100 +205,119 @@ impl RustCommanderWorkspace {
                                 }),
                             )
                     };
+                let card_w = 520.0_f32;
+                let (card_x, card_y) = modal_card_origin(window, card_w, 210.0, self.modal_pos);
+                let drag_bar = self.modal_drag_bar(
+                    "cf-dragbar",
+                    div()
+                        .text_size(px(ui_fs + 2.0))
+                        .text_color(pal.text_primary)
+                        .child(t(locale, TextKey::ConflictTitle)),
+                    card_w,
+                    card_x,
+                    card_y,
+                    false,
+                    false,
+                    pal,
+                    cx,
+                );
                 Some(
                     div()
                         .absolute()
                         .inset_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
                         .bg(gpui::hsla(0.0, 0.0, 0.0, 0.5))
                         .child(
                             div()
-                                .w(px(520.0))
-                                .p(px(16.0))
+                                .absolute()
+                                .left(px(card_x))
+                                .top(px(card_y))
+                                .w(px(card_w))
                                 .rounded(px(8.0))
                                 .bg(pal.bg_panel)
                                 .border_1()
                                 .border_color(pal.border)
+                                .shadow_lg()
+                                .overflow_hidden()
                                 .flex()
                                 .flex_col()
-                                .gap(px(10.0))
+                                .child(drag_bar)
                                 .child(
                                     div()
-                                        .text_size(px(ui_fs + 2.0))
-                                        .text_color(pal.text_primary)
-                                        .child(t(locale, TextKey::ConflictTitle)),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(ui_fs))
-                                        .text_color(pal.text_secondary)
-                                        .child(SharedString::from(format!(
-                                            "{} ({}, {})\n-> {} ({}, {})",
-                                            info.source.display(),
-                                            format_size(info.src_size),
-                                            format_modified(info.src_modified),
-                                            info.destination.display(),
-                                            format_size(info.dst_size),
-                                            format_modified(info.dst_modified),
-                                        ))),
-                                )
-                                .child(
-                                    div()
-                                        .id("cf-all")
+                                        .p(px(14.0))
                                         .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .cursor_pointer()
-                                        .text_size(px(ui_fs))
-                                        .text_color(pal.text_primary)
-                                        .child(if apply_to_all { "[x]" } else { "[ ]" })
-                                        .child(t(locale, TextKey::ApplyToAll))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _ev, _w, cx| {
-                                                if let ActiveModal::Conflict {
-                                                    apply_to_all, ..
-                                                } = &mut this.modal
-                                                {
-                                                    *apply_to_all = !*apply_to_all;
-                                                }
-                                                cx.notify();
-                                            }),
+                                        .flex_col()
+                                        .gap(px(10.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(ui_fs))
+                                                .text_color(pal.text_secondary)
+                                                .child(SharedString::from(format!(
+                                                    "{} ({}, {})\n-> {} ({}, {})",
+                                                    info.source.display(),
+                                                    format_size(info.src_size),
+                                                    format_modified(info.src_modified),
+                                                    info.destination.display(),
+                                                    format_size(info.dst_size),
+                                                    format_modified(info.dst_modified),
+                                                ))),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("cf-all")
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .cursor_pointer()
+                                                .text_size(px(ui_fs))
+                                                .text_color(pal.text_primary)
+                                                .child(if apply_to_all { "[x]" } else { "[ ]" })
+                                                .child(t(locale, TextKey::ApplyToAll))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _ev, _w, cx| {
+                                                        if let ActiveModal::Conflict {
+                                                            apply_to_all,
+                                                            ..
+                                                        } = &mut this.modal
+                                                        {
+                                                            *apply_to_all = !*apply_to_all;
+                                                        }
+                                                        cx.notify();
+                                                    }),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .gap(px(6.0))
+                                                .child(make_btn(
+                                                    t(locale, TextKey::Overwrite),
+                                                    ConflictChoice::Overwrite,
+                                                    cx,
+                                                ))
+                                                .child(make_btn(
+                                                    t(locale, TextKey::Skip),
+                                                    ConflictChoice::Skip,
+                                                    cx,
+                                                ))
+                                                .child(make_btn(
+                                                    t(locale, TextKey::AutoRename),
+                                                    ConflictChoice::AutoRename,
+                                                    cx,
+                                                ))
+                                                .child(make_btn(
+                                                    t(locale, TextKey::OverwriteIfNewer),
+                                                    ConflictChoice::OverwriteIfNewer,
+                                                    cx,
+                                                ))
+                                                .child(make_btn(
+                                                    t(locale, TextKey::Cancel),
+                                                    ConflictChoice::Cancel,
+                                                    cx,
+                                                )),
                                         ),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .gap(px(6.0))
-                                        .child(make_btn(
-                                            t(locale, TextKey::Overwrite),
-                                            ConflictChoice::Overwrite,
-                                            cx,
-                                        ))
-                                        .child(make_btn(
-                                            t(locale, TextKey::Skip),
-                                            ConflictChoice::Skip,
-                                            cx,
-                                        ))
-                                        .child(make_btn(
-                                            t(locale, TextKey::AutoRename),
-                                            ConflictChoice::AutoRename,
-                                            cx,
-                                        ))
-                                        .child(make_btn(
-                                            t(locale, TextKey::OverwriteIfNewer),
-                                            ConflictChoice::OverwriteIfNewer,
-                                            cx,
-                                        ))
-                                        .child(make_btn(
-                                            t(locale, TextKey::Cancel),
-                                            ConflictChoice::Cancel,
-                                            cx,
-                                        )),
                                 ),
                         ),
                 )
@@ -199,13 +332,26 @@ impl RustCommanderWorkspace {
                     _ => TextKey::AddressBarTitle,
                 };
                 let input = self.modal_text_input.clone();
+                let card_w = 460.0_f32;
+                let (card_x, card_y) = modal_card_origin(window, card_w, 160.0, self.modal_pos);
+                let drag_bar = self.modal_drag_bar(
+                    "mdl-dragbar",
+                    div()
+                        .text_size(px(ui_fs + 1.0))
+                        .text_color(pal.text_primary)
+                        .child(t(locale, title_key)),
+                    card_w,
+                    card_x,
+                    card_y,
+                    false,
+                    true,
+                    pal,
+                    cx,
+                );
                 Some(
                     div()
                         .absolute()
                         .inset_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
                         .bg(gpui::hsla(0.0, 0.0, 0.0, 0.45))
                         .on_mouse_down(
                             MouseButton::Left,
@@ -216,52 +362,57 @@ impl RustCommanderWorkspace {
                         )
                         .child(
                             div()
-                                .w(px(460.0))
-                                .p(px(14.0))
+                                .absolute()
+                                .left(px(card_x))
+                                .top(px(card_y))
+                                .w(px(card_w))
                                 .rounded(px(8.0))
                                 .bg(pal.bg_panel)
                                 .border_1()
                                 .border_color(pal.border)
+                                .shadow_lg()
+                                .overflow_hidden()
                                 .flex()
                                 .flex_col()
-                                .gap(px(10.0))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                     cx.stop_propagation();
                                 })
+                                .child(drag_bar)
                                 .child(
                                     div()
-                                        .text_size(px(ui_fs + 1.0))
-                                        .text_color(pal.text_primary)
-                                        .child(t(locale, title_key)),
-                                )
-                                .child(Input::new(&input).cleanable(true))
-                                .child(
-                                    div()
+                                        .p(px(14.0))
                                         .flex()
-                                        .flex_row()
-                                        .gap(px(8.0))
-                                        .child(pill_btn(
-                                            "mdl-ok".into(),
-                                            t(locale, TextKey::Confirm),
-                                            true,
-                                            ui_fs,
-                                            pal,
-                                            cx.listener(|this, _ev, window, cx| {
-                                                this.submit_modal(window, cx);
-                                                cx.notify();
-                                            }),
-                                        ))
-                                        .child(pill_btn(
-                                            "mdl-cancel".into(),
-                                            t(locale, TextKey::Cancel),
-                                            false,
-                                            ui_fs,
-                                            pal,
-                                            cx.listener(|this, _ev, window, cx| {
-                                                this.close_modal(window, cx);
-                                                cx.notify();
-                                            }),
-                                        )),
+                                        .flex_col()
+                                        .gap(px(10.0))
+                                        .child(Input::new(&input).cleanable(true))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .gap(px(8.0))
+                                                .child(pill_btn(
+                                                    "mdl-ok".into(),
+                                                    t(locale, TextKey::Confirm),
+                                                    true,
+                                                    ui_fs,
+                                                    pal,
+                                                    cx.listener(|this, _ev, window, cx| {
+                                                        this.submit_modal(window, cx);
+                                                        cx.notify();
+                                                    }),
+                                                ))
+                                                .child(pill_btn(
+                                                    "mdl-cancel".into(),
+                                                    t(locale, TextKey::Cancel),
+                                                    false,
+                                                    ui_fs,
+                                                    pal,
+                                                    cx.listener(|this, _ev, window, cx| {
+                                                        this.close_modal(window, cx);
+                                                        cx.notify();
+                                                    }),
+                                                )),
+                                        ),
                                 ),
                         ),
                 )
@@ -276,13 +427,26 @@ impl RustCommanderWorkspace {
                     TabColor::Teal,
                 ];
                 let input = self.modal_text_input.clone();
+                let card_w = 410.0_f32;
+                let (card_x, card_y) = modal_card_origin(window, card_w, 200.0, self.modal_pos);
+                let drag_bar = self.modal_drag_bar(
+                    "ta-dragbar",
+                    div()
+                        .text_size(px(ui_fs + 1.0))
+                        .text_color(pal.text_primary)
+                        .child(t(locale, TextKey::TabAliasTitle)),
+                    card_w,
+                    card_x,
+                    card_y,
+                    false,
+                    true,
+                    pal,
+                    cx,
+                );
                 Some(
                     div()
                         .absolute()
                         .inset_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
                         .bg(gpui::hsla(0.0, 0.0, 0.0, 0.45))
                         .on_mouse_down(
                             MouseButton::Left,
@@ -293,117 +457,126 @@ impl RustCommanderWorkspace {
                         )
                         .child(
                             div()
-                                .w(px(410.0))
-                                .p(px(14.0))
+                                .absolute()
+                                .left(px(card_x))
+                                .top(px(card_y))
+                                .w(px(card_w))
                                 .rounded(px(8.0))
                                 .bg(pal.bg_panel)
                                 .border_1()
                                 .border_color(pal.border)
+                                .shadow_lg()
+                                .overflow_hidden()
                                 .flex()
                                 .flex_col()
-                                .gap(px(10.0))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                     cx.stop_propagation();
                                 })
+                                .child(drag_bar)
                                 .child(
                                     div()
-                                        .text_size(px(ui_fs + 1.0))
-                                        .text_color(pal.text_primary)
-                                        .child(t(locale, TextKey::TabAliasTitle)),
-                                )
-                                .child(Input::new(&input).cleanable(true))
-                                .child(
-                                    div()
+                                        .p(px(14.0))
                                         .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(8.0))
+                                        .flex_col()
+                                        .gap(px(10.0))
+                                        .child(Input::new(&input).cleanable(true))
                                         .child(
                                             div()
-                                                .id("tc-None")
-                                                .px(px(8.0))
-                                                .py(px(2.0))
-                                                .rounded(px(999.0))
-                                                .bg(pal.bg_button)
-                                                .border_2()
-                                                .border_color(if color == TabColor::None {
-                                                    pal.accent
-                                                } else {
-                                                    pal.border
-                                                })
-                                                .text_size(px((ui_fs - 1.0).max(10.0)))
-                                                .text_color(pal.text_primary)
-                                                .cursor_pointer()
-                                                .child(t(locale, TextKey::ColorNone))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _ev, _w, cx| {
-                                                        if let ActiveModal::TabAlias {
-                                                            color: cur,
-                                                            ..
-                                                        } = &mut this.modal
-                                                        {
-                                                            *cur = TabColor::None;
-                                                        }
-                                                        cx.notify();
-                                                    }),
-                                                ),
-                                        )
-                                        .children(colors.into_iter().map(|c| {
-                                            let is_sel = c == color;
-                                            let sw = tab_color_hsla(c).unwrap_or(pal.text_muted);
-                                            div()
-                                                .id(SharedString::from(format!("tc-{c:?}")))
-                                                .w(px(20.0))
-                                                .h(px(20.0))
-                                                .rounded_full()
-                                                .bg(sw)
-                                                .when(is_sel, |d| {
-                                                    d.border_2().border_color(pal.text_primary)
-                                                })
-                                                .cursor_pointer()
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _ev, _w, cx| {
-                                                        if let ActiveModal::TabAlias {
-                                                            color: cur,
-                                                            ..
-                                                        } = &mut this.modal
-                                                        {
-                                                            *cur = c;
-                                                        }
-                                                        cx.notify();
-                                                    }),
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .child(
+                                                    div()
+                                                        .id("tc-None")
+                                                        .px(px(8.0))
+                                                        .py(px(2.0))
+                                                        .rounded(px(999.0))
+                                                        .bg(pal.bg_button)
+                                                        .border_2()
+                                                        .border_color(if color == TabColor::None {
+                                                            pal.accent
+                                                        } else {
+                                                            pal.border
+                                                        })
+                                                        .text_size(px((ui_fs - 1.0).max(10.0)))
+                                                        .text_color(pal.text_primary)
+                                                        .cursor_pointer()
+                                                        .child(t(locale, TextKey::ColorNone))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(|this, _ev, _w, cx| {
+                                                                if let ActiveModal::TabAlias {
+                                                                    color: cur,
+                                                                    ..
+                                                                } = &mut this.modal
+                                                                {
+                                                                    *cur = TabColor::None;
+                                                                }
+                                                                cx.notify();
+                                                            }),
+                                                        ),
                                                 )
-                                        })),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .gap(px(8.0))
-                                        .child(pill_btn(
-                                            "ta-ok".into(),
-                                            t(locale, TextKey::Confirm),
-                                            true,
-                                            ui_fs,
-                                            pal,
-                                            cx.listener(|this, _ev, window, cx| {
-                                                this.submit_modal(window, cx);
-                                                cx.notify();
-                                            }),
-                                        ))
-                                        .child(pill_btn(
-                                            "ta-cancel".into(),
-                                            t(locale, TextKey::Cancel),
-                                            false,
-                                            ui_fs,
-                                            pal,
-                                            cx.listener(|this, _ev, window, cx| {
-                                                this.close_modal(window, cx);
-                                                cx.notify();
-                                            }),
-                                        )),
+                                                .children(colors.into_iter().map(|c| {
+                                                    let is_sel = c == color;
+                                                    let sw =
+                                                        tab_color_hsla(c).unwrap_or(pal.text_muted);
+                                                    div()
+                                                        .id(SharedString::from(format!("tc-{c:?}")))
+                                                        .w(px(20.0))
+                                                        .h(px(20.0))
+                                                        .rounded_full()
+                                                        .bg(sw)
+                                                        .when(is_sel, |d| {
+                                                            d.border_2()
+                                                                .border_color(pal.text_primary)
+                                                        })
+                                                        .cursor_pointer()
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(
+                                                                move |this, _ev, _w, cx| {
+                                                                    if let ActiveModal::TabAlias {
+                                                                        color: cur,
+                                                                        ..
+                                                                    } = &mut this.modal
+                                                                    {
+                                                                        *cur = c;
+                                                                    }
+                                                                    cx.notify();
+                                                                },
+                                                            ),
+                                                        )
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .gap(px(8.0))
+                                                .child(pill_btn(
+                                                    "ta-ok".into(),
+                                                    t(locale, TextKey::Confirm),
+                                                    true,
+                                                    ui_fs,
+                                                    pal,
+                                                    cx.listener(|this, _ev, window, cx| {
+                                                        this.submit_modal(window, cx);
+                                                        cx.notify();
+                                                    }),
+                                                ))
+                                                .child(pill_btn(
+                                                    "ta-cancel".into(),
+                                                    t(locale, TextKey::Cancel),
+                                                    false,
+                                                    ui_fs,
+                                                    pal,
+                                                    cx.listener(|this, _ev, window, cx| {
+                                                        this.close_modal(window, cx);
+                                                        cx.notify();
+                                                    }),
+                                                )),
+                                        ),
                                 ),
                         ),
                 )
@@ -970,6 +1143,153 @@ impl RustCommanderWorkspace {
                                         cx.notify();
                                     }),
                                 )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .w(px(130.0))
+                                        .text_size(px(ui_fs))
+                                        .text_color(pal.text_secondary)
+                                        .child(t(locale, TextKey::SettingsTabWidthMode)),
+                                )
+                                .child(pill_btn(
+                                    "st-tw-af".into(),
+                                    t(locale, TextKey::SettingsTabWidthAutoFill),
+                                    self.config.tab_width_mode == TabWidthMode::AutoFill,
+                                    ui_fs - 0.5,
+                                    pal,
+                                    cx.listener(|this, _ev, _w, cx| {
+                                        this.config.tab_width_mode = TabWidthMode::AutoFill;
+                                        this.persist_state();
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(pill_btn(
+                                    "st-tw-fx".into(),
+                                    t(locale, TextKey::SettingsTabWidthFixed),
+                                    self.config.tab_width_mode == TabWidthMode::Fixed,
+                                    ui_fs - 0.5,
+                                    pal,
+                                    cx.listener(|this, _ev, _w, cx| {
+                                        this.config.tab_width_mode = TabWidthMode::Fixed;
+                                        this.persist_state();
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(pill_btn(
+                                    "st-tw-cp".into(),
+                                    t(locale, TextKey::SettingsTabWidthCompact),
+                                    self.config.tab_width_mode == TabWidthMode::Compact,
+                                    ui_fs - 0.5,
+                                    pal,
+                                    cx.listener(|this, _ev, _w, cx| {
+                                        this.config.tab_width_mode = TabWidthMode::Compact;
+                                        this.persist_state();
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                        .when(self.config.tab_width_mode == TabWidthMode::Fixed, |d| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .w(px(130.0))
+                                            .text_size(px(ui_fs))
+                                            .text_color(pal.text_secondary)
+                                            .child(t(locale, TextKey::SettingsTabFixedWidth)),
+                                    )
+                                    .child(pill_btn(
+                                        "st-tfw-dec".into(),
+                                        "-",
+                                        false,
+                                        ui_fs,
+                                        pal,
+                                        cx.listener(|this, _ev, _w, cx| {
+                                            this.config.tab_fixed_width -= 20.0;
+                                            this.config.clamp_metrics();
+                                            this.persist_state();
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(
+                                        div()
+                                            .w(px(52.0))
+                                            .text_size(px(ui_fs))
+                                            .text_color(pal.text_primary)
+                                            .child(format!("{:.0}px", self.config.tab_fixed_width)),
+                                    )
+                                    .child(pill_btn(
+                                        "st-tfw-inc".into(),
+                                        "+",
+                                        false,
+                                        ui_fs,
+                                        pal,
+                                        cx.listener(|this, _ev, _w, cx| {
+                                            this.config.tab_fixed_width += 20.0;
+                                            this.config.clamp_metrics();
+                                            this.persist_state();
+                                            cx.notify();
+                                        }),
+                                    )),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .gap(px(8.0))
+                                .child(pill_btn(
+                                    "st-tmr".into(),
+                                    format!(
+                                        "{} {}",
+                                        if self.config.tab_multi_row {
+                                            "[x]"
+                                        } else {
+                                            "[ ]"
+                                        },
+                                        t(locale, TextKey::SettingsTabMultiRow)
+                                    ),
+                                    self.config.tab_multi_row,
+                                    ui_fs,
+                                    pal,
+                                    cx.listener(|this, _ev, _w, cx| {
+                                        this.config.tab_multi_row = !this.config.tab_multi_row;
+                                        this.persist_state();
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(pill_btn(
+                                    "st-ctd".into(),
+                                    format!(
+                                        "{} {}",
+                                        if self.config.confirm_trash_delete {
+                                            "[x]"
+                                        } else {
+                                            "[ ]"
+                                        },
+                                        t(locale, TextKey::SettingsConfirmTrashDelete)
+                                    ),
+                                    self.config.confirm_trash_delete,
+                                    ui_fs,
+                                    pal,
+                                    cx.listener(|this, _ev, _w, cx| {
+                                        this.config.confirm_trash_delete =
+                                            !this.config.confirm_trash_delete;
+                                        this.persist_state();
+                                        cx.notify();
+                                    }),
+                                )),
                         ),
                     _ => {
                         let tools = div().flex().flex_col().gap(px(10.0));
@@ -1003,13 +1323,38 @@ impl RustCommanderWorkspace {
                     }
                 };
 
+                let card_w = 640.0_f32;
+                let (card_x, card_y) = modal_card_origin(window, card_w, 520.0, self.modal_pos);
+                let drag_bar = self.modal_drag_bar(
+                    "st-dragbar",
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            Icon::new(IconName::Settings)
+                                .size(px(15.0))
+                                .text_color(pal.accent),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(ui_fs + 2.0))
+                                .text_color(pal.text_primary)
+                                .child(t(locale, TextKey::SettingsTitle)),
+                        ),
+                    card_w,
+                    card_x,
+                    card_y,
+                    false,
+                    true,
+                    pal,
+                    cx,
+                );
                 Some(
                     div()
                         .absolute()
                         .inset_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
                         .bg(gpui::hsla(0.0, 0.0, 0.0, 0.45))
                         .on_mouse_down(
                             MouseButton::Left,
@@ -1020,132 +1365,143 @@ impl RustCommanderWorkspace {
                         )
                         .child(
                             div()
-                                .w(px(620.0))
-                                .p(px(16.0))
+                                .absolute()
+                                .left(px(card_x))
+                                .top(px(card_y))
+                                .w(px(card_w))
                                 .rounded(px(8.0))
                                 .bg(pal.bg_panel)
                                 .border_1()
                                 .border_color(pal.border)
+                                .shadow_lg()
+                                .overflow_hidden()
                                 .flex()
                                 .flex_col()
-                                .gap(px(12.0))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                     cx.stop_propagation();
                                 })
+                                .child(drag_bar)
                                 .child(
                                     div()
-                                        .text_size(px(ui_fs + 3.0))
-                                        .text_color(pal.text_primary)
-                                        .child(t(locale, TextKey::SettingsTitle)),
-                                )
-                                .child(
-                                    div()
+                                        .p(px(16.0))
                                         .flex()
-                                        .flex_row()
-                                        .gap(px(6.0))
-                                        .border_b_1()
-                                        .border_color(pal.border)
-                                        .pb(px(8.0))
-                                        .child(pill_btn(
-                                            "st-tab-0".into(),
-                                            t(locale, TextKey::SettingsTabFonts),
-                                            active_tab == 0,
-                                            ui_fs,
-                                            pal,
-                                            cx.listener(|this, _ev, _w, cx| {
-                                                if let ActiveModal::Settings { active_tab } =
-                                                    &mut this.modal
-                                                {
-                                                    *active_tab = 0;
-                                                }
-                                                cx.notify();
-                                            }),
-                                        ))
-                                        .child(pill_btn(
-                                            "st-tab-1".into(),
-                                            t(locale, TextKey::SettingsTabBehavior),
-                                            active_tab == 1,
-                                            ui_fs,
-                                            pal,
-                                            cx.listener(|this, _ev, _w, cx| {
-                                                if let ActiveModal::Settings { active_tab } =
-                                                    &mut this.modal
-                                                {
-                                                    *active_tab = 1;
-                                                }
-                                                cx.notify();
-                                            }),
-                                        ))
-                                        .child(pill_btn(
-                                            "st-tab-2".into(),
-                                            t(locale, TextKey::SettingsTabTools),
-                                            active_tab == 2,
-                                            ui_fs,
-                                            pal,
-                                            cx.listener(|this, _ev, _w, cx| {
-                                                if let ActiveModal::Settings { active_tab } =
-                                                    &mut this.modal
-                                                {
-                                                    *active_tab = 2;
-                                                }
-                                                cx.notify();
-                                            }),
-                                        )),
-                                )
-                                .child(content)
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .justify_between()
-                                        .pt(px(8.0))
-                                        .border_t_1()
-                                        .border_color(pal.border)
-                                        .child(pill_btn(
-                                            "st-reset".into(),
-                                            t(locale, TextKey::SettingsResetDefaults),
-                                            false,
-                                            ui_fs,
-                                            pal,
-                                            cx.listener(|this, _ev, window, cx| {
-                                                this.config = AppConfig::default();
-                                                sync_component_theme(
-                                                    this.config.theme,
-                                                    Some(window),
-                                                    cx,
-                                                );
-                                                let uf = this.config.ui_font_family.clone();
-                                                let lf = this.config.list_font_family.clone();
-                                                this.settings_ui_font_input.update(cx, |s, cx| {
-                                                    s.set_value(uf, window, cx)
-                                                });
-                                                this.settings_list_font_input
-                                                    .update(cx, |s, cx| {
-                                                        s.set_value(lf, window, cx)
-                                                    });
-                                                this.settings_everything_input
-                                                    .update(cx, |s, cx| {
-                                                        s.set_value("", window, cx)
-                                                    });
-                                                this.settings_terminal_input.update(cx, |s, cx| {
-                                                    s.set_value("", window, cx)
-                                                });
-                                                this.persist_state();
-                                                cx.notify();
-                                            }),
-                                        ))
-                                        .child(pill_btn(
-                                            "st-close".into(),
-                                            t(locale, TextKey::SettingsSaveClose),
-                                            true,
-                                            ui_fs,
-                                            pal,
-                                            cx.listener(|this, _ev, window, cx| {
-                                                this.persist_state();
-                                                this.close_modal(window, cx);
-                                                cx.notify();
-                                            }),
-                                        )),
+                                        .flex_col()
+                                        .gap(px(12.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .gap(px(6.0))
+                                                .border_b_1()
+                                                .border_color(pal.border)
+                                                .pb(px(8.0))
+                                                .child(pill_btn(
+                                                    "st-tab-0".into(),
+                                                    t(locale, TextKey::SettingsTabFonts),
+                                                    active_tab == 0,
+                                                    ui_fs,
+                                                    pal,
+                                                    cx.listener(|this, _ev, _w, cx| {
+                                                        if let ActiveModal::Settings {
+                                                            active_tab,
+                                                        } = &mut this.modal
+                                                        {
+                                                            *active_tab = 0;
+                                                        }
+                                                        cx.notify();
+                                                    }),
+                                                ))
+                                                .child(pill_btn(
+                                                    "st-tab-1".into(),
+                                                    t(locale, TextKey::SettingsTabBehavior),
+                                                    active_tab == 1,
+                                                    ui_fs,
+                                                    pal,
+                                                    cx.listener(|this, _ev, _w, cx| {
+                                                        if let ActiveModal::Settings {
+                                                            active_tab,
+                                                        } = &mut this.modal
+                                                        {
+                                                            *active_tab = 1;
+                                                        }
+                                                        cx.notify();
+                                                    }),
+                                                ))
+                                                .child(pill_btn(
+                                                    "st-tab-2".into(),
+                                                    t(locale, TextKey::SettingsTabTools),
+                                                    active_tab == 2,
+                                                    ui_fs,
+                                                    pal,
+                                                    cx.listener(|this, _ev, _w, cx| {
+                                                        if let ActiveModal::Settings {
+                                                            active_tab,
+                                                        } = &mut this.modal
+                                                        {
+                                                            *active_tab = 2;
+                                                        }
+                                                        cx.notify();
+                                                    }),
+                                                )),
+                                        )
+                                        .child(content)
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .justify_between()
+                                                .pt(px(8.0))
+                                                .border_t_1()
+                                                .border_color(pal.border)
+                                                .child(pill_btn(
+                                                    "st-reset".into(),
+                                                    t(locale, TextKey::SettingsResetDefaults),
+                                                    false,
+                                                    ui_fs,
+                                                    pal,
+                                                    cx.listener(|this, _ev, window, cx| {
+                                                        this.config = AppConfig::default();
+                                                        sync_component_theme(
+                                                            this.config.theme,
+                                                            Some(window),
+                                                            cx,
+                                                        );
+                                                        let uf = this.config.ui_font_family.clone();
+                                                        let lf =
+                                                            this.config.list_font_family.clone();
+                                                        this.settings_ui_font_input
+                                                            .update(cx, |s, cx| {
+                                                                s.set_value(uf, window, cx)
+                                                            });
+                                                        this.settings_list_font_input
+                                                            .update(cx, |s, cx| {
+                                                                s.set_value(lf, window, cx)
+                                                            });
+                                                        this.settings_everything_input
+                                                            .update(cx, |s, cx| {
+                                                                s.set_value("", window, cx)
+                                                            });
+                                                        this.settings_terminal_input
+                                                            .update(cx, |s, cx| {
+                                                                s.set_value("", window, cx)
+                                                            });
+                                                        this.persist_state();
+                                                        cx.notify();
+                                                    }),
+                                                ))
+                                                .child(pill_btn(
+                                                    "st-close".into(),
+                                                    t(locale, TextKey::SettingsSaveClose),
+                                                    true,
+                                                    ui_fs,
+                                                    pal,
+                                                    cx.listener(|this, _ev, window, cx| {
+                                                        this.persist_state();
+                                                        this.close_modal(window, cx);
+                                                        cx.notify();
+                                                    }),
+                                                )),
+                                        ),
                                 ),
                         ),
                 )
@@ -1158,8 +1514,8 @@ impl RustCommanderWorkspace {
                 let vp = window.viewport_size();
                 let menu_w = 276.0_f32;
                 let est_h = match &kind {
-                    ContextMenuKind::Item { is_dir: true, .. } => 450.0_f32,
-                    ContextMenuKind::Item { is_dir: false, .. } => 390.0_f32,
+                    ContextMenuKind::Item { is_dir: true, .. } => 480.0_f32,
+                    ContextMenuKind::Item { is_dir: false, .. } => 420.0_f32,
                     ContextMenuKind::BlankArea => 340.0_f32,
                     ContextMenuKind::Tab { .. } => 290.0_f32,
                 };
@@ -1579,8 +1935,22 @@ impl RustCommanderWorkspace {
                                 ui_fs,
                                 pal,
                                 cx.listener(|this, _ev, window, cx| {
-                                    this.delete_selected(false);
                                     this.close_modal(window, cx);
+                                    this.delete_selected(false);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(ctx_menu_item(
+                                "ctx-pdel",
+                                Some(IconName::TriangleAlert),
+                                t(locale, TextKey::CtxPermanentDelete),
+                                Some(permanent_delete_shortcut()),
+                                false,
+                                ui_fs,
+                                pal,
+                                cx.listener(|this, _ev, window, cx| {
+                                    this.close_modal(window, cx);
+                                    this.delete_selected(true);
                                     cx.notify();
                                 }),
                             ))
@@ -1980,130 +2350,175 @@ impl RustCommanderWorkspace {
                         ),
                 )
             }
-            ActiveModal::Hotlist => Some(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(gpui::hsla(0.0, 0.0, 0.0, 0.35))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _ev, window, cx| {
-                            this.close_modal(window, cx);
-                            cx.notify();
-                        }),
-                    )
-                    .child(
-                        div()
-                            .w(px(460.0))
-                            .p(px(14.0))
-                            .rounded(px(8.0))
-                            .bg(pal.bg_panel)
-                            .border_1()
-                            .border_color(pal.border)
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.0))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .child(
-                                div()
-                                    .text_size(px(ui_fs + 2.0))
-                                    .text_color(pal.text_primary)
-                                    .child(t(locale, TextKey::BtnHotlist)),
-                            )
-                            .children(self.hotlist.items.iter().enumerate().map(|(i, item)| {
-                                let p = item.path.clone();
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!("hl-{i}")))
-                                            .flex_1()
-                                            .px(px(8.0))
-                                            .py(px(4.0))
-                                            .rounded(px(4.0))
-                                            .hover(|s| s.bg(pal.bg_row_hover))
-                                            .cursor_pointer()
-                                            .text_size(px(ui_fs))
-                                            .text_color(pal.text_primary)
-                                            .overflow_hidden()
-                                            .child(SharedString::from(format!(
-                                                "{}  —  {}",
-                                                item.title,
-                                                p.display()
-                                            )))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _ev, window, cx| {
-                                                    this.navigate_pane(
-                                                        this.model.active,
-                                                        VfsPath::Local(p.clone()),
-                                                    );
-                                                    this.close_modal(window, cx);
-                                                    cx.notify();
-                                                }),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!("hl-del-{i}")))
-                                            .p(px(4.0))
-                                            .rounded(px(4.0))
-                                            .hover(|s| s.bg(pal.bg_row_hover))
-                                            .cursor_pointer()
-                                            .child(
-                                                Icon::new(IconName::Trash)
-                                                    .size(px((ui_fs).max(12.0)))
-                                                    .text_color(pal.text_muted),
-                                            )
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _ev, _w, cx| {
-                                                    this.hotlist.remove(i);
+            ActiveModal::Hotlist => {
+                let card_w = 460.0_f32;
+                let (card_x, card_y) = modal_card_origin(window, card_w, 340.0, self.modal_pos);
+                let drag_bar = self.modal_drag_bar(
+                    "hl-dragbar",
+                    div()
+                        .text_size(px(ui_fs + 2.0))
+                        .text_color(pal.text_primary)
+                        .child(t(locale, TextKey::BtnHotlist)),
+                    card_w,
+                    card_x,
+                    card_y,
+                    false,
+                    true,
+                    pal,
+                    cx,
+                );
+                Some(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(gpui::hsla(0.0, 0.0, 0.0, 0.35))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, window, cx| {
+                                this.close_modal(window, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(card_x))
+                                .top(px(card_y))
+                                .w(px(card_w))
+                                .rounded(px(8.0))
+                                .bg(pal.bg_panel)
+                                .border_1()
+                                .border_color(pal.border)
+                                .shadow_lg()
+                                .overflow_hidden()
+                                .flex()
+                                .flex_col()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(drag_bar)
+                                .child(
+                                    div()
+                                        .p(px(14.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(6.0))
+                                        .children(self.hotlist.items.iter().enumerate().map(
+                                            |(i, item)| {
+                                                let p = item.path.clone();
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .child(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "hl-{i}"
+                                                            )))
+                                                            .flex_1()
+                                                            .min_w(px(0.0))
+                                                            .px(px(8.0))
+                                                            .py(px(4.0))
+                                                            .rounded(px(4.0))
+                                                            .hover(|s| s.bg(pal.bg_row_hover))
+                                                            .cursor_pointer()
+                                                            .text_size(px(ui_fs))
+                                                            .text_color(pal.text_primary)
+                                                            .overflow_hidden()
+                                                            .whitespace_nowrap()
+                                                            .text_ellipsis()
+                                                            .child(SharedString::from(format!(
+                                                                "{}  —  {}",
+                                                                item.title,
+                                                                p.display()
+                                                            )))
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(
+                                                                    move |this, _ev, window, cx| {
+                                                                        this.navigate_pane(
+                                                                            this.model.active,
+                                                                            VfsPath::Local(
+                                                                                p.clone(),
+                                                                            ),
+                                                                        );
+                                                                        this.close_modal(
+                                                                            window, cx,
+                                                                        );
+                                                                        cx.notify();
+                                                                    },
+                                                                ),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "hl-del-{i}"
+                                                            )))
+                                                            .flex_shrink_0()
+                                                            .p(px(4.0))
+                                                            .rounded(px(4.0))
+                                                            .hover(|s| s.bg(pal.bg_row_hover))
+                                                            .cursor_pointer()
+                                                            .child(
+                                                                Icon::new(IconName::Trash)
+                                                                    .size(px((ui_fs).max(12.0)))
+                                                                    .text_color(pal.text_muted),
+                                                            )
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(
+                                                                    move |this, _ev, _w, cx| {
+                                                                        this.hotlist.remove(i);
+                                                                        this.persist_state();
+                                                                        cx.notify();
+                                                                    },
+                                                                ),
+                                                            ),
+                                                    )
+                                            },
+                                        ))
+                                        .child(menu_item(
+                                            "hl-add",
+                                            t(locale, TextKey::HotlistAddCurrent),
+                                            ui_fs,
+                                            pal,
+                                            cx.listener(move |this, _ev, _w, cx| {
+                                                if let Some(p) = this
+                                                    .model
+                                                    .active_pane()
+                                                    .current_path()
+                                                    .as_local()
+                                                {
+                                                    let title = this
+                                                        .model
+                                                        .active_pane()
+                                                        .current_path()
+                                                        .display_name();
+                                                    this.hotlist.add(title, p.to_path_buf());
+                                                    this.status_note =
+                                                        t(locale, TextKey::StatusHotlistAdded)
+                                                            .into();
                                                     this.persist_state();
-                                                    cx.notify();
-                                                }),
-                                            ),
-                                    )
-                            }))
-                            .child(menu_item(
-                                "hl-add",
-                                t(locale, TextKey::HotlistAddCurrent),
-                                ui_fs,
-                                pal,
-                                cx.listener(move |this, _ev, _w, cx| {
-                                    if let Some(p) =
-                                        this.model.active_pane().current_path().as_local()
-                                    {
-                                        let title =
-                                            this.model.active_pane().current_path().display_name();
-                                        this.hotlist.add(title, p.to_path_buf());
-                                        this.status_note =
-                                            t(locale, TextKey::StatusHotlistAdded).into();
-                                        this.persist_state();
-                                    }
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(menu_item(
-                                "hl-close",
-                                t(locale, TextKey::Cancel),
-                                ui_fs,
-                                pal,
-                                cx.listener(|this, _ev, window, cx| {
-                                    this.close_modal(window, cx);
-                                    cx.notify();
-                                }),
-                            )),
-                    ),
-            ),
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(menu_item(
+                                            "hl-close",
+                                            t(locale, TextKey::Cancel),
+                                            ui_fs,
+                                            pal,
+                                            cx.listener(|this, _ev, window, cx| {
+                                                this.close_modal(window, cx);
+                                                cx.notify();
+                                            }),
+                                        )),
+                                ),
+                        ),
+                )
+            }
             ActiveModal::Search {
                 hits,
                 searching,
@@ -2151,6 +2566,7 @@ impl RustCommanderWorkspace {
                 };
 
                 let hit_count = hits.len();
+                let srch_scroll = self.search_scroll.clone();
                 let entity = cx.entity().clone();
                 let hit_list = uniform_list("srch-hits", hit_count, move |range, _window, _cx| {
                     range
@@ -2179,8 +2595,10 @@ impl RustCommanderWorkspace {
                                 .flex_col()
                                 .w_full()
                                 .h(px(40.0))
-                                .px(px(8.0))
+                                .pl(px(8.0))
+                                .pr(px(14.0))
                                 .py(px(3.0))
+                                .overflow_hidden()
                                 .bg(if i % 2 == 1 {
                                     pal.bg_row_alt
                                 } else {
@@ -2219,311 +2637,375 @@ impl RustCommanderWorkspace {
                                         .flex()
                                         .flex_row()
                                         .items_center()
+                                        .min_w(px(0.0))
                                         .gap(px(6.0))
                                         .text_size(px(list_fs - 0.5))
                                         .text_color(pal.text_primary)
-                                        .child(Icon::new(ic).size(px(14.0)).text_color(ic_color))
-                                        .child(SharedString::from(hit.entry.name.clone())),
+                                        .child(
+                                            Icon::new(ic)
+                                                .flex_shrink_0()
+                                                .size(px(14.0))
+                                                .text_color(ic_color),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w(px(0.0))
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .child(SharedString::from(hit.entry.name.clone())),
+                                        ),
                                 )
                                 .child(
                                     div()
+                                        .min_w(px(0.0))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
                                         .text_size(px((ui_fs - 1.5).max(10.0)))
                                         .text_color(pal.text_muted)
-                                        .overflow_hidden()
                                         .child(SharedString::from(subtitle)),
                                 )
                                 .into_any_element()
                         })
                         .collect()
                 })
+                .track_scroll(&srch_scroll)
                 .flex_1()
-                .w_full();
+                .w_full()
+                .h_full();
+
+                let card_w =
+                    720.0_f32.min((f32::from(window.viewport_size().width) - 24.0).max(320.0));
+                let card_h = 580.0_f32;
+                let (card_x, card_y) = modal_card_origin(window, card_w, card_h, self.modal_pos);
+                let drag_bar = self.modal_drag_bar(
+                    "srch-dragbar",
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .text_size(px(ui_fs + 2.0))
+                                .text_color(pal.text_primary)
+                                .child(t(locale, TextKey::SearchTitle)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(ui_fs - 1.0))
+                                .text_color(pal.text_muted)
+                                .child(SharedString::from(format!(
+                                    "{engine_badge}  |  {matched} / {scanned}{}",
+                                    if searching { " ..." } else { "" }
+                                ))),
+                        ),
+                    card_w,
+                    card_x,
+                    card_y,
+                    false,
+                    true,
+                    pal,
+                    cx,
+                );
 
                 Some(
                     div()
                         .absolute()
                         .inset_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
                         .bg(gpui::hsla(0.0, 0.0, 0.0, 0.45))
                         .child(
                             div()
-                                .w(px(720.0))
-                                .h(px(580.0))
-                                .p(px(16.0))
+                                .absolute()
+                                .left(px(card_x))
+                                .top(px(card_y))
+                                .w(px(card_w))
+                                .h(px(card_h))
                                 .rounded(px(8.0))
                                 .bg(pal.bg_panel)
                                 .border_1()
                                 .border_color(pal.border)
+                                .shadow_lg()
+                                .overflow_hidden()
                                 .flex()
                                 .flex_col()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .justify_between()
-                                        .items_center()
-                                        .child(
-                                            div()
-                                                .text_size(px(ui_fs + 3.0))
-                                                .text_color(pal.text_primary)
-                                                .child(t(locale, TextKey::SearchTitle)),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(ui_fs - 1.0))
-                                                .text_color(pal.text_muted)
-                                                .child(SharedString::from(format!(
-                                                    "{engine_badge}  |  {matched} / {scanned}{}",
-                                                    if searching { " ..." } else { "" }
-                                                ))),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(ui_fs - 1.0))
-                                        .text_color(pal.text_secondary)
-                                        .child(t(locale, TextKey::SearchHint)),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(
-                                            div()
-                                                .w(px(88.0))
-                                                .text_size(px(ui_fs))
-                                                .text_color(pal.text_secondary)
-                                                .child(t(locale, TextKey::SearchScopeLabel)),
-                                        )
-                                        .child(div().flex_1().child(Input::new(&root_in)))
-                                        .child(pill_btn(
-                                            "srch-cur".into(),
-                                            t(locale, TextKey::SearchScopeCurrent),
-                                            false,
-                                            ui_fs - 0.5,
-                                            pal,
-                                            cx.listener(move |this, _ev, window, cx| {
-                                                let s = cur_dir_str.clone();
-                                                this.search_root_input.update(cx, |st, cx| {
-                                                    st.set_value(s, window, cx)
-                                                });
-                                                cx.notify();
-                                            }),
-                                        ))
-                                        .child(pill_btn(
-                                            "srch-drv".into(),
-                                            scope2_label,
-                                            false,
-                                            ui_fs - 0.5,
-                                            pal,
-                                            cx.listener(move |this, _ev, window, cx| {
-                                                let s = scope2_str.clone();
-                                                this.search_root_input.update(cx, |st, cx| {
-                                                    st.set_value(s, window, cx)
-                                                });
-                                                cx.notify();
-                                            }),
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(
-                                            div()
-                                                .w(px(88.0))
-                                                .text_size(px(ui_fs))
-                                                .text_color(pal.text_secondary)
-                                                .child(t(locale, TextKey::NameLabel)),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .child(Input::new(&name_in).cleanable(true)),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(
-                                            div()
-                                                .w(px(88.0))
-                                                .text_size(px(ui_fs))
-                                                .text_color(pal.text_secondary)
-                                                .child(t(locale, TextKey::ContentLabel)),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .child(Input::new(&content_in).cleanable(true)),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(8.0))
-                                        .child(pill_btn(
-                                            "srch-opt-cs".into(),
-                                            format!(
-                                                "{} {}",
-                                                if case_sensitive { "[x]" } else { "[ ]" },
-                                                t(locale, TextKey::SearchCaseSensitive)
-                                            ),
-                                            case_sensitive,
-                                            ui_fs - 0.5,
-                                            pal,
-                                            cx.listener(|this, _ev, _w, cx| {
-                                                if let ActiveModal::Search {
-                                                    case_sensitive, ..
-                                                } = &mut this.modal
-                                                {
-                                                    *case_sensitive = !*case_sensitive;
-                                                }
-                                                cx.notify();
-                                            }),
-                                        ))
-                                        .child(pill_btn(
-                                            "srch-opt-rx".into(),
-                                            format!(
-                                                "{} {}",
-                                                if use_regex { "[x]" } else { "[ ]" },
-                                                t(locale, TextKey::SearchRegex)
-                                            ),
-                                            use_regex,
-                                            ui_fs - 0.5,
-                                            pal,
-                                            cx.listener(|this, _ev, _w, cx| {
-                                                if let ActiveModal::Search { use_regex, .. } =
-                                                    &mut this.modal
-                                                {
-                                                    *use_regex = !*use_regex;
-                                                }
-                                                cx.notify();
-                                            }),
-                                        ))
-                                        .child(pill_btn(
-                                            "srch-opt-sub".into(),
-                                            format!(
-                                                "{} {}",
-                                                if include_subdirs { "[x]" } else { "[ ]" },
-                                                t(locale, TextKey::SearchIncludeSubdirs)
-                                            ),
-                                            include_subdirs,
-                                            ui_fs - 0.5,
-                                            pal,
-                                            cx.listener(|this, _ev, _w, cx| {
-                                                if let ActiveModal::Search {
-                                                    include_subdirs, ..
-                                                } = &mut this.modal
-                                                {
-                                                    *include_subdirs = !*include_subdirs;
-                                                }
-                                                cx.notify();
-                                            }),
-                                        )),
-                                )
-                                .when_some(error, |d, err| {
-                                    d.child(
-                                        div()
-                                            .px(px(8.0))
-                                            .py(px(3.0))
-                                            .rounded(px(4.0))
-                                            .bg(pal.danger)
-                                            .text_size(px(ui_fs - 1.0))
-                                            .text_color(pal.text_primary)
-                                            .child(SharedString::from(err)),
-                                    )
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
                                 })
+                                .child(drag_bar)
                                 .child(
                                     div()
                                         .flex()
                                         .flex_col()
                                         .flex_1()
-                                        .w_full()
-                                        .rounded(px(4.0))
-                                        .border_1()
-                                        .border_color(pal.border)
-                                        .overflow_hidden()
-                                        .when(hit_count == 0, |d| {
-                                            d.items_center().justify_center().child(
-                                                div()
-                                                    .text_size(px(ui_fs))
-                                                    .text_color(pal.text_muted)
-                                                    .child(t(locale, TextKey::SearchEmptyHint)),
-                                            )
-                                        })
-                                        .when(hit_count > 0, |d| d.child(hit_list)),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .justify_between()
+                                        .min_h(px(0.0))
+                                        .p(px(14.0))
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(ui_fs - 1.0))
+                                                .text_color(pal.text_secondary)
+                                                .child(t(locale, TextKey::SearchHint)),
+                                        )
                                         .child(
                                             div()
                                                 .flex()
                                                 .flex_row()
+                                                .items_center()
                                                 .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .w(px(88.0))
+                                                        .text_size(px(ui_fs))
+                                                        .text_color(pal.text_secondary)
+                                                        .child(t(
+                                                            locale,
+                                                            TextKey::SearchScopeLabel,
+                                                        )),
+                                                )
+                                                .child(div().flex_1().child(Input::new(&root_in)))
                                                 .child(pill_btn(
-                                                    "srch-run".into(),
-                                                    t(locale, TextKey::SearchStart),
-                                                    true,
-                                                    ui_fs,
+                                                    "srch-cur".into(),
+                                                    t(locale, TextKey::SearchScopeCurrent),
+                                                    false,
+                                                    ui_fs - 0.5,
                                                     pal,
-                                                    cx.listener(|this, _ev, _w, cx| {
-                                                        this.start_search_from_inputs(cx);
+                                                    cx.listener(move |this, _ev, window, cx| {
+                                                        let s = cur_dir_str.clone();
+                                                        this.search_root_input
+                                                            .update(cx, |st, cx| {
+                                                                st.set_value(s, window, cx)
+                                                            });
                                                         cx.notify();
                                                     }),
                                                 ))
-                                                .when(searching, |d| {
-                                                    d.child(pill_btn(
-                                                        "srch-stop".into(),
-                                                        t(locale, TextKey::SearchStop),
-                                                        false,
-                                                        ui_fs,
-                                                        pal,
-                                                        cx.listener(|this, _ev, _w, cx| {
-                                                            this.stop_search();
-                                                            cx.notify();
-                                                        }),
-                                                    ))
-                                                })
                                                 .child(pill_btn(
-                                                    "srch-feed".into(),
-                                                    t(locale, TextKey::FeedToListbox),
+                                                    "srch-drv".into(),
+                                                    scope2_label,
                                                     false,
-                                                    ui_fs,
+                                                    ui_fs - 0.5,
                                                     pal,
-                                                    cx.listener(|this, _ev, window, cx| {
-                                                        this.feed_search_to_panel(window, cx);
+                                                    cx.listener(move |this, _ev, window, cx| {
+                                                        let s = scope2_str.clone();
+                                                        this.search_root_input
+                                                            .update(cx, |st, cx| {
+                                                                st.set_value(s, window, cx)
+                                                            });
                                                         cx.notify();
                                                     }),
                                                 )),
                                         )
-                                        .child(pill_btn(
-                                            "srch-close".into(),
-                                            t(locale, TextKey::Cancel),
-                                            false,
-                                            ui_fs,
-                                            pal,
-                                            cx.listener(|this, _ev, window, cx| {
-                                                this.stop_search();
-                                                this.close_modal(window, cx);
-                                                cx.notify();
-                                            }),
-                                        )),
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .w(px(88.0))
+                                                        .text_size(px(ui_fs))
+                                                        .text_color(pal.text_secondary)
+                                                        .child(t(locale, TextKey::NameLabel)),
+                                                )
+                                                .child(
+                                                    div().flex_1().child(
+                                                        Input::new(&name_in).cleanable(true),
+                                                    ),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .w(px(88.0))
+                                                        .text_size(px(ui_fs))
+                                                        .text_color(pal.text_secondary)
+                                                        .child(t(locale, TextKey::ContentLabel)),
+                                                )
+                                                .child(div().flex_1().child(
+                                                    Input::new(&content_in).cleanable(true),
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .child(pill_btn(
+                                                    "srch-opt-cs".into(),
+                                                    format!(
+                                                        "{} {}",
+                                                        if case_sensitive { "[x]" } else { "[ ]" },
+                                                        t(locale, TextKey::SearchCaseSensitive)
+                                                    ),
+                                                    case_sensitive,
+                                                    ui_fs - 0.5,
+                                                    pal,
+                                                    cx.listener(|this, _ev, _w, cx| {
+                                                        if let ActiveModal::Search {
+                                                            case_sensitive,
+                                                            ..
+                                                        } = &mut this.modal
+                                                        {
+                                                            *case_sensitive = !*case_sensitive;
+                                                        }
+                                                        cx.notify();
+                                                    }),
+                                                ))
+                                                .child(pill_btn(
+                                                    "srch-opt-rx".into(),
+                                                    format!(
+                                                        "{} {}",
+                                                        if use_regex { "[x]" } else { "[ ]" },
+                                                        t(locale, TextKey::SearchRegex)
+                                                    ),
+                                                    use_regex,
+                                                    ui_fs - 0.5,
+                                                    pal,
+                                                    cx.listener(|this, _ev, _w, cx| {
+                                                        if let ActiveModal::Search {
+                                                            use_regex,
+                                                            ..
+                                                        } = &mut this.modal
+                                                        {
+                                                            *use_regex = !*use_regex;
+                                                        }
+                                                        cx.notify();
+                                                    }),
+                                                ))
+                                                .child(pill_btn(
+                                                    "srch-opt-sub".into(),
+                                                    format!(
+                                                        "{} {}",
+                                                        if include_subdirs { "[x]" } else { "[ ]" },
+                                                        t(locale, TextKey::SearchIncludeSubdirs)
+                                                    ),
+                                                    include_subdirs,
+                                                    ui_fs - 0.5,
+                                                    pal,
+                                                    cx.listener(|this, _ev, _w, cx| {
+                                                        if let ActiveModal::Search {
+                                                            include_subdirs,
+                                                            ..
+                                                        } = &mut this.modal
+                                                        {
+                                                            *include_subdirs = !*include_subdirs;
+                                                        }
+                                                        cx.notify();
+                                                    }),
+                                                )),
+                                        )
+                                        .when_some(error, |d, err| {
+                                            d.child(
+                                                div()
+                                                    .px(px(8.0))
+                                                    .py(px(3.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(pal.danger)
+                                                    .text_size(px(ui_fs - 1.0))
+                                                    .text_color(pal.text_primary)
+                                                    .child(SharedString::from(err)),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .relative()
+                                                .flex()
+                                                .flex_col()
+                                                .flex_1()
+                                                .min_h(px(0.0))
+                                                .w_full()
+                                                .rounded(px(4.0))
+                                                .border_1()
+                                                .border_color(pal.border)
+                                                .overflow_hidden()
+                                                .when(hit_count == 0, |d| {
+                                                    d.items_center().justify_center().child(
+                                                        div()
+                                                            .text_size(px(ui_fs))
+                                                            .text_color(pal.text_muted)
+                                                            .child(t(
+                                                                locale,
+                                                                TextKey::SearchEmptyHint,
+                                                            )),
+                                                    )
+                                                })
+                                                .when(hit_count > 0, |d| {
+                                                    d.child(hit_list).child(
+                                                        Scrollbar::vertical(&srch_scroll)
+                                                            .id("srch-vscroll")
+                                                            .mode(ScrollbarMode::Always),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .gap(px(6.0))
+                                                        .child(pill_btn(
+                                                            "srch-run".into(),
+                                                            t(locale, TextKey::SearchStart),
+                                                            true,
+                                                            ui_fs,
+                                                            pal,
+                                                            cx.listener(|this, _ev, _w, cx| {
+                                                                this.start_search_from_inputs(cx);
+                                                                cx.notify();
+                                                            }),
+                                                        ))
+                                                        .when(searching, |d| {
+                                                            d.child(pill_btn(
+                                                                "srch-stop".into(),
+                                                                t(locale, TextKey::SearchStop),
+                                                                false,
+                                                                ui_fs,
+                                                                pal,
+                                                                cx.listener(|this, _ev, _w, cx| {
+                                                                    this.stop_search();
+                                                                    cx.notify();
+                                                                }),
+                                                            ))
+                                                        })
+                                                        .child(pill_btn(
+                                                            "srch-feed".into(),
+                                                            t(locale, TextKey::FeedToListbox),
+                                                            false,
+                                                            ui_fs,
+                                                            pal,
+                                                            cx.listener(|this, _ev, window, cx| {
+                                                                this.feed_search_to_panel(
+                                                                    window, cx,
+                                                                );
+                                                                cx.notify();
+                                                            }),
+                                                        )),
+                                                )
+                                                .child(pill_btn(
+                                                    "srch-close".into(),
+                                                    t(locale, TextKey::Cancel),
+                                                    false,
+                                                    ui_fs,
+                                                    pal,
+                                                    cx.listener(|this, _ev, window, cx| {
+                                                        this.stop_search();
+                                                        this.close_modal(window, cx);
+                                                        cx.notify();
+                                                    }),
+                                                )),
+                                        ),
                                 ),
                         ),
                 )
@@ -2678,7 +3160,13 @@ impl RustCommanderWorkspace {
                                     } else {
                                         gpui::rgba(0x00000000).into()
                                     })
-                                    .hover(|s| s.bg(pal.bg_row_hover))
+                                    .hover(move |s| {
+                                        s.bg(if is_sel {
+                                            pal.bg_row_selected_hover
+                                        } else {
+                                            pal.bg_row_hover
+                                        })
+                                    })
                                     .cursor_pointer()
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -2711,23 +3199,36 @@ impl RustCommanderWorkspace {
                                             cx.notify();
                                         }),
                                     )
-                                    .child(
-                                        Icon::new(IconName::Star)
-                                            .size(px(14.0))
-                                            .text_color(pal.warning),
-                                    )
+                                    .child(Icon::new(IconName::Star).size(px(14.0)).text_color(
+                                        if is_sel {
+                                            pal.folder_icon_on_selected
+                                        } else {
+                                            pal.warning
+                                        },
+                                    ))
                                     .child(
                                         div()
                                             .text_size(px(list_fs - 0.5))
-                                            .text_color(pal.text_primary)
+                                            .text_color(if is_sel {
+                                                pal.text_on_selected
+                                            } else {
+                                                pal.text_primary
+                                            })
                                             .child(SharedString::from(title.clone())),
                                     )
                                     .child(
                                         div()
                                             .flex_1()
+                                            .min_w(px(0.0))
                                             .text_size(px((ui_fs - 1.5).max(10.0)))
-                                            .text_color(pal.text_muted)
+                                            .text_color(if is_sel {
+                                                pal.text_on_selected_muted
+                                            } else {
+                                                pal.text_muted
+                                            })
                                             .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
                                             .child(SharedString::from(p_sub)),
                                     )
                                     .child(
@@ -2789,7 +3290,13 @@ impl RustCommanderWorkspace {
                                     } else {
                                         gpui::rgba(0x00000000).into()
                                     })
-                                    .hover(|s| s.bg(pal.bg_row_hover))
+                                    .hover(move |s| {
+                                        s.bg(if is_sel {
+                                            pal.bg_row_selected_hover
+                                        } else {
+                                            pal.bg_row_hover
+                                        })
+                                    })
                                     .cursor_pointer()
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -2802,15 +3309,21 @@ impl RustCommanderWorkspace {
                                             cx.notify();
                                         }),
                                     )
-                                    .child(
-                                        Icon::new(IconName::Clock)
-                                            .size(px(13.0))
-                                            .text_color(pal.text_muted),
-                                    )
+                                    .child(Icon::new(IconName::Clock).size(px(13.0)).text_color(
+                                        if is_sel {
+                                            pal.text_on_selected_muted
+                                        } else {
+                                            pal.text_muted
+                                        },
+                                    ))
                                     .child(
                                         div()
                                             .text_size(px(list_fs - 0.5))
-                                            .text_color(pal.text_primary)
+                                            .text_color(if is_sel {
+                                                pal.text_on_selected
+                                            } else {
+                                                pal.text_primary
+                                            })
                                             .child(SharedString::from(rq.clone())),
                                     ),
                             );
@@ -2872,7 +3385,8 @@ impl RustCommanderWorkspace {
                                     .items_center()
                                     .w_full()
                                     .h(px(44.0))
-                                    .px(px(10.0))
+                                    .pl(px(10.0))
+                                    .pr(px(16.0))
                                     .gap(px(8.0))
                                     .bg(if is_sel {
                                         pal.bg_row_selected
@@ -2881,7 +3395,13 @@ impl RustCommanderWorkspace {
                                     } else {
                                         pal.bg_panel
                                     })
-                                    .hover(|s| s.bg(pal.bg_row_hover))
+                                    .hover(move |s| {
+                                        s.bg(if is_sel {
+                                            pal.bg_row_selected_hover
+                                        } else {
+                                            pal.bg_row_hover
+                                        })
+                                    })
                                     .cursor_pointer()
                                     .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
                                         let p = p_open.clone();
@@ -2924,25 +3444,43 @@ impl RustCommanderWorkspace {
                                         });
                                         cx.stop_propagation();
                                     })
-                                    .child(
-                                        Icon::new(icon_name).size(px(16.0)).text_color(icon_color),
-                                    )
+                                    .child(Icon::new(icon_name).size(px(16.0)).text_color(
+                                        if is_sel {
+                                            if is_dir {
+                                                pal.folder_icon_on_selected
+                                            } else {
+                                                pal.text_on_selected
+                                            }
+                                        } else {
+                                            icon_color
+                                        },
+                                    ))
                                     .child(
                                         div()
                                             .flex()
                                             .flex_col()
                                             .flex_1()
+                                            .min_w(px(0.0))
                                             .overflow_hidden()
                                             .child(
                                                 div()
                                                     .flex()
                                                     .flex_row()
                                                     .items_center()
+                                                    .min_w(px(0.0))
                                                     .gap(px(6.0))
                                                     .child(
                                                         div()
+                                                            .min_w(px(0.0))
+                                                            .overflow_hidden()
+                                                            .whitespace_nowrap()
+                                                            .text_ellipsis()
                                                             .text_size(px(list_fs - 0.5))
-                                                            .text_color(pal.text_primary)
+                                                            .text_color(if is_sel {
+                                                                pal.text_on_selected
+                                                            } else {
+                                                                pal.text_primary
+                                                            })
                                                             .child(SharedString::from(
                                                                 hit.name.clone(),
                                                             )),
@@ -2950,6 +3488,7 @@ impl RustCommanderWorkspace {
                                                     .when(hit.in_current_tree, |d| {
                                                         d.child(
                                                             div()
+                                                                .flex_shrink_0()
                                                                 .px(px(5.0))
                                                                 .py(px(1.0))
                                                                 .rounded(px(3.0))
@@ -2967,9 +3506,16 @@ impl RustCommanderWorkspace {
                                             )
                                             .child(
                                                 div()
+                                                    .min_w(px(0.0))
                                                     .text_size(px((ui_fs - 1.5).max(10.0)))
-                                                    .text_color(pal.text_muted)
+                                                    .text_color(if is_sel {
+                                                        pal.text_on_selected_muted
+                                                    } else {
+                                                        pal.text_muted
+                                                    })
                                                     .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .text_ellipsis()
                                                     .child(SharedString::from(
                                                         hit.parent_display.clone(),
                                                     )),
@@ -2978,6 +3524,7 @@ impl RustCommanderWorkspace {
                                     .child(
                                         div()
                                             .id(SharedString::from(format!("qj-loc-{i}")))
+                                            .flex_shrink_0()
                                             .p(px(4.0))
                                             .rounded(px(4.0))
                                             .hover(|s| s.bg(pal.bg_button_hover))
@@ -3002,7 +3549,7 @@ impl RustCommanderWorkspace {
                                                 Icon::new(IconName::LocateFixed)
                                                     .size(px(14.0))
                                                     .text_color(if is_sel {
-                                                        pal.accent
+                                                        pal.text_on_selected
                                                     } else {
                                                         pal.text_muted
                                                     }),
@@ -3011,8 +3558,9 @@ impl RustCommanderWorkspace {
                                     .when(is_sel, |d| {
                                         d.child(
                                             Icon::new(IconName::ChevronRight)
+                                                .flex_shrink_0()
                                                 .size(px(14.0))
-                                                .text_color(pal.accent),
+                                                .text_color(pal.text_on_selected),
                                         )
                                     })
                                     .into_any_element()
@@ -3023,7 +3571,21 @@ impl RustCommanderWorkspace {
                     .flex_1()
                     .w_full()
                     .h_full();
-                    list.into_any_element()
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .h_full()
+                        .min_w(px(0.0))
+                        .min_h(px(0.0))
+                        .child(list)
+                        .child(
+                            Scrollbar::vertical(&qj_scroll)
+                                .id("qj-vscroll")
+                                .mode(ScrollbarMode::Always),
+                        )
+                        .into_any_element()
                 };
 
                 let right_drawer = if show_drawer {
@@ -3078,7 +3640,13 @@ impl RustCommanderWorkspace {
                                         } else {
                                             gpui::rgba(0x00000000).into()
                                         })
-                                        .hover(|s| s.bg(pal.bg_row_hover))
+                                        .hover(move |s| {
+                                            s.bg(if is_act_sel {
+                                                pal.bg_row_selected_hover
+                                            } else {
+                                                pal.bg_row_hover
+                                            })
+                                        })
                                         .cursor_pointer()
                                         .on_mouse_down(
                                             MouseButton::Left,
@@ -3108,15 +3676,21 @@ impl RustCommanderWorkspace {
                                                 .text_color(pal.text_muted)
                                                 .child(SharedString::from(format!("{}", idx + 1))),
                                         )
-                                        .child(
-                                            Icon::new(ic)
-                                                .size(px(13.0))
-                                                .text_color(pal.text_secondary),
-                                        )
+                                        .child(Icon::new(ic).size(px(13.0)).text_color(
+                                            if is_act_sel {
+                                                pal.text_on_selected
+                                            } else {
+                                                pal.text_secondary
+                                            },
+                                        ))
                                         .child(
                                             div()
                                                 .text_size(px(ui_fs - 0.5))
-                                                .text_color(pal.text_primary)
+                                                .text_color(if is_act_sel {
+                                                    pal.text_on_selected
+                                                } else {
+                                                    pal.text_primary
+                                                })
                                                 .child(lbl),
                                         )
                                 },
@@ -3150,7 +3724,7 @@ impl RustCommanderWorkspace {
                     ),
                     None => (default_x, default_y),
                 };
-                let is_dragging = self.dragging_quick_jump.is_some();
+                let is_dragging = self.dragging_modal.is_some();
 
                 Some(
                     div()
@@ -3410,11 +3984,13 @@ impl RustCommanderWorkspace {
                                                 move |this, ev: &gpui::MouseDownEvent, _w, cx| {
                                                     if ev.click_count >= 2 {
                                                         this.quick_jump_pos = None;
-                                                        this.dragging_quick_jump = None;
+                                                        this.dragging_modal = None;
                                                     } else {
-                                                        this.dragging_quick_jump = Some((
+                                                        this.dragging_modal = Some((
                                                             f32::from(ev.position.x) - card_x,
                                                             f32::from(ev.position.y) - card_y,
+                                                            card_w,
+                                                            true,
                                                         ));
                                                     }
                                                     cx.stop_propagation();
@@ -3626,7 +4202,11 @@ impl RustCommanderWorkspace {
                         ),
                 )
             }
-            ActiveModal::ConfirmPermanentDelete { pane, paths } => {
+            ActiveModal::ConfirmDelete {
+                pane,
+                paths,
+                permanent,
+            } => {
                 let preview_limit = 5usize;
                 let count = paths.len();
                 let preview_names: Vec<String> = paths
@@ -3641,13 +4221,53 @@ impl RustCommanderWorkspace {
                 let extra = count.saturating_sub(preview_limit);
                 let paths_exec = paths;
 
+                let (accent_color, icon_name, title_key, body_key, btn_key) = if permanent {
+                    (
+                        pal.danger,
+                        IconName::TriangleAlert,
+                        TextKey::ConfirmPermDeleteTitle,
+                        TextKey::ConfirmPermDeleteBody,
+                        TextKey::ConfirmPermDeleteBtn,
+                    )
+                } else {
+                    (
+                        pal.warning,
+                        IconName::Trash,
+                        TextKey::ConfirmTrashDeleteTitle,
+                        TextKey::ConfirmTrashDeleteBody,
+                        TextKey::ConfirmTrashDeleteBtn,
+                    )
+                };
+
+                let card_w = 460.0_f32;
+                let (card_x, card_y) = modal_card_origin(window, card_w, 250.0, self.modal_pos);
+                let drag_bar = self.modal_drag_bar(
+                    "pdel-dragbar",
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(Icon::new(icon_name).size(px(16.0)).text_color(accent_color))
+                        .child(
+                            div()
+                                .text_size(px(ui_fs + 1.5))
+                                .text_color(pal.text_primary)
+                                .child(t(locale, title_key)),
+                        ),
+                    card_w,
+                    card_x,
+                    card_y,
+                    false,
+                    true,
+                    pal,
+                    cx,
+                );
+
                 Some(
                     div()
                         .absolute()
                         .inset_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
                         .bg(gpui::hsla(0.0, 0.0, 0.0, 0.5))
                         .on_mouse_down(
                             MouseButton::Left,
@@ -3658,114 +4278,115 @@ impl RustCommanderWorkspace {
                         )
                         .child(
                             div()
-                                .w(px(460.0))
-                                .p(px(16.0))
+                                .absolute()
+                                .left(px(card_x))
+                                .top(px(card_y))
+                                .w(px(card_w))
                                 .rounded(px(8.0))
                                 .bg(pal.bg_panel)
                                 .border_1()
-                                .border_color(pal.danger)
+                                .border_color(accent_color)
+                                .shadow_lg()
+                                .overflow_hidden()
                                 .flex()
                                 .flex_col()
-                                .gap(px(10.0))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                     cx.stop_propagation();
                                 })
+                                .child(drag_bar)
                                 .child(
                                     div()
+                                        .p(px(14.0))
                                         .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(8.0))
+                                        .flex_col()
+                                        .gap(px(10.0))
                                         .child(
-                                            Icon::new(IconName::TriangleAlert)
-                                                .size(px(18.0))
-                                                .text_color(pal.danger),
+                                            div()
+                                                .text_size(px(ui_fs))
+                                                .text_color(pal.text_secondary)
+                                                .child(SharedString::from(format!(
+                                                    "{} ({count})",
+                                                    t(locale, body_key)
+                                                ))),
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(ui_fs + 2.0))
-                                                .text_color(pal.text_primary)
-                                                .child(t(locale, TextKey::ConfirmPermDeleteTitle)),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(ui_fs))
-                                        .text_color(pal.text_secondary)
-                                        .child(SharedString::from(format!(
-                                            "{} ({count})",
-                                            t(locale, TextKey::ConfirmPermDeleteBody)
-                                        ))),
-                                )
-                                .child(
-                                    div()
-                                        .p(px(8.0))
-                                        .rounded(px(4.0))
-                                        .bg(pal.bg_header)
-                                        .border_1()
-                                        .border_color(pal.border)
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(2.0))
-                                        .children(preview_names.into_iter().map(|nm| {
-                                            div()
-                                                .text_size(px(ui_fs - 0.5))
-                                                .text_color(pal.text_primary)
-                                                .child(SharedString::from(format!("• {nm}")))
-                                        }))
-                                        .when(extra > 0, |d| {
-                                            d.child(
-                                                div()
-                                                    .text_size(px(ui_fs - 1.0))
-                                                    .text_color(pal.text_muted)
-                                                    .child(SharedString::from(
-                                                        if locale == Locale::ZhCn {
-                                                            format!("… 以及另外 {extra} 项")
-                                                        } else {
-                                                            format!("… and {extra} more")
-                                                        },
-                                                    )),
-                                            )
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .justify_end()
-                                        .gap(px(8.0))
-                                        .child(pill_btn(
-                                            "pdel-cancel".into(),
-                                            t(locale, TextKey::Cancel),
-                                            false,
-                                            ui_fs,
-                                            pal,
-                                            cx.listener(|this, _ev, window, cx| {
-                                                this.close_modal(window, cx);
-                                                cx.notify();
-                                            }),
-                                        ))
+                                                .p(px(8.0))
+                                                .rounded(px(4.0))
+                                                .bg(pal.bg_header)
+                                                .border_1()
+                                                .border_color(pal.border)
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.0))
+                                                .children(preview_names.into_iter().map(|nm| {
+                                                    div()
+                                                        .text_size(px(ui_fs - 0.5))
+                                                        .text_color(pal.text_primary)
+                                                        .overflow_hidden()
+                                                        .whitespace_nowrap()
+                                                        .text_ellipsis()
+                                                        .child(SharedString::from(format!(
+                                                            "• {nm}"
+                                                        )))
+                                                }))
+                                                .when(extra > 0, |d| {
+                                                    d.child(
+                                                        div()
+                                                            .text_size(px(ui_fs - 1.0))
+                                                            .text_color(pal.text_muted)
+                                                            .child(SharedString::from(
+                                                                if locale == Locale::ZhCn {
+                                                                    format!("… 以及另外 {extra} 项")
+                                                                } else {
+                                                                    format!("… and {extra} more")
+                                                                },
+                                                            )),
+                                                    )
+                                                }),
+                                        )
                                         .child(
                                             div()
-                                                .id("pdel-ok")
-                                                .px(px(12.0))
-                                                .py(px(4.0))
-                                                .rounded(px(4.0))
-                                                .bg(pal.danger)
-                                                .cursor_pointer()
-                                                .text_size(px(ui_fs))
-                                                .text_color(pal.badge_text)
-                                                .child(t(locale, TextKey::ConfirmPermDeleteBtn))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _ev, window, cx| {
-                                                        this.execute_permanent_delete(
-                                                            pane,
-                                                            paths_exec.clone(),
-                                                        );
+                                                .flex()
+                                                .flex_row()
+                                                .justify_end()
+                                                .gap(px(8.0))
+                                                .child(pill_btn(
+                                                    "pdel-cancel".into(),
+                                                    t(locale, TextKey::Cancel),
+                                                    false,
+                                                    ui_fs,
+                                                    pal,
+                                                    cx.listener(|this, _ev, window, cx| {
                                                         this.close_modal(window, cx);
                                                         cx.notify();
                                                     }),
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .id("pdel-ok")
+                                                        .px(px(12.0))
+                                                        .py(px(4.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(accent_color)
+                                                        .cursor_pointer()
+                                                        .text_size(px(ui_fs))
+                                                        .text_color(pal.badge_text)
+                                                        .child(t(locale, btn_key))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(
+                                                                move |this, _ev, window, cx| {
+                                                                    this.execute_delete(
+                                                                        pane,
+                                                                        paths_exec.clone(),
+                                                                        permanent,
+                                                                    );
+                                                                    this.close_modal(window, cx);
+                                                                    cx.notify();
+                                                                },
+                                                            ),
+                                                        ),
                                                 ),
                                         ),
                                 ),
@@ -4158,6 +4779,10 @@ impl RustCommanderWorkspace {
                             (primary_shortcut("D"), t(locale, TextKey::BtnHotlist)),
                             (primary_shortcut("H"), t(locale, TextKey::CtxShowHidden)),
                             (primary_shortcut("R"), t(locale, TextKey::CtxRefresh)),
+                            (
+                                "Alt+Shift+Enter".into(),
+                                t(locale, TextKey::ShortcutMeasureAllFolders),
+                            ),
                             ("F1".into(), t(locale, TextKey::AboutTabShortcuts)),
                         ],
                     );
@@ -4183,13 +4808,56 @@ impl RustCommanderWorkspace {
                         )
                 };
 
+                let card_w = 590.0_f32;
+                let (card_x, card_y) = modal_card_origin(window, card_w, 480.0, self.modal_pos);
+                let drag_bar = self.modal_drag_bar(
+                    "ab-dragbar",
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .mr(px(8.0))
+                                .text_size(px(ui_fs + 2.0))
+                                .text_color(pal.text_primary)
+                                .child(t(locale, TextKey::AboutTitle)),
+                        )
+                        .child(pill_btn(
+                            "ab-tab-0".into(),
+                            t(locale, TextKey::AboutTabInfo),
+                            active_tab == 0,
+                            ui_fs,
+                            pal,
+                            cx.listener(|this, _ev, _w, cx| {
+                                this.modal = ActiveModal::About { active_tab: 0 };
+                                cx.notify();
+                            }),
+                        ))
+                        .child(pill_btn(
+                            "ab-tab-1".into(),
+                            t(locale, TextKey::AboutTabShortcuts),
+                            active_tab == 1,
+                            ui_fs,
+                            pal,
+                            cx.listener(|this, _ev, _w, cx| {
+                                this.modal = ActiveModal::About { active_tab: 1 };
+                                cx.notify();
+                            }),
+                        )),
+                    card_w,
+                    card_x,
+                    card_y,
+                    false,
+                    true,
+                    pal,
+                    cx,
+                );
                 Some(
                     div()
                         .absolute()
                         .inset_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
                         .bg(gpui::hsla(0.0, 0.0, 0.0, 0.45))
                         .on_mouse_down(
                             MouseButton::Left,
@@ -4200,78 +4868,23 @@ impl RustCommanderWorkspace {
                         )
                         .child(
                             div()
-                                .w(px(590.0))
-                                .p(px(16.0))
+                                .absolute()
+                                .left(px(card_x))
+                                .top(px(card_y))
+                                .w(px(card_w))
                                 .rounded(px(8.0))
                                 .bg(pal.bg_panel)
                                 .border_1()
                                 .border_color(pal.border)
+                                .shadow_lg()
+                                .overflow_hidden()
                                 .flex()
                                 .flex_col()
-                                .gap(px(12.0))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                     cx.stop_propagation();
                                 })
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .border_b_1()
-                                        .border_color(pal.border)
-                                        .pb(px(8.0))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap(px(6.0))
-                                                .child(
-                                                    div()
-                                                        .mr(px(8.0))
-                                                        .text_size(px(ui_fs + 3.0))
-                                                        .text_color(pal.text_primary)
-                                                        .child(t(locale, TextKey::AboutTitle)),
-                                                )
-                                                .child(pill_btn(
-                                                    "ab-tab-0".into(),
-                                                    t(locale, TextKey::AboutTabInfo),
-                                                    active_tab == 0,
-                                                    ui_fs,
-                                                    pal,
-                                                    cx.listener(|this, _ev, _w, cx| {
-                                                        this.modal =
-                                                            ActiveModal::About { active_tab: 0 };
-                                                        cx.notify();
-                                                    }),
-                                                ))
-                                                .child(pill_btn(
-                                                    "ab-tab-1".into(),
-                                                    t(locale, TextKey::AboutTabShortcuts),
-                                                    active_tab == 1,
-                                                    ui_fs,
-                                                    pal,
-                                                    cx.listener(|this, _ev, _w, cx| {
-                                                        this.modal =
-                                                            ActiveModal::About { active_tab: 1 };
-                                                        cx.notify();
-                                                    }),
-                                                )),
-                                        )
-                                        .child(pill_btn(
-                                            "ab-close".into(),
-                                            t(locale, TextKey::AboutClose),
-                                            false,
-                                            ui_fs,
-                                            pal,
-                                            cx.listener(|this, _ev, window, cx| {
-                                                this.close_modal(window, cx);
-                                                cx.notify();
-                                            }),
-                                        )),
-                                )
-                                .child(about_body),
+                                .child(drag_bar)
+                                .child(div().p(px(16.0)).child(about_body)),
                         ),
                 )
             }

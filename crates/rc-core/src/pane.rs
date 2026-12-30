@@ -398,6 +398,30 @@ impl DualPaneModel {
     }
 }
 
+/// Collapse deep breadcrumb segments so the drive/root and trailing current directories remain visible.
+///
+/// Returns `(ellipsis_jump_path, visible_segments)`: when collapsed, `visible_segments[0]` is the root
+/// segment and `visible_segments[1..]` are the trailing segments; `ellipsis_jump_path` points to the
+/// parent directory just before the kept tail so clicking `…` navigates up cleanly.
+pub fn collapse_breadcrumb_segments(
+    segs: &[(String, PathBuf)],
+    max_visible: usize,
+) -> (Option<PathBuf>, Vec<(String, PathBuf)>) {
+    if max_visible == 0 || segs.len() <= max_visible {
+        return (None, segs.to_vec());
+    }
+    let tail_count = max_visible.saturating_sub(1).max(1);
+    let tail_start = segs.len().saturating_sub(tail_count);
+    if tail_start <= 1 {
+        return (None, segs.to_vec());
+    }
+    let jump_path = segs[tail_start - 1].1.clone();
+    let mut visible = Vec::with_capacity(1 + tail_count);
+    visible.push(segs[0].clone());
+    visible.extend_from_slice(&segs[tail_start..]);
+    (Some(jump_path), visible)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -577,5 +601,32 @@ mod tests {
         model.swap_panes();
         assert_eq!(model.left.current_path(), &VfsPath::Local("/right".into()));
         assert_eq!(model.right.current_path(), &VfsPath::Local("/left".into()));
+    }
+
+    #[test]
+    fn collapse_breadcrumb_keeps_root_and_tail() {
+        let mk = |parts: &[&str]| -> Vec<(String, PathBuf)> {
+            parts
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    let path = parts[..=i].iter().collect::<PathBuf>();
+                    ((*name).to_string(), path)
+                })
+                .collect()
+        };
+
+        let short = mk(&["/", "a", "b"]);
+        let (jump, vis) = collapse_breadcrumb_segments(&short, 4);
+        assert!(jump.is_none());
+        assert_eq!(vis.len(), 3);
+
+        let deep = mk(&["/", "a", "b", "c", "d", "e"]);
+        let (jump, vis) = collapse_breadcrumb_segments(&deep, 4);
+        assert_eq!(jump, Some(PathBuf::from("/a/b")));
+        assert_eq!(
+            vis.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>(),
+            vec!["/", "c", "d", "e"]
+        );
     }
 }
