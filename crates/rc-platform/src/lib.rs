@@ -1,21 +1,27 @@
 pub mod clipboard;
+pub mod default_fm;
 pub mod drives;
 pub mod everything;
+pub mod file_icons;
 pub mod index_search;
 pub mod single_instance;
 pub mod system;
 pub mod win_shell;
 
 pub use clipboard::{read_file_clipboard, write_file_clipboard, ClipboardFiles, ClipboardOp};
+pub use default_fm::{
+    is_default_file_manager, restore_default_file_manager, set_default_file_manager,
+};
 pub use drives::{list_drives, DriveInfo, DriveKind};
 pub use everything::{EverythingClient, EverythingQueryOptions, IndexBackend, IndexedHit};
+pub use file_icons::{extract_native_icon, native_icon_cache_key, NativeIconData};
 pub use index_search::{detect_index_backend, search_index};
 pub use single_instance::{InstanceMessage, SingleInstanceGuard};
 pub use system::{
     format_system_time_local, open_default, open_terminal_at, open_url, reveal_in_system_explorer,
     trash_paths,
 };
-pub use win_shell::{show_file_properties, show_native_context_menu};
+pub use win_shell::{show_file_properties, show_native_context_menu, show_native_context_menu_ex};
 
 #[derive(Debug, thiserror::Error)]
 pub enum PlatformError {

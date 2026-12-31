@@ -278,6 +278,23 @@ pub enum TextKey {
     FolderSizeSelectDirHint,
     SettingsActivePaneLeft,
     SettingsActivePaneRight,
+    // v0.2.5 cross-pane tab drag, native context menu, native icons, default file manager
+    TabDropMove,
+    TabDropCopy,
+    TabDropMovedNote,
+    TabDropCopiedNote,
+    TabDropFallbackCopyLocked,
+    TabDropFallbackCopyLast,
+    CtxMoreOptions,
+    SettingsUseNativeIcons,
+    SettingsDefaultFmTitle,
+    SettingsDefaultFmDesc,
+    SettingsDefaultFmActive,
+    SettingsDefaultFmInactive,
+    SettingsDefaultFmEnable,
+    SettingsDefaultFmRestore,
+    SettingsDefaultFmEnabledNote,
+    SettingsDefaultFmRestoredNote,
 }
 
 pub fn t(locale: Locale, key: TextKey) -> &'static str {
@@ -547,6 +564,24 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
             TextKey::FolderSizeSelectDirHint => "请先选择一个目录",
             TextKey::SettingsActivePaneLeft => "左面板",
             TextKey::SettingsActivePaneRight => "右面板",
+            TextKey::TabDropMove => "移动标签到此面板",
+            TextKey::TabDropCopy => "复制标签到此面板",
+            TextKey::TabDropMovedNote => "已移动标签到目标面板",
+            TextKey::TabDropCopiedNote => "已复制标签到目标面板",
+            TextKey::TabDropFallbackCopyLocked => "源标签已锁定，已改为复制",
+            TextKey::TabDropFallbackCopyLast => "源面板仅剩 1 个标签，已改为复制",
+            TextKey::CtxMoreOptions => "更多选项（系统菜单）",
+            TextKey::SettingsUseNativeIcons => "使用系统原生文件图标",
+            TextKey::SettingsDefaultFmTitle => "默认文件管理器关联",
+            TextKey::SettingsDefaultFmDesc => {
+                "仅写入当前用户级关联（无需管理员权限，不替换 explorer.exe 外壳/任务栏），可随时一键恢复系统默认。"
+            }
+            TextKey::SettingsDefaultFmActive => "已设为默认",
+            TextKey::SettingsDefaultFmInactive => "未设为默认",
+            TextKey::SettingsDefaultFmEnable => "设为默认打开文件夹",
+            TextKey::SettingsDefaultFmRestore => "恢复系统默认",
+            TextKey::SettingsDefaultFmEnabledNote => "已将 RustCommander 设为默认文件夹打开程序",
+            TextKey::SettingsDefaultFmRestoredNote => "已恢复系统默认文件管理器",
         },
         Locale::EnUs => match key {
             TextKey::AppTitle => "RustCommander",
@@ -813,6 +848,24 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
             TextKey::FolderSizeSelectDirHint => "Please select a folder first",
             TextKey::SettingsActivePaneLeft => "Left pane",
             TextKey::SettingsActivePaneRight => "Right pane",
+            TextKey::TabDropMove => "Move Tab Here",
+            TextKey::TabDropCopy => "Copy Tab Here",
+            TextKey::TabDropMovedNote => "Moved tab to target pane",
+            TextKey::TabDropCopiedNote => "Copied tab to target pane",
+            TextKey::TabDropFallbackCopyLocked => "Source tab is locked; copied instead",
+            TextKey::TabDropFallbackCopyLast => "Last tab in source pane; copied instead",
+            TextKey::CtxMoreOptions => "More Options (System Menu)",
+            TextKey::SettingsUseNativeIcons => "Use native system file icons",
+            TextKey::SettingsDefaultFmTitle => "Default File Manager",
+            TextKey::SettingsDefaultFmDesc => {
+                "Updates per-user folder association only (no admin required, does not replace explorer.exe shell/taskbar). Can be restored anytime."
+            }
+            TextKey::SettingsDefaultFmActive => "Active",
+            TextKey::SettingsDefaultFmInactive => "Not set",
+            TextKey::SettingsDefaultFmEnable => "Set as Default for Folders",
+            TextKey::SettingsDefaultFmRestore => "Restore System Default",
+            TextKey::SettingsDefaultFmEnabledNote => "Set RustCommander as default folder handler",
+            TextKey::SettingsDefaultFmRestoredNote => "Restored system default file manager",
         },
     }
 }

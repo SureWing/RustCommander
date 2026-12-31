@@ -1175,6 +1175,27 @@ impl RustCommanderWorkspace {
                                         this.persist_state();
                                         cx.notify();
                                     }),
+                                ))
+                                .child(pill_btn(
+                                    "st-native-icons".into(),
+                                    format!(
+                                        "{} {}",
+                                        if self.config.use_native_icons {
+                                            "[x]"
+                                        } else {
+                                            "[ ]"
+                                        },
+                                        t(locale, TextKey::SettingsUseNativeIcons)
+                                    ),
+                                    self.config.use_native_icons,
+                                    ui_fs,
+                                    pal,
+                                    cx.listener(|this, _ev, _w, cx| {
+                                        this.config.use_native_icons =
+                                            !this.config.use_native_icons;
+                                        this.persist_state();
+                                        cx.notify();
+                                    }),
                                 )),
                         )
                         .child(
@@ -1340,19 +1361,105 @@ impl RustCommanderWorkspace {
                                 )
                                 .child(Input::new(&ev_in).cleanable(true)),
                         );
-                        tools.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.0))
-                                .child(
-                                    div()
-                                        .text_size(px(ui_fs))
-                                        .text_color(pal.text_secondary)
-                                        .child(t(locale, TextKey::SettingsCustomTerminal)),
-                                )
-                                .child(Input::new(&term_in).cleanable(true)),
-                        )
+                        let default_fm_active = self.default_fm_active;
+                        tools
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(ui_fs))
+                                            .text_color(pal.text_secondary)
+                                            .child(t(locale, TextKey::SettingsCustomTerminal)),
+                                    )
+                                    .child(Input::new(&term_in).cleanable(true)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .pt(px(8.0))
+                                    .border_t_1()
+                                    .border_color(pal.border)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_size(px(ui_fs))
+                                                    .text_color(pal.text_secondary)
+                                                    .child(t(
+                                                        locale,
+                                                        TextKey::SettingsDefaultFmTitle,
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(6.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(999.0))
+                                                    .bg(if default_fm_active {
+                                                        pal.drop_copy_bg
+                                                    } else {
+                                                        pal.bg_button
+                                                    })
+                                                    .text_size(px((ui_fs - 1.5).max(10.0)))
+                                                    .text_color(if default_fm_active {
+                                                        pal.success
+                                                    } else {
+                                                        pal.text_muted
+                                                    })
+                                                    .child(t(
+                                                        locale,
+                                                        if default_fm_active {
+                                                            TextKey::SettingsDefaultFmActive
+                                                        } else {
+                                                            TextKey::SettingsDefaultFmInactive
+                                                        },
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px((ui_fs - 1.0).max(10.5)))
+                                            .text_color(pal.text_muted)
+                                            .child(t(locale, TextKey::SettingsDefaultFmDesc)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .gap(px(8.0))
+                                            .child(pill_btn(
+                                                "st-fm-enable".into(),
+                                                t(locale, TextKey::SettingsDefaultFmEnable),
+                                                default_fm_active,
+                                                ui_fs - 0.5,
+                                                pal,
+                                                cx.listener(|this, _ev, _w, cx| {
+                                                    this.open_default_fm_enable();
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                            .child(pill_btn(
+                                                "st-fm-restore".into(),
+                                                t(locale, TextKey::SettingsDefaultFmRestore),
+                                                false,
+                                                ui_fs - 0.5,
+                                                pal,
+                                                cx.listener(|this, _ev, _w, cx| {
+                                                    this.open_default_fm_restore();
+                                                    cx.notify();
+                                                }),
+                                            )),
+                                    ),
+                            )
                     }
                 };
 
@@ -1550,9 +1657,9 @@ impl RustCommanderWorkspace {
                 let menu_w = 276.0_f32;
                 let item_h = (ui_fs * 1.55 + 12.0).max(28.0);
                 let est_h = match &kind {
-                    ContextMenuKind::Item { is_dir: true, .. } => 17.0 * item_h + 5.0 * 7.0 + 18.0,
-                    ContextMenuKind::Item { is_dir: false, .. } => 14.0 * item_h + 5.0 * 7.0 + 18.0,
-                    ContextMenuKind::BlankArea => 10.0 * item_h + 4.0 * 7.0 + 24.0,
+                    ContextMenuKind::Item { is_dir: true, .. } => 18.0 * item_h + 5.0 * 7.0 + 18.0,
+                    ContextMenuKind::Item { is_dir: false, .. } => 15.0 * item_h + 5.0 * 7.0 + 18.0,
+                    ContextMenuKind::BlankArea => 11.0 * item_h + 4.0 * 7.0 + 24.0,
                     ContextMenuKind::Tab { .. } => 9.0 * item_h + 2.0 * 7.0 + 18.0,
                     ContextMenuKind::ColumnHeader => 9.0 * item_h + 7.0 + 44.0,
                 };
@@ -1797,6 +1904,7 @@ impl RustCommanderWorkspace {
                         let p_term = path.clone();
                         let p_rev = path.clone();
                         let p_sz = path.clone();
+                        let p_more = path.clone();
                         let p_props = path;
 
                         menu_card
@@ -2082,6 +2190,23 @@ impl RustCommanderWorkspace {
                                     cx.notify();
                                 }),
                             ))
+                            .when(cfg!(windows), |d| {
+                                d.child(ctx_divider(pal)).child(ctx_menu_item(
+                                    "ctx-more-shell",
+                                    Some(IconName::Ellipsis),
+                                    t(locale, TextKey::CtxMoreOptions),
+                                    Some(SharedString::from("Shift+RClick")),
+                                    false,
+                                    ui_fs,
+                                    pal,
+                                    cx.listener(move |this, _ev, window, cx| {
+                                        let t = p_more.clone();
+                                        this.close_modal(window, cx);
+                                        this.open_native_menu_for_selection(pane, Some(t));
+                                        cx.notify();
+                                    }),
+                                ))
+                            })
                     }
                     ContextMenuKind::BlankArea => {
                         let cur_sort = self.model.pane(pane).sort_spec;
@@ -2300,6 +2425,22 @@ impl RustCommanderWorkspace {
                                     cx.notify();
                                 }),
                             ))
+                            .when(cfg!(windows), |d| {
+                                d.child(ctx_menu_item(
+                                    "ctx-blank-more-shell",
+                                    Some(IconName::Ellipsis),
+                                    t(locale, TextKey::CtxMoreOptions),
+                                    Some(SharedString::from("Shift+RClick")),
+                                    false,
+                                    ui_fs,
+                                    pal,
+                                    cx.listener(move |this, _ev, window, cx| {
+                                        this.close_modal(window, cx);
+                                        this.open_native_menu_for_bg(pane, false);
+                                        cx.notify();
+                                    }),
+                                ))
+                            })
                             .child(ctx_menu_item(
                                 "ctx-blank-hotlist",
                                 Some(IconName::Star),
@@ -5407,6 +5548,117 @@ impl RustCommanderWorkspace {
                                         ),
                                 ),
                         ),
+                )
+            }
+            ActiveModal::TabDropMenu {
+                source_pane,
+                source_index,
+                target_pane,
+                target_index,
+                position,
+            } => {
+                let vp = window.viewport_size();
+                let menu_w = 228.0_f32;
+                let menu_h = 116.0_f32;
+                let x = f32::from(position.x)
+                    .min((f32::from(vp.width) - menu_w - 8.0).max(8.0))
+                    .max(8.0);
+                let y = f32::from(position.y)
+                    .min((f32::from(vp.height) - menu_h - 8.0).max(8.0))
+                    .max(8.0);
+                let src_tabs = self.model.pane(source_pane).tabs.tabs();
+                let can_move = src_tabs.len() > 1
+                    && src_tabs
+                        .get(source_index)
+                        .is_some_and(|t| !t.lock_mode.is_locked());
+
+                let card = div()
+                    .id("tab-drop-menu")
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(menu_w))
+                    .p(px(5.0))
+                    .rounded(px(8.0))
+                    .bg(pal.bg_panel)
+                    .border_1()
+                    .border_color(pal.border)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                        cx.stop_propagation();
+                    })
+                    .when(can_move, |d| {
+                        d.child(ctx_menu_item(
+                            "tab-drop-move",
+                            Some(IconName::ArrowRight),
+                            t(locale, TextKey::TabDropMove),
+                            Some(SharedString::from("Shift")),
+                            false,
+                            ui_fs,
+                            pal,
+                            cx.listener(move |this, _ev, window, cx| {
+                                this.close_modal(window, cx);
+                                this.transfer_tab_between_panes(
+                                    source_pane,
+                                    source_index,
+                                    target_pane,
+                                    target_index,
+                                    true,
+                                );
+                                cx.notify();
+                            }),
+                        ))
+                    })
+                    .child(ctx_menu_item(
+                        "tab-drop-copy",
+                        Some(IconName::Copy),
+                        t(locale, TextKey::TabDropCopy),
+                        Some(primary_shortcut("Drop")),
+                        false,
+                        ui_fs,
+                        pal,
+                        cx.listener(move |this, _ev, window, cx| {
+                            this.close_modal(window, cx);
+                            this.transfer_tab_between_panes(
+                                source_pane,
+                                source_index,
+                                target_pane,
+                                target_index,
+                                false,
+                            );
+                            cx.notify();
+                        }),
+                    ))
+                    .child(ctx_divider(pal))
+                    .child(ctx_menu_item(
+                        "tab-drop-cancel",
+                        None,
+                        t(locale, TextKey::Cancel),
+                        Some(SharedString::from("Esc")),
+                        false,
+                        ui_fs,
+                        pal,
+                        cx.listener(|this, _ev, window, cx| {
+                            this.close_modal(window, cx);
+                            cx.notify();
+                        }),
+                    ));
+
+                Some(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, window, cx| {
+                                this.close_modal(window, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .child(card),
                 )
             }
         }

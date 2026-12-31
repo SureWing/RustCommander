@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use flume::{Receiver, Sender};
 use gpui::{
-    div, prelude::*, px, relative, rgba, uniform_list, App, ClipboardItem, Context, Entity,
+    div, img, prelude::*, px, relative, rgba, uniform_list, App, ClipboardItem, Context, Entity,
     ExternalPaths, FocusHandle, Focusable, Image, ImageFormat, Modifiers, MouseButton,
     NavigationDirection, Pixels, Point, ScrollStrategy, SharedString, StyleRefinement,
     Subscription, UniformListScrollHandle, Window, WindowBounds,
@@ -29,10 +29,12 @@ use rc_core::{
     TransferProgress, TransferStatus, WatchEvent,
 };
 use rc_platform::{
-    detect_index_backend, list_drives, open_default, open_terminal_at, read_file_clipboard,
-    reveal_in_system_explorer, search_index, show_file_properties, trash_paths,
+    detect_index_backend, extract_native_icon, is_default_file_manager, list_drives,
+    native_icon_cache_key, open_default, open_terminal_at, read_file_clipboard,
+    restore_default_file_manager, reveal_in_system_explorer, search_index,
+    set_default_file_manager, show_file_properties, show_native_context_menu_ex, trash_paths,
     write_file_clipboard, ClipboardFiles, ClipboardOp, DriveInfo, DriveKind, IndexBackend,
-    InstanceMessage,
+    InstanceMessage, NativeIconData,
 };
 use rc_vfs::{
     EntryKind, FileEntry, FileFlags, FileSystem, LocalFs, ReadDirOptions, VfsPath, VirtualListFs,
@@ -247,6 +249,10 @@ pub(crate) enum UiMessage {
         done: bool,
         cancelled: bool,
     },
+    NativeIconReady {
+        key: String,
+        icon: Option<Arc<Image>>,
+    },
     Transfer(TransferEvent),
     Search(SearchEvent),
     SearchEngineInfo {
@@ -350,6 +356,13 @@ pub(crate) enum ActiveModal {
         calculating: bool,
         cancelled: bool,
     },
+    TabDropMenu {
+        source_pane: PaneId,
+        source_index: usize,
+        target_pane: PaneId,
+        target_index: usize,
+        position: Point<Pixels>,
+    },
 }
 
 pub struct RustCommanderWorkspace {
@@ -402,6 +415,9 @@ pub struct RustCommanderWorkspace {
     pending_activate_window: bool,
     pending_select_cursor: (bool, bool),
     pub(crate) app_icon: Arc<Image>,
+    native_icon_cache: HashMap<String, Option<Arc<Image>>>,
+    native_icon_inflight: HashSet<String>,
+    pub(crate) default_fm_active: bool,
     // Native IME-capable inputs (gpui-component)
     pub(crate) quick_jump_input: Entity<InputState>,
     pub(crate) search_root_input: Entity<InputState>,
@@ -415,6 +431,24 @@ pub struct RustCommanderWorkspace {
     pub(crate) settings_everything_input: Entity<InputState>,
     pub(crate) settings_terminal_input: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
+}
+
+fn native_icon_to_gpui_image(data: NativeIconData) -> Option<Arc<Image>> {
+    match data {
+        NativeIconData::Png(bytes) => Some(Arc::new(Image::from_bytes(ImageFormat::Png, bytes))),
+        NativeIconData::Rgba {
+            width,
+            height,
+            pixels,
+        } => {
+            use image::ImageEncoder;
+            let mut png_bytes = Vec::new();
+            let enc = image::codecs::png::PngEncoder::new(&mut png_bytes);
+            enc.write_image(&pixels, width, height, image::ExtendedColorType::Rgba8)
+                .ok()?;
+            Some(Arc::new(Image::from_bytes(ImageFormat::Png, png_bytes)))
+        }
+    }
 }
 
 fn calculate_column_drop_slot(
@@ -768,6 +802,9 @@ impl RustCommanderWorkspace {
             pending_activate_window: false,
             pending_select_cursor: (false, false),
             app_icon,
+            native_icon_cache: HashMap::new(),
+            native_icon_inflight: HashSet::new(),
+            default_fm_active: is_default_file_manager(),
             quick_jump_input,
             search_root_input,
             search_name_input,
@@ -881,7 +918,7 @@ impl RustCommanderWorkspace {
             }
             let state = self.model.pane_mut(pane);
             state.pending_cursor_name = Some(name);
-            state.quick_filter.clear();
+            state.clear_quick_filter();
             state.selected_paths.clear();
             state.selection_anchor = None;
             self.set_pending_select_flag(pane, true);
@@ -894,7 +931,7 @@ impl RustCommanderWorkspace {
                 self.model.active = pane;
                 self.model.pane_mut(pane).tabs.open_tab(target, true);
                 let state = self.model.pane_mut(pane);
-                state.quick_filter.clear();
+                state.clear_quick_filter();
                 state.selected_paths.clear();
                 state.selection_anchor = None;
                 self.reload_pane(pane);
@@ -987,6 +1024,10 @@ impl RustCommanderWorkspace {
                         *cur_cancelled = cancelled;
                     }
                 }
+            }
+            UiMessage::NativeIconReady { key, icon } => {
+                self.native_icon_inflight.remove(&key);
+                self.native_icon_cache.insert(key, icon);
             }
             UiMessage::Transfer(ev) => match ev {
                 TransferEvent::Progress(prog) => {
@@ -1254,7 +1295,7 @@ impl RustCommanderWorkspace {
         self.model.active = pane;
         let state = self.model.pane_mut(pane);
         state.tabs.navigate(target);
-        state.quick_filter.clear();
+        state.clear_quick_filter();
         state.selected_paths.clear();
         self.pending_sync_filter = true;
         self.reload_pane(pane);
@@ -1697,6 +1738,7 @@ impl RustCommanderWorkspace {
     }
 
     pub(crate) fn open_settings_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.default_fm_active = is_default_file_manager();
         let ui_f = self.config.ui_font_family.clone();
         let list_f = self.config.list_font_family.clone();
         let ev_inst = self.config.everything_instance.clone().unwrap_or_default();
@@ -2350,6 +2392,166 @@ impl RustCommanderWorkspace {
         }
     }
 
+    pub(crate) fn queue_native_icons_for_entries(&mut self, entries: &[FileEntry]) {
+        if !self.config.use_native_icons {
+            return;
+        }
+        let mut dispatched = 0usize;
+        for entry in entries {
+            if dispatched >= 64 {
+                break;
+            }
+            let key = native_icon_cache_key(&entry.path, entry.is_dir(), &entry.extension);
+            if self.native_icon_cache.contains_key(&key) || self.native_icon_inflight.contains(&key)
+            {
+                continue;
+            }
+            self.native_icon_inflight.insert(key.clone());
+            let path = entry.path.clone();
+            let is_dir = entry.is_dir();
+            let ext = entry.extension.clone();
+            let tx = self.msg_tx.clone();
+            dispatched += 1;
+            self.rt.spawn(async move {
+                let icon = tokio::task::spawn_blocking(move || {
+                    extract_native_icon(&path, is_dir, &ext).and_then(native_icon_to_gpui_image)
+                })
+                .await
+                .ok()
+                .flatten();
+                let _ = tx.send(UiMessage::NativeIconReady { key, icon });
+            });
+        }
+    }
+
+    pub(crate) fn handle_cross_pane_tab_drop(
+        &mut self,
+        src_pane: PaneId,
+        src_idx: usize,
+        dst_pane: PaneId,
+        dst_idx: usize,
+        position: Point<Pixels>,
+        mods: Modifiers,
+    ) {
+        if src_pane == dst_pane {
+            return;
+        }
+        if mods.control || mods.platform {
+            self.transfer_tab_between_panes(src_pane, src_idx, dst_pane, dst_idx, false);
+        } else if mods.shift {
+            self.transfer_tab_between_panes(src_pane, src_idx, dst_pane, dst_idx, true);
+        } else {
+            self.modal = ActiveModal::TabDropMenu {
+                source_pane: src_pane,
+                source_index: src_idx,
+                target_pane: dst_pane,
+                target_index: dst_idx,
+                position,
+            };
+        }
+    }
+
+    pub(crate) fn transfer_tab_between_panes(
+        &mut self,
+        src_pane: PaneId,
+        src_idx: usize,
+        dst_pane: PaneId,
+        dst_idx: usize,
+        want_move: bool,
+    ) {
+        let locale = self.config.locale;
+        let Some(src_tab) = self.model.pane(src_pane).tabs.tabs().get(src_idx).cloned() else {
+            return;
+        };
+        let src_len = self.model.pane(src_pane).tabs.tabs().len();
+        let src_locked = src_tab.lock_mode.is_locked();
+        let can_move = src_len > 1 && !src_locked;
+
+        self.model
+            .pane_mut(dst_pane)
+            .tabs
+            .insert_cloned_tab(&src_tab, dst_idx, true);
+
+        if want_move {
+            if can_move {
+                let _ = self
+                    .model
+                    .pane_mut(src_pane)
+                    .tabs
+                    .remove_tab_for_transfer(src_idx);
+                self.status_note = t(locale, TextKey::TabDropMovedNote).into();
+                self.reload_pane(src_pane);
+            } else {
+                self.status_note = t(
+                    locale,
+                    if src_locked {
+                        TextKey::TabDropFallbackCopyLocked
+                    } else {
+                        TextKey::TabDropFallbackCopyLast
+                    },
+                )
+                .into();
+            }
+        } else {
+            self.status_note = t(locale, TextKey::TabDropCopiedNote).into();
+        }
+
+        self.model.active = dst_pane;
+        self.pending_sync_filter = true;
+        self.reload_pane(dst_pane);
+        self.sync_watched_dirs();
+        self.persist_state();
+    }
+
+    pub(crate) fn open_native_menu_for_selection(&mut self, pane: PaneId, target: Option<PathBuf>) {
+        let paths: Vec<PathBuf> = {
+            let pstate = self.model.pane(pane);
+            let sel = pstate.explicit_selection_in_order();
+            if !sel.is_empty() {
+                sel
+            } else if let Some(t) = target {
+                vec![t]
+            } else {
+                Vec::new()
+            }
+        };
+        if paths.is_empty() {
+            return;
+        }
+        let _ = show_native_context_menu_ex(0, &paths, None, 0, 0, false);
+    }
+
+    pub(crate) fn open_native_menu_for_bg(&mut self, pane: PaneId, extended_verbs: bool) {
+        if let Some(dir) = self.model.pane(pane).current_path().as_local() {
+            let _ = show_native_context_menu_ex(0, &[], Some(dir), 0, 0, extended_verbs);
+        }
+    }
+
+    pub(crate) fn open_default_fm_enable(&mut self) {
+        match std::env::current_exe() {
+            Ok(exe) => match set_default_file_manager(&exe) {
+                Ok(()) => {
+                    self.default_fm_active = true;
+                    self.status_note =
+                        t(self.config.locale, TextKey::SettingsDefaultFmEnabledNote).into();
+                }
+                Err(e) => self.status_note = e.to_string(),
+            },
+            Err(e) => self.status_note = e.to_string(),
+        }
+    }
+
+    pub(crate) fn open_default_fm_restore(&mut self) {
+        match restore_default_file_manager() {
+            Ok(()) => {
+                self.default_fm_active = false;
+                self.status_note =
+                    t(self.config.locale, TextKey::SettingsDefaultFmRestoredNote).into();
+            }
+            Err(e) => self.status_note = e.to_string(),
+        }
+    }
+
     pub(crate) fn measure_folder(&self, path: PathBuf) {
         let tx = self.msg_tx.clone();
         self.rt.spawn(async move {
@@ -2730,7 +2932,7 @@ impl RustCommanderWorkspace {
         let cursor_idx = state.cursor_index;
         let selected = state.selected_paths.clone();
         let folder_sizes = state.folder_sizes.clone();
-        let filter_text = state.quick_filter.clone();
+        let filter_text = state.quick_filter().to_string();
         let error_text = state.last_error.clone();
         let loading = state.is_loading;
         let scroll_handle = self.scroll_handle(pane).clone();
@@ -2740,6 +2942,19 @@ impl RustCommanderWorkspace {
         let tab_width_mode = self.config.tab_width_mode;
         let tab_fixed_width = self.config.tab_fixed_width;
         let tab_multi_row = self.config.tab_multi_row;
+        let use_native_icons = self.config.use_native_icons;
+        if use_native_icons && !is_drives_view {
+            self.queue_native_icons_for_entries(&visible_entries);
+        }
+        let native_icon_snapshot: HashMap<String, Arc<Image>> = if use_native_icons {
+            self.native_icon_cache
+                .iter()
+                .filter_map(|(k, v)| v.as_ref().map(|img| (k.clone(), img.clone())))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        let row_icon_cache = native_icon_snapshot;
         let tab_row_h = (ui_fs + 16.0).max(28.0);
 
         // Tab bar (TC-style adaptive width + optional multi-row wrapping + drag reorder)
@@ -2794,8 +3009,10 @@ impl RustCommanderWorkspace {
                 })
                 .bg(if tab_hover_mode.is_some() {
                     tab_hover_bg
-                } else if is_cur {
+                } else if is_cur && is_active {
                     pal.bg_tab_active
+                } else if is_cur {
+                    pal.bg_tab_active_inactive_pane
                 } else {
                     pal.bg_tab_inactive
                 })
@@ -2810,10 +3027,12 @@ impl RustCommanderWorkspace {
                         })
                 })
                 .text_size(px(ui_fs))
-                .text_color(if is_cur {
-                    pal.text_primary
+                .text_color(if is_cur && is_active {
+                    pal.text_tab_active
+                } else if is_cur {
+                    pal.text_tab_active_inactive_pane
                 } else {
-                    pal.text_secondary
+                    pal.text_tab_inactive
                 })
                 .cursor_pointer()
                 .when(is_cur && is_active, |d| {
@@ -2823,8 +3042,19 @@ impl RustCommanderWorkspace {
                             .top_0()
                             .left_0()
                             .right_0()
-                            .h(px(2.0))
+                            .h(px(2.5))
                             .bg(pal.accent),
+                    )
+                })
+                .when(is_cur && !is_active, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right_0()
+                            .h(px(1.5))
+                            .bg(pal.border_tab_active_inactive_pane),
                     )
                 })
                 .on_mouse_down(
@@ -2849,6 +3079,7 @@ impl RustCommanderWorkspace {
                         if let TabCloseResult::Closed(_) =
                             this.model.pane_mut(pane).tabs.close_tab(idx)
                         {
+                            this.pending_sync_filter = true;
                             this.reload_pane(pane);
                             this.persist_state();
                         }
@@ -2879,7 +3110,7 @@ impl RustCommanderWorkspace {
                 )
                 .can_drop(move |any, _w, _cx| {
                     if let Some(tp) = any.downcast_ref::<TabDragPayload>() {
-                        return tp.pane == pane && tp.from_index != idx;
+                        return tp.pane != pane || tp.from_index != idx;
                     }
                     if let (Some(dst_check), Some(fp)) =
                         (&drop_dir_can, any.downcast_ref::<FileDragPayload>())
@@ -2888,9 +3119,19 @@ impl RustCommanderWorkspace {
                     }
                     false
                 })
-                .drag_over::<TabDragPayload>(move |style, payload, _window, _cx| {
+                .drag_over::<TabDragPayload>(move |style, payload, window, _cx| {
                     if payload.pane == pane && payload.from_index != idx {
                         style.border_l_2().border_color(pal.accent)
+                    } else if payload.pane != pane {
+                        let mods = window.modifiers();
+                        let col = if mods.control || mods.platform {
+                            pal.drop_copy_border
+                        } else if mods.shift {
+                            pal.drop_move_border
+                        } else {
+                            pal.accent
+                        };
+                        style.border_2().border_color(col)
                     } else {
                         style
                     }
@@ -2936,18 +3177,31 @@ impl RustCommanderWorkspace {
                         },
                     ))
                 })
-                .on_drop(cx.listener(move |this, payload: &TabDragPayload, _w, cx| {
-                    if payload.pane == pane
-                        && this
-                            .model
-                            .pane_mut(pane)
-                            .tabs
-                            .move_tab(payload.from_index, idx)
-                    {
-                        this.persist_state();
-                        cx.notify();
-                    }
-                }))
+                .on_drop(
+                    cx.listener(move |this, payload: &TabDragPayload, window, cx| {
+                        if payload.pane == pane {
+                            if this
+                                .model
+                                .pane_mut(pane)
+                                .tabs
+                                .move_tab(payload.from_index, idx)
+                            {
+                                this.persist_state();
+                                cx.notify();
+                            }
+                        } else {
+                            this.handle_cross_pane_tab_drop(
+                                payload.pane,
+                                payload.from_index,
+                                pane,
+                                idx,
+                                window.mouse_position(),
+                                window.modifiers(),
+                            );
+                            cx.notify();
+                        }
+                    }),
+                )
                 .on_drop(
                     cx.listener(move |this, payload: &FileDragPayload, window, cx| {
                         if let Some(dir) = drop_dir.clone() {
@@ -3019,6 +3273,7 @@ impl RustCommanderWorkspace {
                                 if let TabCloseResult::Closed(_) =
                                     this.model.pane_mut(pane).tabs.close_tab(idx)
                                 {
+                                    this.pending_sync_filter = true;
                                     this.reload_pane(pane);
                                     this.sync_watched_dirs();
                                     this.persist_state();
@@ -3031,7 +3286,9 @@ impl RustCommanderWorkspace {
             tabs_wrap = tabs_wrap.child(item);
         }
 
+        let append_tab_idx = tabs_snapshot.len();
         let tab_bar = div()
+            .id(SharedString::from(format!("tab-bar-{pane:?}")))
             .flex()
             .flex_row()
             .items_stretch()
@@ -3040,6 +3297,40 @@ impl RustCommanderWorkspace {
             .bg(pal.bg_tab_inactive)
             .border_b_1()
             .border_color(pal.border)
+            .can_drop(move |any, _w, _cx| {
+                any.downcast_ref::<TabDragPayload>()
+                    .is_some_and(|tp| tp.pane != pane)
+            })
+            .drag_over::<TabDragPayload>(move |style, payload, window, _cx| {
+                if payload.pane != pane {
+                    let mods = window.modifiers();
+                    let col = if mods.control || mods.platform {
+                        pal.drop_copy_border
+                    } else if mods.shift {
+                        pal.drop_move_border
+                    } else {
+                        pal.accent
+                    };
+                    style.border_2().border_color(col)
+                } else {
+                    style
+                }
+            })
+            .on_drop(
+                cx.listener(move |this, payload: &TabDragPayload, window, cx| {
+                    if payload.pane != pane {
+                        this.handle_cross_pane_tab_drop(
+                            payload.pane,
+                            payload.from_index,
+                            pane,
+                            append_tab_idx,
+                            window.mouse_position(),
+                            window.modifiers(),
+                        );
+                        cx.notify();
+                    }
+                }),
+            )
             .child(tabs_wrap)
             .child(
                 div()
@@ -3060,6 +3351,9 @@ impl RustCommanderWorkspace {
                         cx.listener(move |this, _ev, _w, cx| {
                             let cur = this.model.pane(pane).current_path().clone();
                             this.model.pane_mut(pane).tabs.open_tab(cur, true);
+                            this.model.active = pane;
+                            this.pending_sync_filter = true;
+                            this.reload_pane(pane);
                             this.persist_state();
                             cx.notify();
                         }),
@@ -3910,6 +4204,13 @@ impl RustCommanderWorkspace {
                     } else {
                         None
                     };
+                    let native_icon_img = if !is_drives_view && use_native_icons {
+                        let key =
+                            native_icon_cache_key(&entry.path, entry.is_dir(), &entry.extension);
+                        row_icon_cache.get(&key).cloned()
+                    } else {
+                        None
+                    };
                     let icon_name = if is_drives_view {
                         IconName::HardDrive
                     } else {
@@ -4035,12 +4336,19 @@ impl RustCommanderWorkspace {
                         .when_some(name_drag, |d, payload| {
                             d.on_drag(payload, |p, _pos, _w, cx| cx.new(|_| p.clone()))
                         })
-                        .child(
+                        .child(if let Some(nimg) = native_icon_img {
+                            img(nimg)
+                                .flex_shrink_0()
+                                .w(px(row_icon_sz))
+                                .h(px(row_icon_sz))
+                                .into_any_element()
+                        } else {
                             Icon::new(icon_name)
                                 .flex_shrink_0()
                                 .size(px(row_icon_sz))
-                                .text_color(icon_color),
-                        )
+                                .text_color(icon_color)
+                                .into_any_element()
+                        })
                         .child(
                             div()
                                 .min_w(px(0.0))
@@ -4145,12 +4453,7 @@ impl RustCommanderWorkspace {
                                 if shift {
                                     #[cfg(windows)]
                                     {
-                                        let _ = rc_platform::show_native_context_menu(
-                                            0,
-                                            &[p.clone()],
-                                            0,
-                                            0,
-                                        );
+                                        this.open_native_menu_for_selection(pane, Some(p));
                                         return;
                                     }
                                 }
@@ -4370,6 +4673,14 @@ impl RustCommanderWorkspace {
                 cx.listener(move |this, ev: &gpui::MouseDownEvent, _w, cx| {
                     if !matches!(this.model.pane(pane).current_path(), VfsPath::Drives) {
                         this.model.active = pane;
+                        if ev.modifiers.shift {
+                            #[cfg(windows)]
+                            {
+                                this.open_native_menu_for_bg(pane, true);
+                                cx.stop_propagation();
+                                return;
+                            }
+                        }
                         this.modal = ActiveModal::ContextMenu {
                             pane,
                             kind: ContextMenuKind::BlankArea,
@@ -4657,7 +4968,7 @@ impl Render for RustCommanderWorkspace {
             window.focus(&self.focus_handle, cx);
         }
         if std::mem::take(&mut self.pending_sync_filter) {
-            let desired = self.model.active_pane().quick_filter.clone();
+            let desired = self.model.active_pane().quick_filter().to_string();
             let cur_val = self.quick_filter_input.read(cx).value().to_string();
             if cur_val != desired {
                 self.quick_filter_input
@@ -4975,7 +5286,7 @@ impl Render for RustCommanderWorkspace {
             ));
 
         let qf_input_bar = self.quick_filter_input.clone();
-        let active_filter_text = self.model.active_pane().quick_filter.clone();
+        let active_filter_text = self.model.active_pane().quick_filter().to_string();
         let active_shown = self.model.active_pane().visible_len();
         let active_total = self
             .model
@@ -5492,7 +5803,7 @@ impl Render for RustCommanderWorkspace {
                         .read(cx)
                         .focus_handle(cx)
                         .is_focused(window)
-                        || !this.model.active_pane().quick_filter.is_empty()
+                        || !this.model.active_pane().quick_filter().is_empty()
                     {
                         this.quick_filter_visible = false;
                         this.quick_filter_input
@@ -5565,6 +5876,7 @@ impl Render for RustCommanderWorkspace {
                 } else if primary && key == "tab" {
                     let delta = if m.shift { -1 } else { 1 };
                     if this.model.pane_mut(pane).tabs.cycle_tab(delta) {
+                        this.pending_sync_filter = true;
                         this.reload_pane(pane);
                         this.sync_watched_dirs();
                         this.persist_state();
@@ -5585,7 +5897,7 @@ impl Render for RustCommanderWorkspace {
                 } else if m.platform && key == "backspace" {
                     this.delete_selected(m.shift);
                 } else if key == "backspace" {
-                    let mut q = this.model.pane(pane).quick_filter.clone();
+                    let mut q = this.model.pane(pane).quick_filter().to_string();
                     if !q.is_empty() {
                         q.pop();
                         this.model.pane_mut(pane).set_quick_filter(q);
@@ -5714,7 +6026,7 @@ impl Render for RustCommanderWorkspace {
                 } else if primary && key == "f" && !m.shift {
                     this.open_quick_jump(window, cx);
                 } else if key == "/" && !primary {
-                    let cur_q = this.model.pane(pane).quick_filter.clone();
+                    let cur_q = this.model.pane(pane).quick_filter().to_string();
                     this.quick_filter_input.update(cx, |s, cx| {
                         s.set_value(cur_q, window, cx);
                         s.focus(window, cx);
@@ -5739,6 +6051,7 @@ impl Render for RustCommanderWorkspace {
                 } else if primary && key == "r" && m.shift {
                     let idx = this.model.pane(pane).tabs.active_index();
                     if this.model.pane_mut(pane).tabs.click_tab_header(idx) {
+                        this.pending_sync_filter = true;
                         this.reload_pane(pane);
                     }
                 } else if primary && key == "u" {
@@ -5760,9 +6073,12 @@ impl Render for RustCommanderWorkspace {
                 } else if primary && key == "t" && !m.shift {
                     let p = this.model.pane(pane).current_path().clone();
                     this.model.pane_mut(pane).tabs.open_tab(p, true);
+                    this.pending_sync_filter = true;
+                    this.reload_pane(pane);
                     this.persist_state();
                 } else if primary && key == "t" && m.shift {
                     if this.model.pane_mut(pane).tabs.reopen_closed_tab().is_some() {
+                        this.pending_sync_filter = true;
                         this.reload_pane(pane);
                         this.sync_watched_dirs();
                         this.persist_state();
@@ -5771,12 +6087,13 @@ impl Render for RustCommanderWorkspace {
                     let idx = this.model.pane(pane).tabs.active_index();
                     if let TabCloseResult::Closed(_) = this.model.pane_mut(pane).tabs.close_tab(idx)
                     {
+                        this.pending_sync_filter = true;
                         this.reload_pane(pane);
                         this.sync_watched_dirs();
                         this.persist_state();
                     }
                 } else if !primary && !m.alt && key.len() == 1 {
-                    let mut q = this.model.pane(pane).quick_filter.clone();
+                    let mut q = this.model.pane(pane).quick_filter().to_string();
                     q.push_str(key);
                     this.model.pane_mut(pane).set_quick_filter(q);
                     this.pending_sync_filter = true;

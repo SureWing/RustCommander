@@ -22,7 +22,7 @@ fn strip_extended_path_prefix(raw: &str) -> String {
 pub fn show_file_properties(path: &Path) -> Result<bool, PlatformError> {
     #[cfg(windows)]
     {
-        show_file_properties_windows(path)
+        windows_impl::show_properties(path)
     }
     #[cfg(target_os = "macos")]
     {
@@ -35,25 +35,45 @@ pub fn show_file_properties(path: &Path) -> Result<bool, PlatformError> {
     }
 }
 
-/// Show Windows native Shell context menu / Properties dialog hosted on a persistent STA thread
-/// so modeless Explorer property sheets remain alive and never block the GPUI UI thread.
+/// Show Windows native Shell context menu (`IContextMenu` / `IContextMenu2` / `IContextMenu3`)
+/// hosted on a persistent STA thread so submenus ("Send To", 7-Zip, Notepad++, Defender, WPS, etc.)
+/// render with icons and never block the GPUI UI thread.
+///
+/// Pass `paths` for selected items (in the same parent folder) or leave `paths` empty and pass
+/// `bg_dir` to show the directory background context menu.
 pub fn show_native_context_menu(
     owner_hwnd: isize,
     paths: &[PathBuf],
     screen_x: i32,
     screen_y: i32,
 ) -> Result<(), PlatformError> {
+    show_native_context_menu_ex(owner_hwnd, paths, None, screen_x, screen_y, false)
+}
+
+/// Extended native Shell context menu entry supporting folder background menus and Shift extended verbs.
+pub fn show_native_context_menu_ex(
+    owner_hwnd: isize,
+    paths: &[PathBuf],
+    bg_dir: Option<&Path>,
+    screen_x: i32,
+    screen_y: i32,
+    extended_verbs: bool,
+) -> Result<(), PlatformError> {
     #[cfg(windows)]
     {
         let _ = (owner_hwnd, screen_x, screen_y);
-        if let Some(first) = paths.first() {
-            let _ = show_file_properties_windows(first)?;
-        }
-        Ok(())
+        windows_impl::show_context_menu(paths, bg_dir, extended_verbs)
     }
     #[cfg(not(windows))]
     {
-        let _ = (owner_hwnd, paths, screen_x, screen_y);
+        let _ = (
+            owner_hwnd,
+            paths,
+            bg_dir,
+            screen_x,
+            screen_y,
+            extended_verbs,
+        );
         Err(PlatformError::Unsupported(
             "native Shell context menu is Windows-only",
         ))
@@ -86,142 +106,348 @@ fn show_file_properties_macos(path: &Path) -> Result<bool, PlatformError> {
 }
 
 #[cfg(windows)]
-fn show_file_properties_windows(path: &Path) -> Result<bool, PlatformError> {
+mod windows_impl {
+    use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
     use std::ptr;
     use std::sync::{mpsc, Mutex, OnceLock};
 
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::System::Ole::OleInitialize;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, PostMessageW,
-        RegisterClassW, TranslateMessage, MSG, WM_APP, WNDCLASSW,
+    use windows::core::{Interface, PCSTR, PCWSTR};
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Ole::OleInitialize;
+    use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+    use windows::Win32::UI::Shell::{
+        IContextMenu, IContextMenu2, IContextMenu3, ILCreateFromPathW, ILFree, IShellFolder,
+        SHBindToParent, SHObjectProperties, CMF_CANRENAME, CMF_EXPLORE, CMF_EXTENDEDVERBS,
+        CMF_NORMAL, CMIC_MASK_PTINVOKE, CMIC_MASK_UNICODE, CMINVOKECOMMANDINFOEX, SHOP_FILEPATH,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
+        GetCursorPos, GetMessageW, PostMessageW, RegisterClassW, SetForegroundWindow,
+        TrackPopupMenuEx, TranslateMessage, HWND_MESSAGE, MSG, SW_SHOWNORMAL, TPM_LEFTALIGN,
+        TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM,
+        WM_MENUCHAR, WNDCLASSW,
     };
 
-    const SHOP_FILEPATH: u32 = 0x0000_0002;
-    const WM_SHOW_PROPS: u32 = WM_APP + 1;
-    const HWND_MESSAGE_RAW: HWND = -3isize as HWND;
-    const CLASS_NAME: &str = "RustCommanderPropsHelper";
+    use super::strip_extended_path_prefix;
+    use crate::PlatformError;
 
-    #[link(name = "shell32")]
-    extern "system" {
-        fn SHObjectProperties(
-            hwnd: HWND,
-            shop_object_type: u32,
-            psz_object_name: *const u16,
-            psz_property_page: *const u16,
-        ) -> i32;
+    const WM_SHELL_TASK: u32 = WM_APP + 1;
+    const CLASS_NAME: &str = "RustCommanderShellHelper";
+
+    enum ShellTask {
+        Properties(PathBuf),
+        ContextMenu {
+            paths: Vec<PathBuf>,
+            bg_dir: Option<PathBuf>,
+            extended_verbs: bool,
+        },
     }
 
-    struct WinPropsWorker {
+    struct WorkerHandle {
         hwnd: isize,
     }
 
-    static PROPS_QUEUE: OnceLock<Mutex<VecDeque<PathBuf>>> = OnceLock::new();
-    static WORKER: OnceLock<Option<WinPropsWorker>> = OnceLock::new();
+    thread_local! {
+        static ACTIVE_CM2: RefCell<Option<IContextMenu2>> = const { RefCell::new(None) };
+        static ACTIVE_CM3: RefCell<Option<IContextMenu3>> = const { RefCell::new(None) };
+    }
 
-    unsafe extern "system" fn props_wnd_proc(
+    static TASK_QUEUE: OnceLock<Mutex<VecDeque<ShellTask>>> = OnceLock::new();
+    static WORKER: OnceLock<Option<WorkerHandle>> = OnceLock::new();
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    unsafe extern "system" fn helper_wnd_proc(
         hwnd: HWND,
         msg: u32,
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        if msg == WM_SHOW_PROPS {
-            let pending = PROPS_QUEUE
+        if msg == WM_SHELL_TASK {
+            let pending = TASK_QUEUE
                 .get()
                 .and_then(|q| q.lock().ok().map(|mut g| g.drain(..).collect::<Vec<_>>()))
                 .unwrap_or_default();
-            for p in pending {
-                let normalized = strip_extended_path_prefix(&p.to_string_lossy());
-                let wide: Vec<u16> = OsStr::new(&normalized)
-                    .encode_wide()
-                    .chain(std::iter::once(0))
-                    .collect();
-                let _ =
-                    SHObjectProperties(ptr::null_mut(), SHOP_FILEPATH, wide.as_ptr(), ptr::null());
+            for task in pending {
+                match task {
+                    ShellTask::Properties(p) => run_properties(p),
+                    ShellTask::ContextMenu {
+                        paths,
+                        bg_dir,
+                        extended_verbs,
+                    } => run_context_menu(hwnd, &paths, bg_dir.as_deref(), extended_verbs),
+                }
             }
-            return 0;
+            return LRESULT(0);
         }
+
+        if matches!(
+            msg,
+            WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR
+        ) {
+            let handled3 = ACTIVE_CM3.with(|cell| {
+                if let Some(cm3) = cell.borrow().as_ref() {
+                    let mut res = LRESULT(0);
+                    if cm3
+                        .HandleMenuMsg2(msg, wparam, lparam, Some(&mut res))
+                        .is_ok()
+                    {
+                        return Some(res);
+                    }
+                }
+                None
+            });
+            if let Some(res) = handled3 {
+                if msg == WM_MENUCHAR {
+                    return res;
+                }
+                return LRESULT(0);
+            }
+            let handled2 = ACTIVE_CM2.with(|cell| {
+                if let Some(cm2) = cell.borrow().as_ref() {
+                    return cm2.HandleMenuMsg(msg, wparam, lparam).is_ok();
+                }
+                false
+            });
+            if handled2 {
+                return LRESULT(0);
+            }
+        }
+
         DefWindowProcW(hwnd, msg, wparam, lparam)
     }
 
-    let queue = PROPS_QUEUE.get_or_init(|| Mutex::new(VecDeque::new()));
-    let worker = WORKER.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel::<Option<isize>>(1);
-        std::thread::Builder::new()
-            .name("rc-win-props".to_string())
-            .spawn(move || unsafe {
-                let _ = OleInitialize(ptr::null());
-                let class_w: Vec<u16> = OsStr::new(CLASS_NAME)
-                    .encode_wide()
-                    .chain(std::iter::once(0))
-                    .collect();
-                let empty_w: [u16; 1] = [0];
-                let hinstance = GetModuleHandleW(ptr::null());
-                let mut wc: WNDCLASSW = std::mem::zeroed();
-                wc.lpfnWndProc = Some(props_wnd_proc);
-                wc.hInstance = hinstance;
-                wc.lpszClassName = class_w.as_ptr();
-                let _ = RegisterClassW(&wc);
-
-                let hwnd = CreateWindowExW(
-                    0,
-                    class_w.as_ptr(),
-                    empty_w.as_ptr(),
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    HWND_MESSAGE_RAW,
-                    ptr::null_mut(),
-                    hinstance,
-                    ptr::null(),
-                );
-                if hwnd.is_null() {
-                    let _ = tx.send(None);
-                    return;
-                }
-                let _ = tx.send(Some(hwnd as isize));
-
-                let mut msg: MSG = std::mem::zeroed();
-                while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
-                    TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
-            })
-            .ok()?;
-
-        rx.recv().ok().flatten().map(|hwnd| WinPropsWorker { hwnd })
-    });
-
-    let Some(worker) = worker.as_ref() else {
-        return Ok(false);
-    };
-    if let Ok(mut guard) = queue.lock() {
-        guard.push_back(path.to_path_buf());
+    unsafe fn run_properties(path: PathBuf) {
+        let normalized = strip_extended_path_prefix(&path.to_string_lossy());
+        let wide = to_wide(&normalized);
+        let _ = SHObjectProperties(None, SHOP_FILEPATH, PCWSTR(wide.as_ptr()), PCWSTR::null());
     }
-    let posted = unsafe { PostMessageW(worker.hwnd as HWND, WM_SHOW_PROPS, 0, 0) };
-    Ok(posted != 0)
+
+    unsafe fn run_context_menu(
+        hwnd: HWND,
+        paths: &[PathBuf],
+        bg_dir: Option<&Path>,
+        extended_verbs: bool,
+    ) {
+        let mut owned_pidls: Vec<*mut ITEMIDLIST> = Vec::new();
+        let cm_res: Option<IContextMenu> = if !paths.is_empty() {
+            // Bind to parent folder using the first item and collect child PIDLs.
+            let mut parent_folder: Option<IShellFolder> = None;
+            let mut child_ptrs: Vec<*const ITEMIDLIST> = Vec::with_capacity(paths.len());
+            for p in paths {
+                let norm = strip_extended_path_prefix(&p.to_string_lossy());
+                let wide = to_wide(&norm);
+                let pidl = ILCreateFromPathW(PCWSTR(wide.as_ptr()));
+                if pidl.is_null() {
+                    continue;
+                }
+                let mut child_ptr: *mut ITEMIDLIST = ptr::null_mut();
+                if parent_folder.is_none() {
+                    if let Ok(folder) = SHBindToParent::<IShellFolder>(pidl, Some(&mut child_ptr)) {
+                        parent_folder = Some(folder);
+                        child_ptrs.push(child_ptr);
+                    }
+                } else {
+                    let mut _unused_folder: Option<IShellFolder> = None;
+                    // Retrieve child PIDL relative to parent folder via SHBindToParent.
+                    if SHBindToParent::<IShellFolder>(pidl, Some(&mut child_ptr)).is_ok() {
+                        child_ptrs.push(child_ptr);
+                    }
+                }
+                owned_pidls.push(pidl);
+            }
+            if let Some(folder) = parent_folder {
+                if !child_ptrs.is_empty() {
+                    folder
+                        .GetUIObjectOf::<IContextMenu>(hwnd, &child_ptrs, None)
+                        .ok()
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else if let Some(dir) = bg_dir {
+            let norm = strip_extended_path_prefix(&dir.to_string_lossy());
+            let wide = to_wide(&norm);
+            let pidl = ILCreateFromPathW(PCWSTR(wide.as_ptr()));
+            if !pidl.is_null() {
+                owned_pidls.push(pidl);
+                let mut _child: *mut ITEMIDLIST = ptr::null_mut();
+                if let Ok(desktop) = windows::Win32::UI::Shell::SHGetDesktopFolder() {
+                    let folder: Option<IShellFolder> = desktop.BindToObject(pidl, None).ok();
+                    folder.and_then(|f| f.CreateViewObject::<IContextMenu>(hwnd).ok())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(cm) = cm_res {
+            if let Ok(hmenu) = CreatePopupMenu() {
+                let mut cm_flags = CMF_NORMAL | CMF_EXPLORE | CMF_CANRENAME;
+                if extended_verbs {
+                    cm_flags |= CMF_EXTENDEDVERBS;
+                }
+                if cm.QueryContextMenu(hmenu, 0, 1, 0x7FFF, cm_flags).is_ok() {
+                    ACTIVE_CM2.with(|c| *c.borrow_mut() = cm.cast::<IContextMenu2>().ok());
+                    ACTIVE_CM3.with(|c| *c.borrow_mut() = cm.cast::<IContextMenu3>().ok());
+
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    let _ = SetForegroundWindow(hwnd);
+                    let cmd = TrackPopupMenuEx(
+                        hmenu,
+                        (TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN).0,
+                        pt.x,
+                        pt.y,
+                        hwnd,
+                        None,
+                    );
+                    if cmd.0 > 0 {
+                        let verb_id = (cmd.0 - 1) as usize;
+                        let ici = CMINVOKECOMMANDINFOEX {
+                            cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+                            fMask: CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE,
+                            hwnd,
+                            lpVerb: PCSTR(verb_id as *const u8),
+                            lpParameters: PCSTR::null(),
+                            lpDirectory: PCSTR::null(),
+                            nShow: SW_SHOWNORMAL.0,
+                            dwHotKey: 0,
+                            hIcon: Default::default(),
+                            lpTitle: PCSTR::null(),
+                            lpVerbW: PCWSTR(verb_id as *const u16),
+                            lpParametersW: PCWSTR::null(),
+                            lpDirectoryW: PCWSTR::null(),
+                            lpTitleW: PCWSTR::null(),
+                            ptInvoke: pt,
+                        };
+                        let _ = cm.InvokeCommand(&ici as *const _ as *const _);
+                    }
+
+                    ACTIVE_CM3.with(|c| *c.borrow_mut() = None);
+                    ACTIVE_CM2.with(|c| *c.borrow_mut() = None);
+                }
+                let _ = DestroyMenu(hmenu);
+            }
+        }
+
+        for pidl in owned_pidls {
+            ILFree(Some(pidl));
+        }
+        // Satisfy unused import guard on some feature combinations.
+        let _ = CoTaskMemFree;
+    }
+
+    fn ensure_worker() -> Option<HWND> {
+        let worker = WORKER.get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel::<Option<isize>>(1);
+            std::thread::Builder::new()
+                .name("rc-win-shell".to_string())
+                .spawn(move || unsafe {
+                    let _ = OleInitialize(None);
+                    let class_w = to_wide(CLASS_NAME);
+                    let hinstance = GetModuleHandleW(None).unwrap_or_default();
+                    let wc = WNDCLASSW {
+                        lpfnWndProc: Some(helper_wnd_proc),
+                        hInstance: hinstance.into(),
+                        lpszClassName: PCWSTR(class_w.as_ptr()),
+                        ..Default::default()
+                    };
+                    let _ = RegisterClassW(&wc);
+                    let hwnd = CreateWindowExW(
+                        Default::default(),
+                        PCWSTR(class_w.as_ptr()),
+                        PCWSTR::null(),
+                        Default::default(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        Some(HWND_MESSAGE),
+                        None,
+                        Some(hinstance.into()),
+                        None,
+                    );
+                    let Ok(hwnd) = hwnd else {
+                        let _ = tx.send(None);
+                        return;
+                    };
+                    let _ = tx.send(Some(hwnd.0 as isize));
+                    let mut msg = MSG::default();
+                    while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                })
+                .ok()?;
+            rx.recv().ok().flatten().map(|hwnd| WorkerHandle { hwnd })
+        });
+        worker.as_ref().map(|w| HWND(w.hwnd as *mut _))
+    }
+
+    fn enqueue(task: ShellTask) -> Result<bool, PlatformError> {
+        let queue = TASK_QUEUE.get_or_init(|| Mutex::new(VecDeque::new()));
+        let Some(hwnd) = ensure_worker() else {
+            return Ok(false);
+        };
+        if let Ok(mut guard) = queue.lock() {
+            guard.push_back(task);
+        }
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_SHELL_TASK, WPARAM(0), LPARAM(0));
+        }
+        Ok(true)
+    }
+
+    pub fn show_properties(path: &Path) -> Result<bool, PlatformError> {
+        enqueue(ShellTask::Properties(path.to_path_buf()))
+    }
+
+    pub fn show_context_menu(
+        paths: &[PathBuf],
+        bg_dir: Option<&Path>,
+        extended_verbs: bool,
+    ) -> Result<(), PlatformError> {
+        let _ = enqueue(ShellTask::ContextMenu {
+            paths: paths.to_vec(),
+            bg_dir: bg_dir.map(Path::to_path_buf),
+            extended_verbs,
+        })?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::strip_extended_path_prefix;
 
     #[test]
-    fn strip_extended_path_prefix_handles_standard_and_unc() {
+    fn strip_extended_path_prefix_handles_classic_and_unc() {
         assert_eq!(
-            strip_extended_path_prefix(r"\\?\D:\Work\demo.txt"),
-            r"D:\Work\demo.txt"
+            strip_extended_path_prefix(r"\\?\C:\Users\test"),
+            r"C:\Users\test"
         );
         assert_eq!(
-            strip_extended_path_prefix(r"\\?\UNC\server\share\a.txt"),
-            r"\\server\share\a.txt"
+            strip_extended_path_prefix(r"\\?\UNC\server\share\dir"),
+            r"\\server\share\dir"
         );
-        assert_eq!(strip_extended_path_prefix("/tmp/demo"), "/tmp/demo");
+        assert_eq!(strip_extended_path_prefix(r"D:\plain"), r"D:\plain");
     }
 }

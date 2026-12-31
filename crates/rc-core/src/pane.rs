@@ -118,7 +118,6 @@ pub struct PaneState {
     pub cursor_index: usize,
     pub selection_anchor: Option<usize>,
     pub selected_paths: HashSet<PathBuf>,
-    pub quick_filter: String,
     pub sort_spec: SortSpec,
     pub show_hidden: bool,
     pub folder_sizes: HashMap<PathBuf, u64>,
@@ -136,7 +135,6 @@ impl PaneState {
             cursor_index: 0,
             selection_anchor: None,
             selected_paths: HashSet::new(),
-            quick_filter: String::new(),
             sort_spec,
             show_hidden,
             folder_sizes: HashMap::new(),
@@ -180,11 +178,19 @@ impl PaneState {
         }
     }
 
+    pub fn quick_filter(&self) -> &str {
+        &self.tabs.active_tab().quick_filter
+    }
+
     pub fn set_quick_filter(&mut self, query: String) {
-        self.quick_filter = query;
+        self.tabs.active_tab_mut().quick_filter = query;
         self.selection_anchor = None;
         self.rebuild_visible_indices();
         self.cursor_index = 0;
+    }
+
+    pub fn clear_quick_filter(&mut self) {
+        self.tabs.active_tab_mut().quick_filter.clear();
     }
 
     pub fn resort(&mut self, sort_spec: SortSpec) {
@@ -213,13 +219,13 @@ impl PaneState {
     }
 
     pub fn rebuild_visible_indices(&mut self) {
+        let qf = self.tabs.active_tab().quick_filter.clone();
         self.visible_indices = self
             .entries
             .iter()
             .enumerate()
             .filter(|(_, e)| {
-                (self.show_hidden || !e.is_hidden())
-                    && QuickFilter::matches(&e.name, &self.quick_filter)
+                (self.show_hidden || !e.is_hidden()) && QuickFilter::matches(&e.name, &qf)
             })
             .map(|(i, _)| i)
             .collect();
@@ -358,7 +364,7 @@ impl PaneState {
     pub fn navigate_up_with_restore(&mut self) -> Option<VfsPath> {
         let (target, child_name) = self.tabs.navigate_up()?;
         self.pending_cursor_name = Some(child_name);
-        self.quick_filter.clear();
+        self.clear_quick_filter();
         self.selection_anchor = None;
         self.selected_paths.clear();
         Some(target)
@@ -659,5 +665,32 @@ mod tests {
             vis.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>(),
             vec!["/", "c", "d", "e"]
         );
+    }
+
+    #[test]
+    fn quick_filter_is_scoped_per_tab() {
+        let mut pane = PaneState::new(
+            PaneTabManager::new(VfsPath::Local("/root".into())),
+            SortSpec::default(),
+            false,
+        );
+        pane.set_entries(vec![
+            entry("中国体育排名.txt", false),
+            entry("中国运动项目.txt", false),
+        ]);
+        pane.set_quick_filter("中国 排名".into());
+        assert_eq!(pane.visible_len(), 1);
+
+        // Switching to a second tab leaves that tab unfiltered.
+        pane.tabs.open_tab(VfsPath::Local("/other".into()), true);
+        assert_eq!(pane.quick_filter(), "");
+        pane.rebuild_visible_indices();
+        assert_eq!(pane.visible_len(), 2);
+
+        // Switching back restores the first tab's filter intact.
+        pane.tabs.click_tab_header(0);
+        assert_eq!(pane.quick_filter(), "中国 排名");
+        pane.rebuild_visible_indices();
+        assert_eq!(pane.visible_len(), 1);
     }
 }

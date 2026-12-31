@@ -59,6 +59,8 @@ pub struct TabState {
     pub back_stack: Vec<VfsPath>,
     #[serde(skip)]
     pub forward_stack: Vec<VfsPath>,
+    #[serde(skip)]
+    pub quick_filter: String,
 }
 
 impl TabState {
@@ -72,6 +74,7 @@ impl TabState {
             color: TabColor::None,
             back_stack: Vec::new(),
             forward_stack: Vec::new(),
+            quick_filter: String::new(),
         }
     }
 
@@ -419,6 +422,43 @@ impl PaneTabManager {
         true
     }
 
+    /// Insert a clone of `source` (with a fresh `TabId`) at `index` (clamped to `0..=len`).
+    /// Preserves path, alias, color, lock mode, locked root, and current quick filter.
+    pub fn insert_cloned_tab(&mut self, source: &TabState, index: usize, activate: bool) -> TabId {
+        let id = TabId(self.next_id);
+        self.next_id += 1;
+        let mut cloned = source.clone();
+        cloned.id = id;
+        cloned.back_stack.clear();
+        cloned.forward_stack.clear();
+        let insert_at = index.min(self.tabs.len());
+        self.tabs.insert(insert_at, cloned);
+        if activate {
+            self.active_index = insert_at;
+        } else if insert_at <= self.active_index {
+            self.active_index = (self.active_index + 1).min(self.tabs.len() - 1);
+        }
+        id
+    }
+
+    /// Remove the tab at `index` for transferring to another pane.
+    /// Returns `None` if it is the last remaining tab or is locked.
+    pub fn remove_tab_for_transfer(&mut self, index: usize) -> Option<TabState> {
+        if self.tabs.len() <= 1 || index >= self.tabs.len() {
+            return None;
+        }
+        if self.tabs[index].lock_mode.is_locked() {
+            return None;
+        }
+        let removed = self.tabs.remove(index);
+        if self.active_index >= self.tabs.len() {
+            self.active_index = self.tabs.len() - 1;
+        } else if index < self.active_index {
+            self.active_index -= 1;
+        }
+        Some(removed)
+    }
+
     pub fn can_go_back(&self) -> bool {
         self.active_tab().lock_mode != TabLockMode::Locked
             && !self.active_tab().back_stack.is_empty()
@@ -662,5 +702,36 @@ mod tests {
         );
         assert_eq!(mgr.active_index(), 1);
         assert_eq!(mgr.active_tab().id, id_c);
+    }
+
+    #[test]
+    fn cross_pane_tab_transfer_clone_and_remove_rules() {
+        let mut src = PaneTabManager::new(VfsPath::Local("/a".into()));
+        src.open_tab(VfsPath::Local("/b".into()), true);
+        src.active_tab_mut().alias = Some("Work".into());
+        src.active_tab_mut().color = TabColor::Blue;
+        src.active_tab_mut().quick_filter = "report 2026".into();
+
+        let mut dst = PaneTabManager::new(VfsPath::Local("/x".into()));
+        let cloned_id = dst.insert_cloned_tab(src.active_tab(), 0, true);
+        assert_eq!(dst.tabs().len(), 2);
+        assert_eq!(dst.active_index(), 0);
+        assert_eq!(dst.active_tab().id, cloned_id);
+        assert_eq!(dst.active_tab().alias.as_deref(), Some("Work"));
+        assert_eq!(dst.active_tab().color, TabColor::Blue);
+        assert_eq!(dst.active_tab().quick_filter, "report 2026");
+
+        // Moving locked tab is blocked.
+        src.tabs[0].set_lock_mode(TabLockMode::Locked);
+        assert!(src.remove_tab_for_transfer(0).is_none());
+
+        // Moving unlocked tab when len > 1 succeeds.
+        let removed = src.remove_tab_for_transfer(1).expect("should remove");
+        assert_eq!(removed.alias.as_deref(), Some("Work"));
+        assert_eq!(src.tabs().len(), 1);
+
+        // Moving the last remaining tab is blocked.
+        src.tabs[0].set_lock_mode(TabLockMode::Unlocked);
+        assert!(src.remove_tab_for_transfer(0).is_none());
     }
 }
