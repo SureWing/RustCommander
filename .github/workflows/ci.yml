@@ -121,16 +121,29 @@ jobs:
           (which SetFile >/dev/null 2>&1 && SetFile -a C dmg_stage) || true
           ln -s /Applications dmg_stage/Applications
           codesign --verify --verbose=2 dmg_stage/RustCommander.app
+          rm -rf target/debug
+          df -h || true
           for attempt in 1 2 3 4 5; do
             hdiutil detach "/Volumes/RustCommander" -force >/dev/null 2>&1 || true
-            rm -f RustCommander-macos-universal.dmg
+            rm -f RustCommander-macos-universal.dmg RustCommander-rw.dmg
             if hdiutil create \
+              -size 250m \
+              -fs HFS+ \
               -volname "RustCommander" \
-              -srcfolder dmg_stage \
-              -ov -format UDZO \
-              RustCommander-macos-universal.dmg; then
+              -ov \
+              RustCommander-rw.dmg \
+              && hdiutil attach -readwrite -noverify -noautoopen RustCommander-rw.dmg -mountpoint /Volumes/RustCommander \
+              && ditto dmg_stage/RustCommander.app /Volumes/RustCommander/RustCommander.app \
+              && cp dmg_stage/.VolumeIcon.icns /Volumes/RustCommander/.VolumeIcon.icns \
+              && ln -s /Applications /Volumes/RustCommander/Applications \
+              && sync \
+              && hdiutil detach /Volumes/RustCommander -force \
+              && hdiutil convert RustCommander-rw.dmg -format UDZO -o RustCommander-macos-universal.dmg \
+              && rm -f RustCommander-rw.dmg; then
               break
             fi
+            hdiutil detach "/Volumes/RustCommander" -force >/dev/null 2>&1 || true
+            rm -f RustCommander-rw.dmg RustCommander-macos-universal.dmg
             if [ "$attempt" -eq 5 ]; then
               echo "hdiutil create failed after 5 attempts"
               exit 1
