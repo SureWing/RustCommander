@@ -21,7 +21,10 @@ pub use system::{
     format_system_time_local, open_default, open_terminal_at, open_url, reveal_in_system_explorer,
     trash_paths,
 };
-pub use win_shell::{show_file_properties, show_native_context_menu, show_native_context_menu_ex};
+pub use win_shell::{
+    show_file_properties, show_native_context_menu, show_native_context_menu_ex,
+    show_native_sendto_menu,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum PlatformError {

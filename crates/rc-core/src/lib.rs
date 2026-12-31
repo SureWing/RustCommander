@@ -1,3 +1,4 @@
+pub mod archive;
 pub mod config;
 pub mod hotlist;
 pub mod i18n;
@@ -9,6 +10,10 @@ pub mod tabs;
 pub mod transfer;
 pub mod watcher;
 
+pub use archive::{
+    archive_stem, compress_to_zip, default_zip_output_path, detect_archive_format, extract_archive,
+    ArchiveError, ArchiveFormat,
+};
 pub use config::{
     atomic_write_toml, load_toml_or_default, AppConfig, ColumnKind, ConfigError,
     ExtensionColumnMode, HitTestMode, Locale, PaneColumnConfig, PortablePaths, SplitLayout,

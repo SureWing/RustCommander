@@ -80,6 +80,21 @@ pub fn show_native_context_menu_ex(
     }
 }
 
+/// Show the Windows native "Send to" (`CLSID_SendToMenu`) popup directly at the cursor position.
+pub fn show_native_sendto_menu(paths: &[PathBuf]) -> Result<(), PlatformError> {
+    #[cfg(windows)]
+    {
+        windows_impl::show_sendto_menu(paths)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = paths;
+        Err(PlatformError::Unsupported(
+            "native Send To menu is Windows-only",
+        ))
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn show_file_properties_macos(path: &Path) -> Result<bool, PlatformError> {
     use std::process::Command;
@@ -115,20 +130,22 @@ mod windows_impl {
     use std::ptr;
     use std::sync::{mpsc, Mutex, OnceLock};
 
-    use windows::core::{Interface, PCSTR, PCWSTR};
+    use windows::core::{Interface, GUID, PCSTR, PCWSTR};
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoTaskMemFree, IDataObject, CLSCTX_INPROC_SERVER,
+    };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Ole::OleInitialize;
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
     use windows::Win32::UI::Shell::{
-        IContextMenu, IContextMenu2, IContextMenu3, ILCreateFromPathW, ILFree, IShellFolder,
-        SHBindToParent, SHObjectProperties, CMF_CANRENAME, CMF_EXPLORE, CMF_EXTENDEDVERBS,
-        CMF_NORMAL, CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFOEX, SHOP_FILEPATH,
+        IContextMenu, IContextMenu2, IContextMenu3, ILCreateFromPathW, ILFree, IShellExtInit,
+        IShellFolder, SHBindToParent, SHObjectProperties, CMF_CANRENAME, CMF_EXPLORE,
+        CMF_EXTENDEDVERBS, CMF_NORMAL, CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFOEX, SHOP_FILEPATH,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-        GetCursorPos, GetMessageW, PostMessageW, RegisterClassW, SetForegroundWindow,
+        GetCursorPos, GetMessageW, GetSubMenu, PostMessageW, RegisterClassW, SetForegroundWindow,
         TrackPopupMenuEx, TranslateMessage, HWND_MESSAGE, MSG, SW_SHOWNORMAL, TPM_LEFTALIGN,
         TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM,
         WM_MENUCHAR, WNDCLASSW,
@@ -140,6 +157,8 @@ mod windows_impl {
     const WM_SHELL_TASK: u32 = WM_APP + 1;
     const CMIC_MASK_UNICODE: u32 = 0x0000_4000;
     const CLASS_NAME: &str = "RustCommanderShellHelper";
+    /// Windows Shell `CLSID_SendToMenu` = `{7BA4C740-9E81-11CF-99D3-00AA004AE837}`
+    const CLSID_SEND_TO_MENU: GUID = GUID::from_u128(0x7ba4c740_9e81_11cf_99d3_00aa004ae837);
 
     enum ShellTask {
         Properties(PathBuf),
@@ -147,6 +166,9 @@ mod windows_impl {
             paths: Vec<PathBuf>,
             bg_dir: Option<PathBuf>,
             extended_verbs: bool,
+        },
+        SendToMenu {
+            paths: Vec<PathBuf>,
         },
     }
 
@@ -188,6 +210,7 @@ mod windows_impl {
                         bg_dir,
                         extended_verbs,
                     } => run_context_menu(hwnd, &paths, bg_dir.as_deref(), extended_verbs),
+                    ShellTask::SendToMenu { paths } => run_sendto_menu(hwnd, &paths),
                 }
             }
             return LRESULT(0);
@@ -356,6 +379,117 @@ mod windows_impl {
         let _ = CoTaskMemFree;
     }
 
+    unsafe fn run_sendto_menu(hwnd: HWND, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        let mut owned_pidls: Vec<*mut ITEMIDLIST> = Vec::new();
+        let mut parent_folder: Option<IShellFolder> = None;
+        let mut child_ptrs: Vec<*const ITEMIDLIST> = Vec::with_capacity(paths.len());
+        for p in paths {
+            let norm = strip_extended_path_prefix(&p.to_string_lossy());
+            let wide = to_wide(&norm);
+            let pidl = ILCreateFromPathW(PCWSTR(wide.as_ptr()));
+            if pidl.is_null() {
+                continue;
+            }
+            let mut child_ptr: *mut ITEMIDLIST = ptr::null_mut();
+            if parent_folder.is_none() {
+                if let Ok(folder) = SHBindToParent::<IShellFolder>(pidl, Some(&mut child_ptr)) {
+                    parent_folder = Some(folder);
+                    child_ptrs.push(child_ptr);
+                }
+            } else if SHBindToParent::<IShellFolder>(pidl, Some(&mut child_ptr)).is_ok() {
+                child_ptrs.push(child_ptr);
+            }
+            owned_pidls.push(pidl);
+        }
+
+        if let Some(folder) = parent_folder {
+            if !child_ptrs.is_empty() {
+                if let Ok(data_obj) = folder.GetUIObjectOf::<IDataObject>(hwnd, &child_ptrs, None) {
+                    if let Ok(cm) = CoCreateInstance::<_, IContextMenu>(
+                        &CLSID_SEND_TO_MENU,
+                        None,
+                        CLSCTX_INPROC_SERVER,
+                    ) {
+                        if let Ok(ext_init) = cm.cast::<IShellExtInit>() {
+                            let _ = ext_init.Initialize(None, Some(&data_obj), None);
+                        }
+                        if let Ok(hmenu) = CreatePopupMenu() {
+                            if cm.QueryContextMenu(hmenu, 0, 1, 0x7FFF, CMF_NORMAL).is_ok() {
+                                let cm2 = cm.cast::<IContextMenu2>().ok();
+                                let cm3 = cm.cast::<IContextMenu3>().ok();
+                                ACTIVE_CM2.with(|c| *c.borrow_mut() = cm2.clone());
+                                ACTIVE_CM3.with(|c| *c.borrow_mut() = cm3.clone());
+
+                                // CLSID_SendToMenu inserts a single popup item whose submenu holds all targets.
+                                let sub = GetSubMenu(hmenu, 0);
+                                let target_menu = if sub.0.is_null() { hmenu } else { sub };
+                                if let Some(ref c3) = cm3 {
+                                    let mut res = LRESULT(0);
+                                    let _ = c3.HandleMenuMsg2(
+                                        WM_INITMENUPOPUP,
+                                        WPARAM(target_menu.0 as usize),
+                                        LPARAM(0),
+                                        Some(&mut res),
+                                    );
+                                } else if let Some(ref c2) = cm2 {
+                                    let _ = c2.HandleMenuMsg(
+                                        WM_INITMENUPOPUP,
+                                        WPARAM(target_menu.0 as usize),
+                                        LPARAM(0),
+                                    );
+                                }
+
+                                let mut pt = POINT::default();
+                                let _ = GetCursorPos(&mut pt);
+                                let _ = SetForegroundWindow(hwnd);
+                                let cmd = TrackPopupMenuEx(
+                                    target_menu,
+                                    (TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN).0,
+                                    pt.x,
+                                    pt.y,
+                                    hwnd,
+                                    None,
+                                );
+                                if cmd.0 > 0 {
+                                    let verb_id = (cmd.0 - 1) as usize;
+                                    let ici = CMINVOKECOMMANDINFOEX {
+                                        cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+                                        fMask: CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE,
+                                        hwnd,
+                                        lpVerb: PCSTR(verb_id as *const u8),
+                                        lpParameters: PCSTR::null(),
+                                        lpDirectory: PCSTR::null(),
+                                        nShow: SW_SHOWNORMAL.0,
+                                        dwHotKey: 0,
+                                        hIcon: Default::default(),
+                                        lpTitle: PCSTR::null(),
+                                        lpVerbW: PCWSTR(verb_id as *const u16),
+                                        lpParametersW: PCWSTR::null(),
+                                        lpDirectoryW: PCWSTR::null(),
+                                        lpTitleW: PCWSTR::null(),
+                                        ptInvoke: pt,
+                                    };
+                                    let _ = cm.InvokeCommand(&ici as *const _ as *const _);
+                                }
+
+                                ACTIVE_CM3.with(|c| *c.borrow_mut() = None);
+                                ACTIVE_CM2.with(|c| *c.borrow_mut() = None);
+                            }
+                            let _ = DestroyMenu(hmenu);
+                        }
+                    }
+                }
+            }
+        }
+
+        for pidl in owned_pidls {
+            ILFree(Some(pidl));
+        }
+    }
+
     fn ensure_worker() -> Option<HWND> {
         let worker = WORKER.get_or_init(|| {
             let (tx, rx) = mpsc::sync_channel::<Option<isize>>(1);
@@ -430,6 +564,13 @@ mod windows_impl {
             paths: paths.to_vec(),
             bg_dir: bg_dir.map(Path::to_path_buf),
             extended_verbs,
+        })?;
+        Ok(())
+    }
+
+    pub fn show_sendto_menu(paths: &[PathBuf]) -> Result<(), PlatformError> {
+        let _ = enqueue(ShellTask::SendToMenu {
+            paths: paths.to_vec(),
         })?;
         Ok(())
     }

@@ -7,10 +7,10 @@ use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_component::Icon;
 use gpui_kit_assets::IconName;
 use rc_core::{
-    format_entry_attributes, format_entry_type, t, AppConfig, ColumnKind, ConflictChoice,
-    ConflictDecision, HitTestMode, Locale, PaneId, QuickJumpEngine, QuickJumpScope, SortDirection,
-    SortField, SplitLayout, TabCloseResult, TabColor, TabLockMode, TabWidthMode, TextKey,
-    ThemeMode, TransferKind, WindowStartMode,
+    archive_stem, detect_archive_format, format_entry_attributes, format_entry_type, t, AppConfig,
+    ColumnKind, ConflictChoice, ConflictDecision, HitTestMode, Locale, PaneId, QuickJumpEngine,
+    QuickJumpScope, SortDirection, SortField, SplitLayout, TabColor, TabLockMode, TabWidthMode,
+    TextKey, ThemeMode, TransferKind, WindowStartMode,
 };
 use rc_platform::{
     open_default, open_terminal_at, open_url, reveal_in_system_explorer, ClipboardOp,
@@ -1657,8 +1657,16 @@ impl RustCommanderWorkspace {
                 let menu_w = 276.0_f32;
                 let item_h = (ui_fs * 1.55 + 12.0).max(28.0);
                 let est_h = match &kind {
-                    ContextMenuKind::Item { is_dir: true, .. } => 18.0 * item_h + 5.0 * 7.0 + 18.0,
-                    ContextMenuKind::Item { is_dir: false, .. } => 15.0 * item_h + 5.0 * 7.0 + 18.0,
+                    ContextMenuKind::Item { target, is_dir } => {
+                        let base = if *is_dir { 19.0 } else { 16.0 };
+                        let extra = if !*is_dir && detect_archive_format(target).is_some() {
+                            2.0
+                        } else {
+                            0.0
+                        };
+                        let win_extra = if cfg!(windows) { 2.0 } else { 0.0 };
+                        (base + extra + win_extra) * item_h + 6.0 * 7.0 + 18.0
+                    }
                     ContextMenuKind::BlankArea => 11.0 * item_h + 4.0 * 7.0 + 24.0,
                     ContextMenuKind::Tab { .. } => 9.0 * item_h + 2.0 * 7.0 + 18.0,
                     ContextMenuKind::ColumnHeader => 9.0 * item_h + 7.0 + 44.0,
@@ -1846,13 +1854,8 @@ impl RustCommanderWorkspace {
                                 ui_fs,
                                 pal,
                                 cx.listener(move |this, _ev, window, cx| {
-                                    if let TabCloseResult::Closed(_) =
-                                        this.model.pane_mut(pane).tabs.close_tab(t_idx)
-                                    {
-                                        this.reload_pane(pane);
-                                        this.persist_state();
-                                    }
                                     this.close_modal(window, cx);
+                                    this.request_close_tab(pane, t_idx);
                                     cx.notify();
                                 }),
                             ))
@@ -1904,6 +1907,20 @@ impl RustCommanderWorkspace {
                         let p_term = path.clone();
                         let p_rev = path.clone();
                         let p_sz = path.clone();
+                        let p_zip = path.clone();
+                        let p_ext_here = path.clone();
+                        let p_ext_dir = path.clone();
+                        let is_archive = !is_dir && detect_archive_format(&path).is_some();
+                        let archive_dir_label = if is_archive {
+                            format!(
+                                "{} ({}/)",
+                                t(locale, TextKey::CtxExtractToFolder),
+                                archive_stem(&path)
+                            )
+                        } else {
+                            String::new()
+                        };
+                        let p_send = path.clone();
                         let p_more = path.clone();
                         let p_props = path;
 
@@ -2190,22 +2207,86 @@ impl RustCommanderWorkspace {
                                     cx.notify();
                                 }),
                             ))
-                            .when(cfg!(windows), |d| {
-                                d.child(ctx_divider(pal)).child(ctx_menu_item(
-                                    "ctx-more-shell",
-                                    Some(IconName::Ellipsis),
-                                    t(locale, TextKey::CtxMoreOptions),
-                                    Some(SharedString::from("Shift+RClick")),
+                            .child(ctx_divider(pal))
+                            .child(ctx_menu_item(
+                                "ctx-compress-zip",
+                                Some(IconName::FileArchive),
+                                t(locale, TextKey::CtxCompressZip),
+                                None,
+                                false,
+                                ui_fs,
+                                pal,
+                                cx.listener(move |this, _ev, window, cx| {
+                                    let t = p_zip.clone();
+                                    this.close_modal(window, cx);
+                                    this.compress_selection_to_zip(pane, t);
+                                    cx.notify();
+                                }),
+                            ))
+                            .when(is_archive, |d| {
+                                d.child(ctx_menu_item(
+                                    "ctx-extract-here",
+                                    Some(IconName::FolderOpen),
+                                    t(locale, TextKey::CtxExtractHere),
+                                    None,
                                     false,
                                     ui_fs,
                                     pal,
                                     cx.listener(move |this, _ev, window, cx| {
-                                        let t = p_more.clone();
+                                        let t = p_ext_here.clone();
                                         this.close_modal(window, cx);
-                                        this.open_native_menu_for_selection(pane, Some(t));
+                                        this.extract_archive_file(pane, t, false);
                                         cx.notify();
                                     }),
                                 ))
+                                .child(ctx_menu_item(
+                                    "ctx-extract-dir",
+                                    Some(IconName::FolderOpen),
+                                    SharedString::from(archive_dir_label),
+                                    None,
+                                    false,
+                                    ui_fs,
+                                    pal,
+                                    cx.listener(move |this, _ev, window, cx| {
+                                        let t = p_ext_dir.clone();
+                                        this.close_modal(window, cx);
+                                        this.extract_archive_file(pane, t, true);
+                                        cx.notify();
+                                    }),
+                                ))
+                            })
+                            .when(cfg!(windows), |d| {
+                                d.child(ctx_divider(pal))
+                                    .child(ctx_menu_item(
+                                        "ctx-sendto-shell",
+                                        Some(IconName::ArrowRight),
+                                        t(locale, TextKey::CtxSendTo),
+                                        Some(SharedString::from("▸")),
+                                        false,
+                                        ui_fs,
+                                        pal,
+                                        cx.listener(move |this, _ev, window, cx| {
+                                            let t = p_send.clone();
+                                            this.close_modal(window, cx);
+                                            this.open_native_sendto_for_selection(pane, Some(t));
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(ctx_menu_item(
+                                        "ctx-more-shell",
+                                        Some(IconName::Ellipsis),
+                                        t(locale, TextKey::CtxMoreOptions),
+                                        Some(SharedString::from("Shift+RClick")),
+                                        false,
+                                        ui_fs,
+                                        pal,
+                                        cx.listener(move |this, _ev, window, cx| {
+                                            let t = p_more.clone();
+                                            this.close_modal(window, cx);
+                                            this.open_native_menu_for_selection(pane, Some(t));
+                                            cx.notify();
+                                        }),
+                                    ))
                             })
                     }
                     ContextMenuKind::BlankArea => {
@@ -5558,19 +5639,32 @@ impl RustCommanderWorkspace {
                 position,
             } => {
                 let vp = window.viewport_size();
-                let menu_w = 228.0_f32;
                 let menu_h = 116.0_f32;
-                let x = f32::from(position.x)
-                    .min((f32::from(vp.width) - menu_w - 8.0).max(8.0))
-                    .max(8.0);
                 let y = f32::from(position.y)
                     .min((f32::from(vp.height) - menu_h - 8.0).max(8.0))
                     .max(8.0);
                 let src_tabs = self.model.pane(source_pane).tabs.tabs();
-                let can_move = src_tabs.len() > 1
-                    && src_tabs
-                        .get(source_index)
-                        .is_some_and(|t| !t.lock_mode.is_locked());
+                let src_locked = src_tabs
+                    .get(source_index)
+                    .is_some_and(|t| t.lock_mode.is_locked());
+                let can_move = src_tabs.len() > 1;
+                let move_label = if can_move {
+                    if src_locked {
+                        format!(
+                            "{}{}",
+                            t(locale, TextKey::TabDropMove),
+                            t(locale, TextKey::TabDropMoveLockedSuffix)
+                        )
+                    } else {
+                        t(locale, TextKey::TabDropMove).to_string()
+                    }
+                } else {
+                    t(locale, TextKey::TabDropMoveLastDisabled).to_string()
+                };
+                let menu_w = if can_move { 248.0_f32 } else { 290.0_f32 };
+                let x = f32::from(position.x)
+                    .min((f32::from(vp.width) - menu_w - 8.0).max(8.0))
+                    .max(8.0);
 
                 let card = div()
                     .id("tab-drop-menu")
@@ -5590,11 +5684,11 @@ impl RustCommanderWorkspace {
                     .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
                         cx.stop_propagation();
                     })
-                    .when(can_move, |d| {
-                        d.child(ctx_menu_item(
+                    .child(if can_move {
+                        ctx_menu_item(
                             "tab-drop-move",
                             Some(IconName::ArrowRight),
-                            t(locale, TextKey::TabDropMove),
+                            SharedString::from(move_label),
                             Some(SharedString::from("Shift")),
                             false,
                             ui_fs,
@@ -5610,7 +5704,26 @@ impl RustCommanderWorkspace {
                                 );
                                 cx.notify();
                             }),
-                        ))
+                        )
+                        .into_any_element()
+                    } else {
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(4.0))
+                            .text_size(px(ui_fs))
+                            .text_color(pal.text_muted)
+                            .child(
+                                Icon::new(IconName::ArrowRight)
+                                    .size(px(13.0))
+                                    .text_color(pal.text_muted),
+                            )
+                            .child(SharedString::from(move_label))
+                            .into_any_element()
                     })
                     .child(ctx_menu_item(
                         "tab-drop-copy",
@@ -5659,6 +5772,139 @@ impl RustCommanderWorkspace {
                             }),
                         )
                         .child(card),
+                )
+            }
+            ActiveModal::ConfirmCloseLockedTab {
+                pane,
+                tab_index,
+                title,
+            } => {
+                let card_w = 400.0_f32;
+                let (card_x, card_y) = modal_card_origin(window, card_w, 180.0, self.modal_pos);
+                let drag_bar = self.modal_drag_bar(
+                    "close-locked-dragbar",
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            Icon::new(IconName::Lock)
+                                .size(px(15.0))
+                                .text_color(pal.warning),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(ui_fs + 1.5))
+                                .text_color(pal.text_primary)
+                                .child(t(locale, TextKey::ConfirmCloseLockedTabTitle)),
+                        ),
+                    card_w,
+                    card_x,
+                    card_y,
+                    false,
+                    true,
+                    pal,
+                    cx,
+                );
+                Some(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(gpui::hsla(0.0, 0.0, 0.0, 0.45))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, window, cx| {
+                                this.close_modal(window, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(card_x))
+                                .top(px(card_y))
+                                .w(px(card_w))
+                                .rounded(px(8.0))
+                                .bg(pal.bg_panel)
+                                .border_1()
+                                .border_color(pal.border)
+                                .shadow_lg()
+                                .overflow_hidden()
+                                .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(drag_bar)
+                                .child(
+                                    div()
+                                        .p(px(16.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(12.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(ui_fs))
+                                                .text_color(pal.text_primary)
+                                                .child(t(
+                                                    locale,
+                                                    TextKey::ConfirmCloseLockedTabBody,
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(10.0))
+                                                .py(px(6.0))
+                                                .rounded(px(5.0))
+                                                .bg(pal.bg_header)
+                                                .text_size(px(ui_fs - 0.5))
+                                                .text_color(pal.text_secondary)
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .child(SharedString::from(title)),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .justify_end()
+                                                .gap(px(8.0))
+                                                .pt(px(6.0))
+                                                .border_t_1()
+                                                .border_color(pal.border)
+                                                .child(pill_btn(
+                                                    "close-locked-cancel".into(),
+                                                    t(locale, TextKey::Cancel),
+                                                    false,
+                                                    ui_fs,
+                                                    pal,
+                                                    cx.listener(|this, _ev, window, cx| {
+                                                        this.close_modal(window, cx);
+                                                        cx.notify();
+                                                    }),
+                                                ))
+                                                .child(pill_btn(
+                                                    "close-locked-confirm".into(),
+                                                    t(locale, TextKey::ConfirmCloseLockedTabBtn),
+                                                    true,
+                                                    ui_fs,
+                                                    pal,
+                                                    cx.listener(move |this, _ev, window, cx| {
+                                                        this.model
+                                                            .pane_mut(pane)
+                                                            .tabs
+                                                            .force_close_tab(tab_index);
+                                                        this.pending_sync_filter = true;
+                                                        this.reload_pane(pane);
+                                                        this.sync_watched_dirs();
+                                                        this.persist_state();
+                                                        this.close_modal(window, cx);
+                                                        cx.notify();
+                                                    }),
+                                                )),
+                                        ),
+                                ),
+                        ),
                 )
             }
         }

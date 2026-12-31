@@ -295,7 +295,12 @@ impl PaneTabManager {
         if self.tabs[index].lock_mode.is_locked() {
             return TabCloseResult::BlockedLocked;
         }
-        if self.tabs.len() <= 1 {
+        self.force_close_tab(index)
+    }
+
+    /// Close the tab at `index` even if locked (still blocks closing the last remaining tab).
+    pub fn force_close_tab(&mut self, index: usize) -> TabCloseResult {
+        if index >= self.tabs.len() || self.tabs.len() <= 1 {
             return TabCloseResult::BlockedLastTab;
         }
         let removed = self.tabs.remove(index);
@@ -442,12 +447,16 @@ impl PaneTabManager {
     }
 
     /// Remove the tab at `index` for transferring to another pane.
-    /// Returns `None` if it is the last remaining tab or is locked.
-    pub fn remove_tab_for_transfer(&mut self, index: usize) -> Option<TabState> {
+    /// Returns `None` if it is the last remaining tab or (when `!allow_locked`) is locked.
+    pub fn remove_tab_for_transfer(
+        &mut self,
+        index: usize,
+        allow_locked: bool,
+    ) -> Option<TabState> {
         if self.tabs.len() <= 1 || index >= self.tabs.len() {
             return None;
         }
-        if self.tabs[index].lock_mode.is_locked() {
+        if !allow_locked && self.tabs[index].lock_mode.is_locked() {
             return None;
         }
         let removed = self.tabs.remove(index);
@@ -721,17 +730,33 @@ mod tests {
         assert_eq!(dst.active_tab().color, TabColor::Blue);
         assert_eq!(dst.active_tab().quick_filter, "report 2026");
 
-        // Moving locked tab is blocked.
+        // Moving locked tab is blocked when !allow_locked, allowed when allow_locked.
         src.tabs[0].set_lock_mode(TabLockMode::Locked);
-        assert!(src.remove_tab_for_transfer(0).is_none());
+        assert!(src.remove_tab_for_transfer(0, false).is_none());
 
         // Moving unlocked tab when len > 1 succeeds.
-        let removed = src.remove_tab_for_transfer(1).expect("should remove");
+        let removed = src
+            .remove_tab_for_transfer(1, false)
+            .expect("should remove");
         assert_eq!(removed.alias.as_deref(), Some("Work"));
         assert_eq!(src.tabs().len(), 1);
 
-        // Moving the last remaining tab is blocked.
+        // Moving the last remaining tab is blocked even when allow_locked = true.
         src.tabs[0].set_lock_mode(TabLockMode::Unlocked);
-        assert!(src.remove_tab_for_transfer(0).is_none());
+        assert!(src.remove_tab_for_transfer(0, true).is_none());
+
+        // Moving locked tab when len > 1 and allow_locked = true succeeds.
+        src.open_tab(VfsPath::Local("/c".into()), false);
+        src.tabs[0].set_lock_mode(TabLockMode::Locked);
+        let moved_locked = src.remove_tab_for_transfer(0, true).expect("move locked");
+        assert!(moved_locked.lock_mode.is_locked());
+        assert_eq!(src.tabs().len(), 1);
+
+        // Force-close locked tab works when len > 1, blocks last tab.
+        src.open_tab(VfsPath::Local("/d".into()), false);
+        src.tabs[0].set_lock_mode(TabLockMode::Locked);
+        assert_eq!(src.close_tab(0), TabCloseResult::BlockedLocked);
+        assert!(matches!(src.force_close_tab(0), TabCloseResult::Closed(_)));
+        assert_eq!(src.force_close_tab(0), TabCloseResult::BlockedLastTab);
     }
 }

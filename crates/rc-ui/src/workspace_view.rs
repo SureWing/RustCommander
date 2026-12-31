@@ -16,8 +16,9 @@ use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_component::Icon;
 use gpui_kit_assets::IconName;
 use rc_core::{
-    atomic_write_toml, calculate_folder_size, calculate_items_size_with_progress,
-    collapse_breadcrumb_segments, format_entry_attributes, format_entry_type, generate_copy_name,
+    archive_stem, atomic_write_toml, calculate_folder_size, calculate_items_size_with_progress,
+    collapse_breadcrumb_segments, compress_to_zip, default_zip_output_path, detect_archive_format,
+    extract_archive, format_entry_attributes, format_entry_type, generate_copy_name,
     hits_to_virtual_entries, rank_and_dedup_quick_jump_hits, rename_stem_range,
     resolve_drop_intent, t, AppConfig, BuiltinSearchEngine, ColumnKind, ConflictInfo,
     DirectoryWatcher, DragButton, DragModifiers, DropIntent, DropTargetKind, DualPaneModel,
@@ -32,9 +33,9 @@ use rc_platform::{
     detect_index_backend, extract_native_icon, is_default_file_manager, list_drives,
     native_icon_cache_key, open_default, open_terminal_at, read_file_clipboard,
     restore_default_file_manager, reveal_in_system_explorer, search_index,
-    set_default_file_manager, show_file_properties, show_native_context_menu_ex, trash_paths,
-    write_file_clipboard, ClipboardFiles, ClipboardOp, DriveInfo, DriveKind, IndexBackend,
-    InstanceMessage, NativeIconData,
+    set_default_file_manager, show_file_properties, show_native_context_menu_ex,
+    show_native_sendto_menu, trash_paths, write_file_clipboard, ClipboardFiles, ClipboardOp,
+    DriveInfo, DriveKind, IndexBackend, InstanceMessage, NativeIconData,
 };
 use rc_vfs::{
     EntryKind, FileEntry, FileFlags, FileSystem, LocalFs, ReadDirOptions, VfsPath, VirtualListFs,
@@ -253,6 +254,10 @@ pub(crate) enum UiMessage {
         key: String,
         icon: Option<Arc<Image>>,
     },
+    ArchiveFinished {
+        pane: PaneId,
+        message: String,
+    },
     Transfer(TransferEvent),
     Search(SearchEvent),
     SearchEngineInfo {
@@ -363,6 +368,11 @@ pub(crate) enum ActiveModal {
         target_index: usize,
         position: Point<Pixels>,
     },
+    ConfirmCloseLockedTab {
+        pane: PaneId,
+        tab_index: usize,
+        title: String,
+    },
 }
 
 pub struct RustCommanderWorkspace {
@@ -411,7 +421,7 @@ pub struct RustCommanderWorkspace {
     resizing_column: Option<(PaneId, ColumnKind, f32, f32)>,
     /// `(pane, col, start_x, active, target_insert_slot)` while dragging a column header.
     dragging_column: Option<(PaneId, ColumnKind, f32, bool, Option<usize>)>,
-    pending_sync_filter: bool,
+    pub(crate) pending_sync_filter: bool,
     pending_activate_window: bool,
     pending_select_cursor: (bool, bool),
     pub(crate) app_icon: Arc<Image>,
@@ -1028,6 +1038,14 @@ impl RustCommanderWorkspace {
             UiMessage::NativeIconReady { key, icon } => {
                 self.native_icon_inflight.remove(&key);
                 self.native_icon_cache.insert(key, icon);
+            }
+            UiMessage::ArchiveFinished { pane, message } => {
+                self.status_note = message;
+                self.reload_pane(pane);
+                let cur_dir = self.model.pane(pane).current_path().clone();
+                if self.model.pane(pane.opposite()).current_path() == &cur_dir {
+                    self.reload_pane(pane.opposite());
+                }
             }
             UiMessage::Transfer(ev) => match ev {
                 TransferEvent::Progress(prog) => {
@@ -2464,8 +2482,7 @@ impl RustCommanderWorkspace {
             return;
         };
         let src_len = self.model.pane(src_pane).tabs.tabs().len();
-        let src_locked = src_tab.lock_mode.is_locked();
-        let can_move = src_len > 1 && !src_locked;
+        let can_move = src_len > 1;
 
         self.model
             .pane_mut(dst_pane)
@@ -2478,19 +2495,11 @@ impl RustCommanderWorkspace {
                     .model
                     .pane_mut(src_pane)
                     .tabs
-                    .remove_tab_for_transfer(src_idx);
+                    .remove_tab_for_transfer(src_idx, true);
                 self.status_note = t(locale, TextKey::TabDropMovedNote).into();
                 self.reload_pane(src_pane);
             } else {
-                self.status_note = t(
-                    locale,
-                    if src_locked {
-                        TextKey::TabDropFallbackCopyLocked
-                    } else {
-                        TextKey::TabDropFallbackCopyLast
-                    },
-                )
-                .into();
+                self.status_note = t(locale, TextKey::TabDropFallbackCopyLast).into();
             }
         } else {
             self.status_note = t(locale, TextKey::TabDropCopiedNote).into();
@@ -2501,6 +2510,129 @@ impl RustCommanderWorkspace {
         self.reload_pane(dst_pane);
         self.sync_watched_dirs();
         self.persist_state();
+    }
+
+    pub(crate) fn request_close_tab(&mut self, pane: PaneId, index: usize) {
+        let tabs = self.model.pane(pane).tabs.tabs();
+        if tabs.len() <= 1 || index >= tabs.len() {
+            return;
+        }
+        if tabs[index].lock_mode.is_locked() {
+            let title = tabs[index].display_title();
+            self.modal_pos = None;
+            self.modal = ActiveModal::ConfirmCloseLockedTab {
+                pane,
+                tab_index: index,
+                title,
+            };
+            return;
+        }
+        if let TabCloseResult::Closed(_) = self.model.pane_mut(pane).tabs.close_tab(index) {
+            self.pending_sync_filter = true;
+            self.reload_pane(pane);
+            self.sync_watched_dirs();
+            self.persist_state();
+        }
+    }
+
+    pub(crate) fn open_native_sendto_for_selection(
+        &mut self,
+        pane: PaneId,
+        target: Option<PathBuf>,
+    ) {
+        let paths: Vec<PathBuf> = {
+            let pstate = self.model.pane(pane);
+            let sel = pstate.explicit_selection_in_order();
+            if !sel.is_empty() {
+                sel
+            } else if let Some(t) = target {
+                vec![t]
+            } else {
+                Vec::new()
+            }
+        };
+        if paths.is_empty() {
+            return;
+        }
+        let _ = show_native_sendto_menu(&paths);
+    }
+
+    pub(crate) fn compress_selection_to_zip(&mut self, pane: PaneId, target: PathBuf) {
+        let locale = self.config.locale;
+        let sources: Vec<PathBuf> = {
+            let pstate = self.model.pane(pane);
+            let sel = pstate.explicit_selection_in_order();
+            if !sel.is_empty() && sel.contains(&target) {
+                sel
+            } else {
+                vec![target.clone()]
+            }
+        };
+        let Some(dst_dir) = self
+            .model
+            .pane(pane)
+            .current_path()
+            .as_local()
+            .map(PathBuf::from)
+            .or_else(|| target.parent().map(PathBuf::from))
+        else {
+            return;
+        };
+        let out_zip = default_zip_output_path(&sources, &dst_dir);
+        let out_name = out_zip
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.status_note = t(locale, TextKey::StatusCompressing).into();
+        let tx = self.msg_tx.clone();
+        self.rt.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || compress_to_zip(&sources, &out_zip))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r.map_err(|e| e.to_string()));
+            let message = match res {
+                Ok(_) => format!("{}: {out_name}", t(locale, TextKey::StatusCompressedDone)),
+                Err(e) => e,
+            };
+            let _ = tx.send(UiMessage::ArchiveFinished { pane, message });
+        });
+    }
+
+    pub(crate) fn extract_archive_file(
+        &mut self,
+        pane: PaneId,
+        archive_path: PathBuf,
+        into_subfolder: bool,
+    ) {
+        let locale = self.config.locale;
+        let Some(parent) = archive_path.parent().map(PathBuf::from) else {
+            return;
+        };
+        if detect_archive_format(&archive_path).is_none() {
+            return;
+        }
+        let dst_dir = if into_subfolder {
+            parent.join(archive_stem(&archive_path))
+        } else {
+            parent
+        };
+        let dst_label = dst_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| dst_dir.to_string_lossy().into_owned());
+        self.status_note = t(locale, TextKey::StatusExtracting).into();
+        let tx = self.msg_tx.clone();
+        self.rt.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || extract_archive(&archive_path, &dst_dir))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r.map_err(|e| e.to_string()));
+            let message = match res {
+                Ok(_) => format!("{}: {dst_label}", t(locale, TextKey::StatusExtractedDone)),
+                Err(e) => e,
+            };
+            let _ = tx.send(UiMessage::ArchiveFinished { pane, message });
+        });
     }
 
     pub(crate) fn open_native_menu_for_selection(&mut self, pane: PaneId, target: Option<PathBuf>) {
@@ -3076,13 +3208,7 @@ impl RustCommanderWorkspace {
                 .on_mouse_down(
                     MouseButton::Middle,
                     cx.listener(move |this, _ev, _w, cx| {
-                        if let TabCloseResult::Closed(_) =
-                            this.model.pane_mut(pane).tabs.close_tab(idx)
-                        {
-                            this.pending_sync_filter = true;
-                            this.reload_pane(pane);
-                            this.persist_state();
-                        }
+                        this.request_close_tab(pane, idx);
                         cx.notify();
                     }),
                 )
@@ -4842,7 +4968,7 @@ pub(crate) fn ctx_divider(pal: Palette) -> impl IntoElement {
 pub(crate) fn ctx_menu_item(
     id: &'static str,
     icon: Option<IconName>,
-    label: &'static str,
+    label: impl Into<SharedString>,
     shortcut: Option<SharedString>,
     checked: bool,
     ui_fs: f32,
@@ -4881,7 +5007,7 @@ pub(crate) fn ctx_menu_item(
                     )
                 }),
         )
-        .child(div().flex_1().child(label))
+        .child(div().flex_1().child(label.into()))
         .when_some(shortcut, |d, sc| {
             d.child(
                 div()
@@ -5830,6 +5956,22 @@ impl Render for RustCommanderWorkspace {
                         cx.notify();
                         return;
                     }
+                    if let ActiveModal::ConfirmCloseLockedTab {
+                        pane, tab_index, ..
+                    } = this.modal.clone()
+                    {
+                        if let TabCloseResult::Closed(_) =
+                            this.model.pane_mut(pane).tabs.force_close_tab(tab_index)
+                        {
+                            this.pending_sync_filter = true;
+                            this.reload_pane(pane);
+                            this.sync_watched_dirs();
+                            this.persist_state();
+                        }
+                        this.close_modal(window, cx);
+                        cx.notify();
+                        return;
+                    }
                 }
 
                 // Special F2 toggle inside Rename modal: stem <-> full filename selection.
@@ -6085,13 +6227,7 @@ impl Render for RustCommanderWorkspace {
                     }
                 } else if primary && key == "w" {
                     let idx = this.model.pane(pane).tabs.active_index();
-                    if let TabCloseResult::Closed(_) = this.model.pane_mut(pane).tabs.close_tab(idx)
-                    {
-                        this.pending_sync_filter = true;
-                        this.reload_pane(pane);
-                        this.sync_watched_dirs();
-                        this.persist_state();
-                    }
+                    this.request_close_tab(pane, idx);
                 } else if !primary && !m.alt && key.len() == 1 {
                     let mut q = this.model.pane(pane).quick_filter().to_string();
                     q.push_str(key);
