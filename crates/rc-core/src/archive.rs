@@ -1,12 +1,18 @@
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
 use walkdir::WalkDir;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+const STREAM_CHUNK: usize = 256 * 1024;
 
 #[derive(Debug, Error)]
 pub enum ArchiveError {
@@ -22,6 +28,8 @@ pub enum ArchiveError {
     ToolNotFound,
     #[error("archive command failed: {0}")]
     CommandFailed(String),
+    #[error("archive operation cancelled")]
+    Cancelled,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +37,18 @@ pub enum ArchiveFormat {
     Zip,
     Tar,
     SevenZipOrRar,
+}
+
+#[derive(Debug, Clone)]
+pub struct ArchiveProgress {
+    pub is_compress: bool,
+    pub archive_name: String,
+    pub current_file: String,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub files_done: usize,
+    pub files_total: usize,
+    pub indeterminate: bool,
 }
 
 /// Detect whether `path` is a supported archive format based on extension.
@@ -112,85 +132,326 @@ pub fn default_zip_output_path(sources: &[PathBuf], dst_dir: &Path) -> PathBuf {
     unique_zip_path(dst_dir, &base_stem)
 }
 
-/// Compress `sources` (files and/or directories) into a single UTF-8 `.zip` archive.
-pub fn compress_to_zip(sources: &[PathBuf], out_zip: &Path) -> Result<PathBuf, ArchiveError> {
-    if sources.is_empty() {
-        return Err(ArchiveError::EmptySelection);
-    }
-    let file = File::create(out_zip)?;
-    let mut writer = ZipWriter::new(file);
-    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-
+fn scan_sources(sources: &[PathBuf]) -> (usize, u64) {
+    let mut files = 0usize;
+    let mut bytes = 0u64;
     for src in sources {
         if src.is_dir() {
-            let root_parent = src.parent().unwrap_or(src);
-            for entry in WalkDir::new(src).follow_links(false) {
-                let entry = match entry {
-                    Ok(e) => e,
-                    Err(_) => continue,
-                };
-                let path = entry.path();
-                let Ok(rel) = path.strip_prefix(root_parent) else {
-                    continue;
-                };
-                let rel_str = rel
-                    .components()
-                    .map(|c| c.as_os_str().to_string_lossy())
-                    .collect::<Vec<_>>()
-                    .join("/");
-                if rel_str.is_empty() {
-                    continue;
-                }
-                if entry.file_type().is_symlink() {
-                    continue;
-                }
-                if entry.file_type().is_dir() {
-                    let dir_name = if rel_str.ends_with('/') {
-                        rel_str
-                    } else {
-                        format!("{rel_str}/")
-                    };
-                    writer.add_directory(dir_name, options)?;
-                } else if entry.file_type().is_file() {
-                    writer.start_file(rel_str, options)?;
-                    let mut src_file = File::open(path)?;
-                    io::copy(&mut src_file, &mut writer)?;
+            for entry in WalkDir::new(src).follow_links(false).into_iter().flatten() {
+                if entry.file_type().is_file() {
+                    files += 1;
+                    if let Ok(meta) = entry.metadata() {
+                        bytes = bytes.saturating_add(meta.len());
+                    }
                 }
             }
         } else if src.is_file() {
-            let name = src
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "file".to_string());
-            writer.start_file(name, options)?;
-            let mut src_file = File::open(src)?;
-            io::copy(&mut src_file, &mut writer)?;
+            files += 1;
+            if let Ok(meta) = fs::metadata(src) {
+                bytes = bytes.saturating_add(meta.len());
+            }
         }
     }
+    (files, bytes)
+}
 
-    writer.finish()?;
+fn copy_stream_with_progress<R: Read, W: Write, F>(
+    reader: &mut R,
+    writer: &mut W,
+    cancel: &AtomicBool,
+    bytes_done: &mut u64,
+    last_emit: &mut Instant,
+    mut emit: F,
+) -> Result<(), ArchiveError>
+where
+    F: FnMut(u64),
+{
+    let mut buf = vec![0u8; STREAM_CHUNK];
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ArchiveError::Cancelled);
+        }
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n])?;
+        *bytes_done = bytes_done.saturating_add(n as u64);
+        if last_emit.elapsed().as_millis() >= 60 {
+            *last_emit = Instant::now();
+            emit(*bytes_done);
+        }
+    }
+    Ok(())
+}
+
+/// Compress `sources` (files and/or directories) into a single UTF-8 `.zip` archive.
+pub fn compress_to_zip(sources: &[PathBuf], out_zip: &Path) -> Result<PathBuf, ArchiveError> {
+    compress_to_zip_with_progress(sources, out_zip, &Arc::new(AtomicBool::new(false)), |_| {})
+}
+
+/// Compress `sources` to `out_zip` with streaming progress callbacks and cancellation support.
+/// Deletes the partial `.zip` file if cancelled or if an error occurs.
+pub fn compress_to_zip_with_progress<F>(
+    sources: &[PathBuf],
+    out_zip: &Path,
+    cancel: &Arc<AtomicBool>,
+    mut on_progress: F,
+) -> Result<PathBuf, ArchiveError>
+where
+    F: FnMut(ArchiveProgress),
+{
+    if sources.is_empty() {
+        return Err(ArchiveError::EmptySelection);
+    }
+    let archive_name = out_zip
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let (files_total, bytes_total) = scan_sources(sources);
+    let mut files_done = 0usize;
+    let mut bytes_done = 0u64;
+    let mut last_emit = Instant::now();
+
+    on_progress(ArchiveProgress {
+        is_compress: true,
+        archive_name: archive_name.clone(),
+        current_file: String::new(),
+        bytes_done: 0,
+        bytes_total,
+        files_done: 0,
+        files_total,
+        indeterminate: false,
+    });
+
+    let res = (|| -> Result<(), ArchiveError> {
+        let file = File::create(out_zip)?;
+        let mut writer = ZipWriter::new(file);
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+        for src in sources {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(ArchiveError::Cancelled);
+            }
+            if src.is_dir() {
+                let root_parent = src.parent().unwrap_or(src);
+                for entry in WalkDir::new(src).follow_links(false) {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(ArchiveError::Cancelled);
+                    }
+                    let entry = match entry {
+                        Ok(e) => e,
+                        Err(_) => continue,
+                    };
+                    let path = entry.path();
+                    let Ok(rel) = path.strip_prefix(root_parent) else {
+                        continue;
+                    };
+                    let rel_str = rel
+                        .components()
+                        .map(|c| c.as_os_str().to_string_lossy())
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    if rel_str.is_empty() || entry.file_type().is_symlink() {
+                        continue;
+                    }
+                    if entry.file_type().is_dir() {
+                        let dir_name = if rel_str.ends_with('/') {
+                            rel_str
+                        } else {
+                            format!("{rel_str}/")
+                        };
+                        writer.add_directory(dir_name, options)?;
+                    } else if entry.file_type().is_file() {
+                        let cur_name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        writer.start_file(rel_str, options)?;
+                        let mut src_file = File::open(path)?;
+                        copy_stream_with_progress(
+                            &mut src_file,
+                            &mut writer,
+                            cancel,
+                            &mut bytes_done,
+                            &mut last_emit,
+                            |bd| {
+                                on_progress(ArchiveProgress {
+                                    is_compress: true,
+                                    archive_name: archive_name.clone(),
+                                    current_file: cur_name.clone(),
+                                    bytes_done: bd,
+                                    bytes_total,
+                                    files_done,
+                                    files_total,
+                                    indeterminate: false,
+                                });
+                            },
+                        )?;
+                        files_done += 1;
+                    }
+                }
+            } else if src.is_file() {
+                let name = src
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "file".to_string());
+                writer.start_file(name.clone(), options)?;
+                let mut src_file = File::open(src)?;
+                copy_stream_with_progress(
+                    &mut src_file,
+                    &mut writer,
+                    cancel,
+                    &mut bytes_done,
+                    &mut last_emit,
+                    |bd| {
+                        on_progress(ArchiveProgress {
+                            is_compress: true,
+                            archive_name: archive_name.clone(),
+                            current_file: name.clone(),
+                            bytes_done: bd,
+                            bytes_total,
+                            files_done,
+                            files_total,
+                            indeterminate: false,
+                        });
+                    },
+                )?;
+                files_done += 1;
+            }
+        }
+        writer.finish()?;
+        Ok(())
+    })();
+
+    if let Err(err) = res {
+        let _ = fs::remove_file(out_zip);
+        return Err(err);
+    }
+
+    on_progress(ArchiveProgress {
+        is_compress: true,
+        archive_name,
+        current_file: String::new(),
+        bytes_done: bytes_total.max(bytes_done),
+        bytes_total: bytes_total.max(bytes_done),
+        files_done: files_total,
+        files_total,
+        indeterminate: false,
+    });
     Ok(out_zip.to_path_buf())
 }
 
 /// Extract an archive into `dst_dir` (pure Rust for `.zip` with Zip-Slip protection;
 /// system `tar` / `7z` for other archive formats).
 pub fn extract_archive(archive_path: &Path, dst_dir: &Path) -> Result<PathBuf, ArchiveError> {
+    extract_archive_with_progress(
+        archive_path,
+        dst_dir,
+        &Arc::new(AtomicBool::new(false)),
+        |_| {},
+    )
+}
+
+/// Extract an archive into `dst_dir` with progress callbacks and cancellation support.
+pub fn extract_archive_with_progress<F>(
+    archive_path: &Path,
+    dst_dir: &Path,
+    cancel: &Arc<AtomicBool>,
+    mut on_progress: F,
+) -> Result<PathBuf, ArchiveError>
+where
+    F: FnMut(ArchiveProgress),
+{
     let format = detect_archive_format(archive_path)
         .ok_or_else(|| ArchiveError::UnsupportedFormat(archive_path.display().to_string()))?;
     fs::create_dir_all(dst_dir)?;
 
+    let archive_name = archive_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
     match format {
-        ArchiveFormat::Zip => extract_zip(archive_path, dst_dir)?,
-        ArchiveFormat::Tar => extract_with_tar(archive_path, dst_dir)?,
-        ArchiveFormat::SevenZipOrRar => extract_with_7z(archive_path, dst_dir)?,
+        ArchiveFormat::Zip => extract_zip_with_progress(
+            archive_path,
+            dst_dir,
+            &archive_name,
+            cancel,
+            &mut on_progress,
+        )?,
+        ArchiveFormat::Tar => {
+            on_progress(ArchiveProgress {
+                is_compress: false,
+                archive_name: archive_name.clone(),
+                current_file: archive_name,
+                bytes_done: 0,
+                bytes_total: 0,
+                files_done: 0,
+                files_total: 0,
+                indeterminate: true,
+            });
+            extract_with_tar(archive_path, dst_dir, cancel)?;
+        }
+        ArchiveFormat::SevenZipOrRar => {
+            on_progress(ArchiveProgress {
+                is_compress: false,
+                archive_name: archive_name.clone(),
+                current_file: archive_name,
+                bytes_done: 0,
+                bytes_total: 0,
+                files_done: 0,
+                files_total: 0,
+                indeterminate: true,
+            });
+            extract_with_7z(archive_path, dst_dir, cancel)?;
+        }
     }
     Ok(dst_dir.to_path_buf())
 }
 
-fn extract_zip(archive_path: &Path, dst_dir: &Path) -> Result<(), ArchiveError> {
+fn extract_zip_with_progress<F>(
+    archive_path: &Path,
+    dst_dir: &Path,
+    archive_name: &str,
+    cancel: &AtomicBool,
+    on_progress: &mut F,
+) -> Result<(), ArchiveError>
+where
+    F: FnMut(ArchiveProgress),
+{
     let file = File::open(archive_path)?;
     let mut archive = ZipArchive::new(file)?;
-    for i in 0..archive.len() {
+    let total_entries = archive.len();
+    let mut files_total = 0usize;
+    let mut bytes_total = 0u64;
+    for i in 0..total_entries {
+        if let Ok(entry) = archive.by_index_raw(i) {
+            if !entry.is_dir() {
+                files_total += 1;
+                bytes_total = bytes_total.saturating_add(entry.size());
+            }
+        }
+    }
+
+    let mut files_done = 0usize;
+    let mut bytes_done = 0u64;
+    let mut last_emit = Instant::now();
+    on_progress(ArchiveProgress {
+        is_compress: false,
+        archive_name: archive_name.to_string(),
+        current_file: String::new(),
+        bytes_done: 0,
+        bytes_total,
+        files_done: 0,
+        files_total,
+        indeterminate: false,
+    });
+
+    for i in 0..total_entries {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ArchiveError::Cancelled);
+        }
         let mut entry = archive.by_index(i)?;
         // `enclosed_name` guards against Zip-Slip path traversal (`..` / absolute paths).
         let Some(rel_path) = entry.enclosed_name() else {
@@ -200,33 +461,92 @@ fn extract_zip(archive_path: &Path, dst_dir: &Path) -> Result<(), ArchiveError> 
         if entry.is_dir() {
             fs::create_dir_all(&out_path)?;
         } else {
+            let cur_name = out_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent)?;
             }
             let mut out_file = File::create(&out_path)?;
-            io::copy(&mut entry, &mut out_file)?;
+            copy_stream_with_progress(
+                &mut entry,
+                &mut out_file,
+                cancel,
+                &mut bytes_done,
+                &mut last_emit,
+                |bd| {
+                    on_progress(ArchiveProgress {
+                        is_compress: false,
+                        archive_name: archive_name.to_string(),
+                        current_file: cur_name.clone(),
+                        bytes_done: bd,
+                        bytes_total,
+                        files_done,
+                        files_total,
+                        indeterminate: false,
+                    });
+                },
+            )?;
+            files_done += 1;
         }
     }
+    on_progress(ArchiveProgress {
+        is_compress: false,
+        archive_name: archive_name.to_string(),
+        current_file: String::new(),
+        bytes_done: bytes_total.max(bytes_done),
+        bytes_total: bytes_total.max(bytes_done),
+        files_done: files_total,
+        files_total,
+        indeterminate: false,
+    });
     Ok(())
 }
 
-fn extract_with_tar(archive_path: &Path, dst_dir: &Path) -> Result<(), ArchiveError> {
-    let status = Command::new("tar")
+fn wait_child_cancellable(
+    mut child: std::process::Child,
+    cancel: &AtomicBool,
+    label: &str,
+) -> Result<(), ArchiveError> {
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(ArchiveError::Cancelled);
+        }
+        match child.try_wait()? {
+            Some(status) if status.success() => return Ok(()),
+            Some(status) => {
+                return Err(ArchiveError::CommandFailed(format!(
+                    "{label} exited with {status}"
+                )));
+            }
+            None => thread::sleep(Duration::from_millis(80)),
+        }
+    }
+}
+
+fn extract_with_tar(
+    archive_path: &Path,
+    dst_dir: &Path,
+    cancel: &AtomicBool,
+) -> Result<(), ArchiveError> {
+    let child = Command::new("tar")
         .arg("-xf")
         .arg(archive_path)
         .arg("-C")
         .arg(dst_dir)
-        .status()
+        .spawn()
         .map_err(|_| ArchiveError::ToolNotFound)?;
-    if !status.success() {
-        return Err(ArchiveError::CommandFailed(format!(
-            "tar exited with {status}"
-        )));
-    }
-    Ok(())
+    wait_child_cancellable(child, cancel, "tar")
 }
 
-fn extract_with_7z(archive_path: &Path, dst_dir: &Path) -> Result<(), ArchiveError> {
+fn extract_with_7z(
+    archive_path: &Path,
+    dst_dir: &Path,
+    cancel: &AtomicBool,
+) -> Result<(), ArchiveError> {
     let candidates: &[&str] = if cfg!(windows) {
         &[
             "7z",
@@ -244,14 +564,9 @@ fn extract_with_7z(archive_path: &Path, dst_dir: &Path) -> Result<(), ArchiveErr
             .arg(archive_path)
             .arg(&out_arg)
             .arg("-y")
-            .status()
+            .spawn()
         {
-            Ok(st) if st.success() => return Ok(()),
-            Ok(st) => {
-                return Err(ArchiveError::CommandFailed(format!(
-                    "{bin} exited with {st}"
-                )));
-            }
+            Ok(child) => return wait_child_cancellable(child, cancel, bin),
             Err(_) => continue,
         }
     }
@@ -282,7 +597,7 @@ mod tests {
     }
 
     #[test]
-    fn compress_and_extract_zip_roundtrip() {
+    fn compress_and_extract_zip_roundtrip_with_progress() {
         let tmp = tempfile::tempdir().unwrap();
         let src_dir = tmp.path().join("demo");
         let nested = src_dir.join("sub");
@@ -293,11 +608,28 @@ mod tests {
         fs::write(&standalone, b"solo").unwrap();
 
         let out_zip = default_zip_output_path(&[src_dir.clone(), standalone.clone()], tmp.path());
-        compress_to_zip(&[src_dir, standalone], &out_zip).unwrap();
+        let mut comp_events = Vec::new();
+        compress_to_zip_with_progress(
+            &[src_dir, standalone],
+            &out_zip,
+            &Arc::new(AtomicBool::new(false)),
+            |p| comp_events.push(p),
+        )
+        .unwrap();
         assert!(out_zip.exists());
+        assert!(comp_events.len() >= 2);
+        assert_eq!(comp_events.last().unwrap().files_done, 3);
 
         let extract_dir = tmp.path().join("out");
-        extract_archive(&out_zip, &extract_dir).unwrap();
+        let mut ext_events = Vec::new();
+        extract_archive_with_progress(
+            &out_zip,
+            &extract_dir,
+            &Arc::new(AtomicBool::new(false)),
+            |p| ext_events.push(p),
+        )
+        .unwrap();
+        assert!(ext_events.len() >= 2);
         assert_eq!(
             fs::read(extract_dir.join("demo/hello.txt")).unwrap(),
             b"hello zip"
@@ -307,6 +639,18 @@ mod tests {
             b"12345"
         );
         assert_eq!(fs::read(extract_dir.join("solo.txt")).unwrap(), b"solo");
+    }
+
+    #[test]
+    fn compress_cancel_cleans_up_partial_zip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = tmp.path().join("big.bin");
+        fs::write(&f, vec![7u8; 64]).unwrap();
+        let out_zip = tmp.path().join("cancelled.zip");
+        let cancel = Arc::new(AtomicBool::new(true));
+        let res = compress_to_zip_with_progress(&[f], &out_zip, &cancel, |_| {});
+        assert!(matches!(res, Err(ArchiveError::Cancelled)));
+        assert!(!out_zip.exists());
     }
 
     #[test]

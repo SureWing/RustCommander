@@ -2265,12 +2265,17 @@ impl RustCommanderWorkspace {
                                         false,
                                         ui_fs,
                                         pal,
-                                        cx.listener(move |this, _ev, window, cx| {
-                                            let t = p_send.clone();
-                                            this.close_modal(window, cx);
-                                            this.open_native_sendto_for_selection(pane, Some(t));
-                                            cx.notify();
-                                        }),
+                                        cx.listener(
+                                            move |this, ev: &gpui::MouseDownEvent, _w, cx| {
+                                                let t = p_send.clone();
+                                                this.open_sendto_submenu(
+                                                    pane,
+                                                    Some(t),
+                                                    ev.position,
+                                                );
+                                                cx.notify();
+                                            },
+                                        ),
                                     ))
                                     .child(ctx_menu_item(
                                         "ctx-more-shell",
@@ -5905,6 +5910,143 @@ impl RustCommanderWorkspace {
                                         ),
                                 ),
                         ),
+                )
+            }
+            ActiveModal::SendToMenu {
+                pane,
+                paths,
+                targets,
+                position,
+            } => {
+                let vp = window.viewport_size();
+                let menu_w = 260.0_f32;
+                let item_h = (ui_fs * 1.55 + 10.0).max(26.0);
+                let row_count = targets.len().max(1) + 2;
+                let est_h = (row_count as f32) * item_h + 24.0;
+                let x = f32::from(position.x)
+                    .min((f32::from(vp.width) - menu_w - 8.0).max(8.0))
+                    .max(8.0);
+                let y = f32::from(position.y)
+                    .min((f32::from(vp.height) - est_h - 8.0).max(8.0))
+                    .max(8.0);
+
+                let mut card = div()
+                    .id("sendto-submenu")
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(menu_w))
+                    .max_h(px((f32::from(vp.height) - 16.0).max(160.0)))
+                    .p(px(5.0))
+                    .rounded(px(8.0))
+                    .bg(pal.bg_panel)
+                    .border_1()
+                    .border_color(pal.border)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .text_size(px((ui_fs - 1.5).max(10.0)))
+                            .text_color(pal.text_muted)
+                            .child(t(locale, TextKey::CtxSendTo)),
+                    );
+
+                if targets.is_empty() {
+                    card = card.child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .text_size(px(ui_fs - 0.5))
+                            .text_color(pal.text_muted)
+                            .child(t(locale, TextKey::SendToEmpty)),
+                    );
+                } else {
+                    for (idx, tgt) in targets.into_iter().enumerate() {
+                        let paths_c = paths.clone();
+                        let label = tgt.display_name.clone();
+                        let icon = match tgt.kind {
+                            rc_platform::SendToKind::CompressedFolder => IconName::FileArchive,
+                            rc_platform::SendToKind::DesktopShortcut => IconName::ExternalLink,
+                            rc_platform::SendToKind::DocumentsFolder => IconName::Folder,
+                            _ => IconName::ArrowRight,
+                        };
+                        card = card.child(
+                            div()
+                                .id(SharedString::from(format!("sendto-item-{idx}")))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .px(px(8.0))
+                                .py(px(5.0))
+                                .rounded(px(4.0))
+                                .hover(|s| s.bg(pal.bg_row_hover))
+                                .cursor_pointer()
+                                .text_size(px(ui_fs))
+                                .text_color(pal.text_primary)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _ev, window, cx| {
+                                        let p = paths_c.clone();
+                                        let t_item = tgt.clone();
+                                        this.close_modal(window, cx);
+                                        this.invoke_sendto_item(pane, p, t_item);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    Icon::new(icon)
+                                        .flex_shrink_0()
+                                        .size(px((ui_fs + 1.0).max(12.0)))
+                                        .text_color(pal.text_secondary),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .child(SharedString::from(label)),
+                                ),
+                        );
+                    }
+                }
+
+                card = card.child(ctx_divider(pal)).child(ctx_menu_item(
+                    "sendto-open-folder",
+                    Some(IconName::FolderOpen),
+                    t(locale, TextKey::SendToOpenFolder),
+                    None,
+                    false,
+                    ui_fs,
+                    pal,
+                    cx.listener(|this, _ev, window, cx| {
+                        this.close_modal(window, cx);
+                        this.open_sendto_folder();
+                        cx.notify();
+                    }),
+                ));
+
+                Some(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, window, cx| {
+                                this.close_modal(window, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .child(card),
                 )
             }
         }

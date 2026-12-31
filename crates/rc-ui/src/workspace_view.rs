@@ -6,9 +6,9 @@ use std::time::{Duration, Instant};
 
 use flume::{Receiver, Sender};
 use gpui::{
-    div, img, prelude::*, px, relative, rgba, uniform_list, App, ClipboardItem, Context, Entity,
-    ExternalPaths, FocusHandle, Focusable, Image, ImageFormat, Modifiers, MouseButton,
-    NavigationDirection, Pixels, Point, ScrollStrategy, SharedString, StyleRefinement,
+    canvas, div, img, prelude::*, px, relative, rgba, uniform_list, App, Bounds, ClipboardItem,
+    Context, Entity, ExternalPaths, FocusHandle, Focusable, Image, ImageFormat, Modifiers,
+    MouseButton, NavigationDirection, Pixels, Point, ScrollStrategy, SharedString, StyleRefinement,
     Subscription, UniformListScrollHandle, Window, WindowBounds,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -17,25 +17,26 @@ use gpui_component::Icon;
 use gpui_kit_assets::IconName;
 use rc_core::{
     archive_stem, atomic_write_toml, calculate_folder_size, calculate_items_size_with_progress,
-    collapse_breadcrumb_segments, compress_to_zip, default_zip_output_path, detect_archive_format,
-    extract_archive, format_entry_attributes, format_entry_type, generate_copy_name,
-    hits_to_virtual_entries, rank_and_dedup_quick_jump_hits, rename_stem_range,
-    resolve_drop_intent, t, AppConfig, BuiltinSearchEngine, ColumnKind, ConflictInfo,
-    DirectoryWatcher, DragButton, DragModifiers, DropIntent, DropTargetKind, DualPaneModel,
-    FolderSizeStats, HitTestMode, HotlistConfig, KeymapConfig, Locale, PaneId, PaneState,
-    PaneTabManager, PersistedTabs, PortablePaths, QuickFilter, QuickJumpEngine, QuickJumpHit,
-    QuickJumpScope, SearchEvent, SearchHit, SearchQuery, SortDirection, SortField, SortSpec,
-    SplitLayout, TabCloseResult, TabColor, TabId, TabLockMode, TabState, TabWidthMode, TextKey,
-    ThemeMode, TransferControl, TransferEngine, TransferEvent, TransferJob, TransferKind,
-    TransferProgress, TransferStatus, WatchEvent,
+    collapse_breadcrumb_segments, compress_to_zip_with_progress, default_zip_output_path,
+    detect_archive_format, extract_archive_with_progress, format_entry_attributes,
+    format_entry_type, generate_copy_name, hits_to_virtual_entries, rank_and_dedup_quick_jump_hits,
+    rename_stem_range, resolve_drop_intent, t, AppConfig, ArchiveError, ArchiveProgress,
+    BuiltinSearchEngine, ColumnKind, ConflictInfo, DirectoryWatcher, DragButton, DragModifiers,
+    DropIntent, DropTargetKind, DualPaneModel, FolderSizeStats, HitTestMode, HotlistConfig,
+    KeymapConfig, Locale, PaneId, PaneState, PaneTabManager, PersistedTabs, PortablePaths,
+    QuickFilter, QuickJumpEngine, QuickJumpHit, QuickJumpScope, SearchEvent, SearchHit,
+    SearchQuery, SortDirection, SortField, SortSpec, SplitLayout, TabCloseResult, TabColor, TabId,
+    TabLockMode, TabState, TabWidthMode, TextKey, ThemeMode, TransferControl, TransferEngine,
+    TransferEvent, TransferJob, TransferKind, TransferProgress, TransferStatus, WatchEvent,
 };
 use rc_platform::{
-    detect_index_backend, extract_native_icon, is_default_file_manager, list_drives,
-    native_icon_cache_key, open_default, open_terminal_at, read_file_clipboard,
-    restore_default_file_manager, reveal_in_system_explorer, search_index,
-    set_default_file_manager, show_file_properties, show_native_context_menu_ex,
-    show_native_sendto_menu, trash_paths, write_file_clipboard, ClipboardFiles, ClipboardOp,
-    DriveInfo, DriveKind, IndexBackend, InstanceMessage, NativeIconData,
+    create_desktop_shortcuts, detect_index_backend, extract_native_icon, is_default_file_manager,
+    launch_sendto_target, list_drives, list_sendto_targets, native_icon_cache_key, open_default,
+    open_terminal_at, read_file_clipboard, restore_default_file_manager, reveal_in_system_explorer,
+    search_index, sendto_folder_path, set_default_file_manager, show_file_properties,
+    show_native_context_menu_ex, trash_paths, user_documents_dir, write_file_clipboard,
+    ClipboardFiles, ClipboardOp, DriveInfo, DriveKind, IndexBackend, InstanceMessage,
+    NativeIconData, SendToKind, SendToTarget,
 };
 use rc_vfs::{
     EntryKind, FileEntry, FileFlags, FileSystem, LocalFs, ReadDirOptions, VfsPath, VirtualListFs,
@@ -254,9 +255,24 @@ pub(crate) enum UiMessage {
         key: String,
         icon: Option<Arc<Image>>,
     },
+    ArchiveProgress {
+        generation: u64,
+        progress: ArchiveProgress,
+    },
     ArchiveFinished {
+        generation: u64,
         pane: PaneId,
+        output_path: Option<PathBuf>,
         message: String,
+        is_error: bool,
+        cancelled: bool,
+    },
+    ToastClear {
+        token: u64,
+    },
+    SendToDone {
+        message: String,
+        is_error: bool,
     },
     Transfer(TransferEvent),
     Search(SearchEvent),
@@ -373,6 +389,24 @@ pub(crate) enum ActiveModal {
         tab_index: usize,
         title: String,
     },
+    SendToMenu {
+        pane: PaneId,
+        paths: Vec<PathBuf>,
+        targets: Vec<SendToTarget>,
+        position: Point<Pixels>,
+    },
+}
+
+type PaneListBounds = Arc<RwLock<(Option<Bounds<Pixels>>, Option<Bounds<Pixels>>)>>;
+
+#[derive(Debug, Clone)]
+struct MarqueeState {
+    pane: PaneId,
+    origin: Point<Pixels>,
+    current: Point<Pixels>,
+    active: bool,
+    additive: bool,
+    base_selection: HashSet<PathBuf>,
 }
 
 pub struct RustCommanderWorkspace {
@@ -391,6 +425,10 @@ pub struct RustCommanderWorkspace {
     msg_rx: Receiver<UiMessage>,
     _watcher: Option<DirectoryWatcher>,
     active_transfer: Option<(TransferProgress, TransferControl)>,
+    active_archive: Option<(ArchiveProgress, Arc<AtomicBool>)>,
+    archive_gen: u64,
+    pub(crate) toast: Option<(String, bool, u64)>,
+    toast_token: u64,
     pub(crate) transfer_queue: VecDeque<(TransferKind, Vec<PathBuf>, PathBuf)>,
     next_job_id: u64,
     cut_paths: HashSet<PathBuf>,
@@ -417,6 +455,9 @@ pub struct RustCommanderWorkspace {
     created_at: Instant,
     left_scroll: UniformListScrollHandle,
     right_scroll: UniformListScrollHandle,
+    pane_list_bounds: PaneListBounds,
+    marquee: Option<MarqueeState>,
+    marquee_just_finished: bool,
     resizing_split: bool,
     resizing_column: Option<(PaneId, ColumnKind, f32, f32)>,
     /// `(pane, col, start_x, active, target_insert_slot)` while dragging a column header.
@@ -780,6 +821,10 @@ impl RustCommanderWorkspace {
             msg_rx,
             _watcher: watcher,
             active_transfer: None,
+            active_archive: None,
+            archive_gen: 0,
+            toast: None,
+            toast_token: 0,
             transfer_queue: VecDeque::new(),
             next_job_id: 1,
             cut_paths: HashSet::new(),
@@ -805,6 +850,9 @@ impl RustCommanderWorkspace {
             created_at: Instant::now(),
             left_scroll: UniformListScrollHandle::new(),
             right_scroll: UniformListScrollHandle::new(),
+            pane_list_bounds: Arc::new(RwLock::new((None, None))),
+            marquee: None,
+            marquee_just_finished: false,
             resizing_split: false,
             resizing_column: None,
             dragging_column: None,
@@ -1039,13 +1087,56 @@ impl RustCommanderWorkspace {
                 self.native_icon_inflight.remove(&key);
                 self.native_icon_cache.insert(key, icon);
             }
-            UiMessage::ArchiveFinished { pane, message } => {
-                self.status_note = message;
-                self.reload_pane(pane);
-                let cur_dir = self.model.pane(pane).current_path().clone();
-                if self.model.pane(pane.opposite()).current_path() == &cur_dir {
-                    self.reload_pane(pane.opposite());
+            UiMessage::ArchiveProgress {
+                generation,
+                progress,
+            } => {
+                if generation == self.archive_gen {
+                    if let Some((cur, _)) = &mut self.active_archive {
+                        *cur = progress;
+                    }
                 }
+            }
+            UiMessage::ArchiveFinished {
+                generation,
+                pane,
+                output_path,
+                message,
+                is_error,
+                cancelled,
+            } => {
+                if generation == self.archive_gen {
+                    self.active_archive = None;
+                }
+                self.status_note = message.clone();
+                if let Some(out_path) = output_path {
+                    if let Some(name) = out_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                    {
+                        let pstate = self.model.pane_mut(pane);
+                        pstate.pending_cursor_name = Some(name);
+                        pstate.selected_paths.clear();
+                        pstate.selected_paths.insert(out_path.clone());
+                        pstate.selection_anchor = None;
+                        self.set_pending_select_flag(pane, true);
+                    }
+                    self.reload_pane(pane);
+                    let cur_dir = self.model.pane(pane).current_path().clone();
+                    if self.model.pane(pane.opposite()).current_path() == &cur_dir {
+                        self.reload_pane(pane.opposite());
+                    }
+                }
+                self.show_toast(message, is_error && !cancelled);
+            }
+            UiMessage::ToastClear { token } => {
+                if self.toast.as_ref().is_some_and(|(_, _, t)| *t == token) {
+                    self.toast = None;
+                }
+            }
+            UiMessage::SendToDone { message, is_error } => {
+                self.status_note = message.clone();
+                self.show_toast(message, is_error);
             }
             UiMessage::Transfer(ev) => match ev {
                 TransferEvent::Progress(prog) => {
@@ -2535,10 +2626,22 @@ impl RustCommanderWorkspace {
         }
     }
 
-    pub(crate) fn open_native_sendto_for_selection(
+    pub(crate) fn show_toast(&mut self, message: String, is_error: bool) {
+        self.toast_token = self.toast_token.wrapping_add(1);
+        let token = self.toast_token;
+        self.toast = Some((message, is_error, token));
+        let tx = self.msg_tx.clone();
+        self.rt.spawn(async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let _ = tx.send(UiMessage::ToastClear { token });
+        });
+    }
+
+    pub(crate) fn open_sendto_submenu(
         &mut self,
         pane: PaneId,
         target: Option<PathBuf>,
+        position: Point<Pixels>,
     ) {
         let paths: Vec<PathBuf> = {
             let pstate = self.model.pane(pane);
@@ -2554,11 +2657,84 @@ impl RustCommanderWorkspace {
         if paths.is_empty() {
             return;
         }
-        let _ = show_native_sendto_menu(&paths);
+        let targets = list_sendto_targets();
+        self.modal = ActiveModal::SendToMenu {
+            pane,
+            paths,
+            targets,
+            position,
+        };
+    }
+
+    pub(crate) fn invoke_sendto_item(
+        &mut self,
+        pane: PaneId,
+        paths: Vec<PathBuf>,
+        target: SendToTarget,
+    ) {
+        let locale = self.config.locale;
+        match target.kind {
+            SendToKind::CompressedFolder => {
+                if let Some(first) = paths.first().cloned() {
+                    self.compress_selection_to_zip_with_sources(pane, paths, first);
+                }
+            }
+            SendToKind::DesktopShortcut => {
+                let tx = self.msg_tx.clone();
+                let ok_msg = t(locale, TextKey::SendToShortcutsCreated).to_string();
+                self.rt.spawn(async move {
+                    let res = tokio::task::spawn_blocking(move || create_desktop_shortcuts(&paths))
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r.map_err(|e| e.to_string()));
+                    match res {
+                        Ok(()) => {
+                            let _ = tx.send(UiMessage::SendToDone {
+                                message: ok_msg,
+                                is_error: false,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiMessage::SendToDone {
+                                message: e,
+                                is_error: true,
+                            });
+                        }
+                    }
+                });
+            }
+            SendToKind::DocumentsFolder => {
+                if let Some(docs) = user_documents_dir() {
+                    self.start_transfer(TransferKind::Copy, paths, docs);
+                } else {
+                    self.show_toast("Documents folder not found".into(), true);
+                }
+            }
+            SendToKind::ExecutableOrLink | SendToKind::Other => {
+                match launch_sendto_target(&target.path, &paths) {
+                    Ok(()) => {
+                        self.show_toast(
+                            format!("{}: {}", t(locale, TextKey::CtxSendTo), target.display_name),
+                            false,
+                        );
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        self.status_note = msg.clone();
+                        self.show_toast(msg, true);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn open_sendto_folder(&mut self) {
+        if let Some(dir) = sendto_folder_path() {
+            let _ = open_default(&dir);
+        }
     }
 
     pub(crate) fn compress_selection_to_zip(&mut self, pane: PaneId, target: PathBuf) {
-        let locale = self.config.locale;
         let sources: Vec<PathBuf> = {
             let pstate = self.model.pane(pane);
             let sel = pstate.explicit_selection_in_order();
@@ -2568,13 +2744,23 @@ impl RustCommanderWorkspace {
                 vec![target.clone()]
             }
         };
+        self.compress_selection_to_zip_with_sources(pane, sources, target);
+    }
+
+    pub(crate) fn compress_selection_to_zip_with_sources(
+        &mut self,
+        pane: PaneId,
+        sources: Vec<PathBuf>,
+        fallback_target: PathBuf,
+    ) {
+        let locale = self.config.locale;
         let Some(dst_dir) = self
             .model
             .pane(pane)
             .current_path()
             .as_local()
             .map(PathBuf::from)
-            .or_else(|| target.parent().map(PathBuf::from))
+            .or_else(|| fallback_target.parent().map(PathBuf::from))
         else {
             return;
         };
@@ -2583,18 +2769,61 @@ impl RustCommanderWorkspace {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        self.status_note = t(locale, TextKey::StatusCompressing).into();
+        self.archive_gen = self.archive_gen.wrapping_add(1);
+        let generation = self.archive_gen;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.active_archive = Some((
+            ArchiveProgress {
+                is_compress: true,
+                archive_name: out_name.clone(),
+                current_file: String::new(),
+                bytes_done: 0,
+                bytes_total: 0,
+                files_done: 0,
+                files_total: 0,
+                indeterminate: false,
+            },
+            cancel.clone(),
+        ));
+        self.status_note = format!("{}: {out_name}", t(locale, TextKey::StatusCompressing));
         let tx = self.msg_tx.clone();
+        let tx_prog = tx.clone();
+        let out_zip_ret = out_zip.clone();
         self.rt.spawn(async move {
-            let res = tokio::task::spawn_blocking(move || compress_to_zip(&sources, &out_zip))
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|r| r.map_err(|e| e.to_string()));
-            let message = match res {
-                Ok(_) => format!("{}: {out_name}", t(locale, TextKey::StatusCompressedDone)),
-                Err(e) => e,
+            let res = tokio::task::spawn_blocking(move || {
+                compress_to_zip_with_progress(&sources, &out_zip, &cancel, move |progress| {
+                    let _ = tx_prog.send(UiMessage::ArchiveProgress {
+                        generation,
+                        progress,
+                    });
+                })
+            })
+            .await
+            .map_err(|e| ArchiveError::CommandFailed(e.to_string()))
+            .and_then(|r| r);
+            let (output_path, message, is_error, cancelled) = match res {
+                Ok(_) => (
+                    Some(out_zip_ret),
+                    format!("{}: {out_name}", t(locale, TextKey::StatusCompressedDone)),
+                    false,
+                    false,
+                ),
+                Err(ArchiveError::Cancelled) => (
+                    None,
+                    t(locale, TextKey::ArchiveCancelled).to_string(),
+                    false,
+                    true,
+                ),
+                Err(e) => (None, e.to_string(), true, false),
             };
-            let _ = tx.send(UiMessage::ArchiveFinished { pane, message });
+            let _ = tx.send(UiMessage::ArchiveFinished {
+                generation,
+                pane,
+                output_path,
+                message,
+                is_error,
+                cancelled,
+            });
         });
     }
 
@@ -2616,23 +2845,147 @@ impl RustCommanderWorkspace {
         } else {
             parent
         };
+        let archive_name = archive_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let dst_label = dst_dir
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| dst_dir.to_string_lossy().into_owned());
+        let select_target = if into_subfolder {
+            Some(dst_dir.clone())
+        } else {
+            None
+        };
+        self.archive_gen = self.archive_gen.wrapping_add(1);
+        let generation = self.archive_gen;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.active_archive = Some((
+            ArchiveProgress {
+                is_compress: false,
+                archive_name,
+                current_file: String::new(),
+                bytes_done: 0,
+                bytes_total: 0,
+                files_done: 0,
+                files_total: 0,
+                indeterminate: false,
+            },
+            cancel.clone(),
+        ));
         self.status_note = t(locale, TextKey::StatusExtracting).into();
         let tx = self.msg_tx.clone();
+        let tx_prog = tx.clone();
         self.rt.spawn(async move {
-            let res = tokio::task::spawn_blocking(move || extract_archive(&archive_path, &dst_dir))
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|r| r.map_err(|e| e.to_string()));
-            let message = match res {
-                Ok(_) => format!("{}: {dst_label}", t(locale, TextKey::StatusExtractedDone)),
-                Err(e) => e,
+            let res = tokio::task::spawn_blocking(move || {
+                extract_archive_with_progress(&archive_path, &dst_dir, &cancel, move |progress| {
+                    let _ = tx_prog.send(UiMessage::ArchiveProgress {
+                        generation,
+                        progress,
+                    });
+                })
+            })
+            .await
+            .map_err(|e| ArchiveError::CommandFailed(e.to_string()))
+            .and_then(|r| r);
+            let (output_path, message, is_error, cancelled) = match res {
+                Ok(_) => (
+                    select_target,
+                    format!("{}: {dst_label}", t(locale, TextKey::StatusExtractedDone)),
+                    false,
+                    false,
+                ),
+                Err(ArchiveError::Cancelled) => (
+                    None,
+                    t(locale, TextKey::ArchiveCancelled).to_string(),
+                    false,
+                    true,
+                ),
+                Err(e) => (None, e.to_string(), true, false),
             };
-            let _ = tx.send(UiMessage::ArchiveFinished { pane, message });
+            let _ = tx.send(UiMessage::ArchiveFinished {
+                generation,
+                pane,
+                output_path,
+                message,
+                is_error,
+                cancelled,
+            });
         });
+    }
+
+    fn update_marquee_selection(&mut self, cur_pos: Point<Pixels>) {
+        let Some(mut m) = self.marquee.clone() else {
+            return;
+        };
+        m.current = cur_pos;
+        let dx = f32::from(m.current.x) - f32::from(m.origin.x);
+        let dy = f32::from(m.current.y) - f32::from(m.origin.y);
+        if !m.active && (dx.abs() >= 5.0 || dy.abs() >= 5.0) {
+            m.active = true;
+            self.last_empty_click = None;
+        }
+        if m.active {
+            let bounds_opt = self
+                .pane_list_bounds
+                .read()
+                .ok()
+                .and_then(|g| match m.pane {
+                    PaneId::Left => g.0,
+                    PaneId::Right => g.1,
+                });
+            if let Some(bounds) = bounds_opt {
+                let row_h = self.config.row_height.max(1.0);
+                let top_y = f32::from(bounds.top());
+                let bot_y = f32::from(bounds.bottom());
+                let cur_y = f32::from(m.current.y);
+                let base_handle = self.scroll_handle(m.pane).0.borrow().base_handle.clone();
+                let mut offset = base_handle.offset();
+                let max_off = base_handle.max_offset();
+                if cur_y < top_y + 24.0 && f32::from(offset.y) < 0.0 {
+                    let ny = (f32::from(offset.y) + row_h * 0.6).min(0.0);
+                    offset.y = px(ny);
+                    base_handle.set_offset(offset);
+                } else if cur_y > bot_y - 24.0 && -f32::from(offset.y) < f32::from(max_off.y) {
+                    let ny = (f32::from(offset.y) - row_h * 0.6).max(-f32::from(max_off.y));
+                    offset.y = px(ny);
+                    base_handle.set_offset(offset);
+                }
+
+                let scroll_y = (-f32::from(base_handle.offset().y)).max(0.0);
+                let min_y = f32::from(m.origin.y).min(cur_y) - top_y + scroll_y;
+                let max_y = f32::from(m.origin.y).max(cur_y) - top_y + scroll_y;
+                let is_drives = matches!(self.model.pane(m.pane).current_path(), VfsPath::Drives);
+                let entry_offset = if is_drives { 0usize } else { 1usize };
+
+                let pstate = self.model.pane_mut(m.pane);
+                let mut next_sel = if m.additive {
+                    m.base_selection.clone()
+                } else {
+                    HashSet::new()
+                };
+                let mut last_hit = None;
+                for (i, &raw_idx) in pstate.visible_indices.iter().enumerate() {
+                    let row_top = (entry_offset + i) as f32 * row_h;
+                    let row_bot = row_top + row_h;
+                    if row_bot > min_y && row_top < max_y {
+                        let path = pstate.entries[raw_idx].path.clone();
+                        if m.additive && m.base_selection.contains(&path) {
+                            next_sel.remove(&path);
+                        } else {
+                            next_sel.insert(path);
+                        }
+                        last_hit = Some(i);
+                    }
+                }
+                pstate.selected_paths = next_sel;
+                if let Some(hit) = last_hit {
+                    pstate.cursor_index = hit;
+                }
+            }
+        }
+        self.marquee = Some(m);
     }
 
     pub(crate) fn open_native_menu_for_selection(&mut self, pane: PaneId, target: Option<PathBuf>) {
@@ -2845,6 +3198,10 @@ impl RustCommanderWorkspace {
         pos: Point<Pixels>,
         click_count: usize,
     ) {
+        if self.marquee_just_finished {
+            self.marquee_just_finished = false;
+            return;
+        }
         if self.item_click_consumed_pos.take() == Some(pos) {
             return;
         }
@@ -4431,8 +4788,8 @@ impl RustCommanderWorkspace {
                     };
                     let (name_drag, row_drag) = if is_drives_view {
                         (None, None)
-                    } else if hit_mode == HitTestMode::FullRow {
-                        (None, Some(make_drag_payload()))
+                    } else if hit_mode == HitTestMode::FullRow && selected.contains(&path_drag) {
+                        (Some(make_drag_payload()), Some(make_drag_payload()))
                     } else {
                         (Some(make_drag_payload()), None)
                     };
@@ -4790,6 +5147,14 @@ impl RustCommanderWorkspace {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &gpui::MouseDownEvent, _w, cx| {
+                    this.marquee = Some(MarqueeState {
+                        pane,
+                        origin: ev.position,
+                        current: ev.position,
+                        active: false,
+                        additive: ev.modifiers.control || ev.modifiers.platform,
+                        base_selection: this.model.pane(pane).selected_paths.clone(),
+                    });
                     this.handle_empty_space_mouse_down(pane, ev.position, ev.click_count);
                     cx.notify();
                 }),
@@ -4819,6 +5184,52 @@ impl RustCommanderWorkspace {
             )
             .child(list);
 
+        let bounds_store = self.pane_list_bounds.clone();
+        let bounds_probe = canvas(
+            move |bounds, _w, _cx| {
+                if let Ok(mut g) = bounds_store.write() {
+                    match pane {
+                        PaneId::Left => g.0 = Some(bounds),
+                        PaneId::Right => g.1 = Some(bounds),
+                    }
+                }
+            },
+            |_bounds, _state, _w, _cx| {},
+        )
+        .absolute()
+        .inset_0();
+
+        let marquee_overlay = self.marquee.as_ref().and_then(|m| {
+            if m.pane != pane || !m.active {
+                return None;
+            }
+            let b = self.pane_list_bounds.read().ok().and_then(|g| match pane {
+                PaneId::Left => g.0,
+                PaneId::Right => g.1,
+            })?;
+            let x0 = f32::from(m.origin.x).min(f32::from(m.current.x));
+            let y0 = f32::from(m.origin.y).min(f32::from(m.current.y));
+            let x1 = f32::from(m.origin.x).max(f32::from(m.current.x));
+            let y1 = f32::from(m.origin.y).max(f32::from(m.current.y));
+            let rel_x = (x0 - f32::from(b.left())).max(0.0);
+            let rel_y = (y0 - f32::from(b.top())).max(0.0);
+            let w = (x1.min(f32::from(b.right())) - (f32::from(b.left()) + rel_x)).max(1.0);
+            let h = (y1.min(f32::from(b.bottom())) - (f32::from(b.top()) + rel_y)).max(1.0);
+            let mut fill = pal.accent;
+            fill.a = 0.16;
+            Some(
+                div()
+                    .absolute()
+                    .left(px(rel_x))
+                    .top(px(rel_y))
+                    .w(px(w))
+                    .h(px(h))
+                    .bg(fill)
+                    .border_1()
+                    .border_color(pal.accent),
+            )
+        });
+
         let list_wrap = div()
             .relative()
             .flex()
@@ -4826,7 +5237,10 @@ impl RustCommanderWorkspace {
             .flex_1()
             .min_h(px(0.0))
             .w_full()
+            .overflow_hidden()
             .child(list_area)
+            .child(bounds_probe)
+            .when_some(marquee_overlay, |d, m| d.child(m))
             .child(
                 Scrollbar::vertical(&scroll_handle)
                     .id(SharedString::from(format!("vscroll-{pane:?}")))
@@ -5736,6 +6150,130 @@ impl Render for RustCommanderWorkspace {
             );
         }
 
+        if let Some((aprog, acancel)) = self.active_archive.clone() {
+            let pct = if aprog.indeterminate {
+                0
+            } else if aprog.bytes_total > 0 {
+                ((aprog.bytes_done as f64 / aprog.bytes_total as f64) * 100.0).clamp(0.0, 100.0)
+                    as u32
+            } else if aprog.files_total > 0 {
+                ((aprog.files_done as f64 / aprog.files_total as f64) * 100.0).clamp(0.0, 100.0)
+                    as u32
+            } else {
+                0
+            };
+            let op_label = t(
+                locale,
+                if aprog.is_compress {
+                    TextKey::ArchiveLabelCompress
+                } else {
+                    TextKey::ArchiveLabelExtract
+                },
+            );
+            let files_part = if aprog.files_total > 0 {
+                format!(" ({}/{})", aprog.files_done, aprog.files_total)
+            } else {
+                String::new()
+            };
+            let bar_ratio = if aprog.indeterminate {
+                0.35_f32
+            } else {
+                (pct as f32 / 100.0).clamp(0.0, 1.0)
+            };
+            let label_text = if aprog.indeterminate {
+                format!("{op_label} {}...", aprog.archive_name)
+            } else {
+                format!("{op_label} {}{files_part}: {pct}%", aprog.archive_name)
+            };
+            status_bar = status_bar.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(SharedString::from(label_text))
+                    .child(
+                        div()
+                            .w(px(108.0))
+                            .h(px(6.0))
+                            .rounded_full()
+                            .bg(pal.border)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(bar_ratio))
+                                    .rounded_full()
+                                    .bg(pal.accent),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("arc-cancel")
+                            .cursor_pointer()
+                            .text_color(pal.danger)
+                            .child(t(locale, TextKey::Cancel))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |_this, _ev, _w, cx| {
+                                    acancel.store(true, Ordering::Relaxed);
+                                    cx.notify();
+                                }),
+                            ),
+                    ),
+            );
+        }
+
+        let toast_el = self.toast.as_ref().map(|(msg, is_error, _)| {
+            let (bg, border, icon_name, icon_col) = if *is_error {
+                (pal.bg_panel, pal.danger, IconName::Info, pal.danger)
+            } else {
+                (pal.bg_panel, pal.success, IconName::Check, pal.success)
+            };
+            div()
+                .id("rc-toast")
+                .absolute()
+                .right(px(14.0))
+                .bottom(px((ui_fs + 24.0).max(36.0)))
+                .max_w(px(420.0))
+                .px(px(12.0))
+                .py(px(8.0))
+                .rounded(px(8.0))
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .shadow_lg()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev, _w, cx| {
+                        this.toast = None;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    Icon::new(icon_name)
+                        .flex_shrink_0()
+                        .size(px(14.0))
+                        .text_color(icon_col),
+                )
+                .child(
+                    div()
+                        .text_size(px(ui_fs - 0.5))
+                        .text_color(pal.text_primary)
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(SharedString::from(msg.clone())),
+                )
+        });
+
         let modal = self.render_modal(window, pal, cx);
 
         div()
@@ -5874,6 +6412,20 @@ impl Render for RustCommanderWorkspace {
                     cx.notify();
                     return;
                 }
+                if let Some(m) = &this.marquee {
+                    if cx.has_active_drag() || ev.pressed_button != Some(MouseButton::Left) {
+                        if m.active {
+                            this.marquee_just_finished = true;
+                        }
+                        this.marquee = None;
+                        cx.notify();
+                        return;
+                    }
+                    let pos = ev.position;
+                    this.update_marquee_selection(pos);
+                    cx.notify();
+                    return;
+                }
                 if cx.has_active_drag() && this.drag_hover != this.drag_hover_candidate {
                     this.drag_hover = this.drag_hover_candidate.clone();
                     this.sync_drag_feedback();
@@ -5884,6 +6436,12 @@ impl Render for RustCommanderWorkspace {
                 MouseButton::Left,
                 cx.listener(|this, _ev, _w, cx| {
                     let mut changed = false;
+                    if let Some(m) = this.marquee.take() {
+                        if m.active {
+                            this.marquee_just_finished = true;
+                        }
+                        changed = true;
+                    }
                     if this.dragging_modal.take().is_some() {
                         changed = true;
                     }
@@ -6239,6 +6797,7 @@ impl Render for RustCommanderWorkspace {
             .child(toolbar)
             .child(body)
             .child(status_bar)
+            .when_some(toast_el, |d, t| d.child(t))
             .when_some(modal, |d, m| d.child(m))
     }
 }

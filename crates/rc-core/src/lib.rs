@@ -11,8 +11,9 @@ pub mod transfer;
 pub mod watcher;
 
 pub use archive::{
-    archive_stem, compress_to_zip, default_zip_output_path, detect_archive_format, extract_archive,
-    ArchiveError, ArchiveFormat,
+    archive_stem, compress_to_zip, compress_to_zip_with_progress, default_zip_output_path,
+    detect_archive_format, extract_archive, extract_archive_with_progress, ArchiveError,
+    ArchiveFormat, ArchiveProgress,
 };
 pub use config::{
     atomic_write_toml, load_toml_or_default, AppConfig, ColumnKind, ConfigError,

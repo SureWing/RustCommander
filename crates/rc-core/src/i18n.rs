@@ -309,6 +309,13 @@ pub enum TextKey {
     ConfirmCloseLockedTabTitle,
     ConfirmCloseLockedTabBody,
     ConfirmCloseLockedTabBtn,
+    // v0.2.7 sendto submenu, archive progress bar & toast
+    SendToOpenFolder,
+    SendToEmpty,
+    SendToShortcutsCreated,
+    ArchiveLabelCompress,
+    ArchiveLabelExtract,
+    ArchiveCancelled,
 }
 
 pub fn t(locale: Locale, key: TextKey) -> &'static str {
@@ -609,6 +616,12 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
             TextKey::ConfirmCloseLockedTabTitle => "关闭锁定标签",
             TextKey::ConfirmCloseLockedTabBody => "此标签已锁定，确定要关闭吗？",
             TextKey::ConfirmCloseLockedTabBtn => "确定关闭",
+            TextKey::SendToOpenFolder => "打开 SendTo 文件夹",
+            TextKey::SendToEmpty => "未找到可用的「发送到」目标",
+            TextKey::SendToShortcutsCreated => "已在桌面创建快捷方式",
+            TextKey::ArchiveLabelCompress => "压缩",
+            TextKey::ArchiveLabelExtract => "解压",
+            TextKey::ArchiveCancelled => "已取消归档操作",
         },
         Locale::EnUs => match key {
             TextKey::AppTitle => "RustCommander",
@@ -906,6 +919,12 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
             TextKey::ConfirmCloseLockedTabTitle => "Close Locked Tab",
             TextKey::ConfirmCloseLockedTabBody => "This tab is locked. Are you sure you want to close it?",
             TextKey::ConfirmCloseLockedTabBtn => "Close Tab",
+            TextKey::SendToOpenFolder => "Open SendTo Folder",
+            TextKey::SendToEmpty => "No SendTo targets found",
+            TextKey::SendToShortcutsCreated => "Created desktop shortcut(s)",
+            TextKey::ArchiveLabelCompress => "Compress",
+            TextKey::ArchiveLabelExtract => "Extract",
+            TextKey::ArchiveCancelled => "Archive operation cancelled",
         },
     }
 }
