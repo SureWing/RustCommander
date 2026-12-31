@@ -363,18 +363,25 @@ impl AppConfig {
     }
 
     pub fn clamp_metrics(&mut self) {
-        self.ui_font_size = self.ui_font_size.clamp(10.0, 20.0);
-        self.list_font_size = self.list_font_size.clamp(10.0, 24.0);
-        self.row_height = self.row_height.clamp(18.0, 48.0);
-        self.tab_fixed_width = self.tab_fixed_width.clamp(90.0, 320.0);
-        self.split_ratio = self.split_ratio.clamp(0.2, 0.8);
+        let safe_clamp = |v: f32, lo: f32, hi: f32, fallback: f32| {
+            if v.is_finite() {
+                v.clamp(lo, hi)
+            } else {
+                fallback
+            }
+        };
+        self.ui_font_size = safe_clamp(self.ui_font_size, 10.0, 20.0, 12.0);
+        self.list_font_size = safe_clamp(self.list_font_size, 10.0, 24.0, 13.0);
+        self.row_height = safe_clamp(self.row_height, 18.0, 48.0, 26.0);
+        self.tab_fixed_width = safe_clamp(self.tab_fixed_width, 90.0, 320.0, 160.0);
+        self.split_ratio = safe_clamp(self.split_ratio, 0.2, 0.8, 0.5);
         for w in self.column_widths.values_mut() {
-            *w = w.clamp(44.0, 420.0);
+            *w = safe_clamp(*w, 44.0, 420.0, 100.0);
         }
         self.left_columns.clamp_widths();
         self.right_columns.clamp_widths();
-        self.window_geometry.width = self.window_geometry.width.clamp(640.0, 7680.0);
-        self.window_geometry.height = self.window_geometry.height.clamp(420.0, 4320.0);
+        self.window_geometry.width = safe_clamp(self.window_geometry.width, 640.0, 7680.0, 1280.0);
+        self.window_geometry.height = safe_clamp(self.window_geometry.height, 420.0, 4320.0, 800.0);
     }
 
     pub fn columns(&self, pane: PaneId) -> &PaneColumnConfig {
@@ -601,10 +608,10 @@ pub fn atomic_write_toml<T: Serialize>(path: &Path, value: &T) -> Result<(), Con
         })?;
     }
     let serialized = toml::to_string_pretty(value)?;
-    let tmp = sidecar_path(path, ".tmp");
+    let tmp = sidecar_path(path, &format!(".tmp.{}", uuid::Uuid::new_v4().simple()));
     let bak = sidecar_path(path, ".bak");
 
-    {
+    let write_res = (|| -> Result<(), ConfigError> {
         let mut f = File::create(&tmp).map_err(|source| ConfigError::Io {
             path: tmp.clone(),
             source,
@@ -618,19 +625,46 @@ pub fn atomic_write_toml<T: Serialize>(path: &Path, value: &T) -> Result<(), Con
             path: tmp.clone(),
             source,
         })?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
     }
 
-    if path.exists() {
-        let _ = fs::copy(path, &bak);
+    // Only back up existing file when it is non-empty and valid TOML (never overwrite `.bak` with corrupt data).
+    if let Ok(existing) = fs::read_to_string(path) {
+        if !existing.trim().is_empty() && toml::from_str::<toml::Value>(&existing).is_ok() {
+            let _ = fs::copy(path, &bak);
+        }
     }
 
-    // Windows refuses rename over existing files in some edge cases; remove+rename fallback is guarded by `.bak`.
-    if fs::rename(&tmp, path).is_err() {
-        let _ = fs::remove_file(path);
-        fs::rename(&tmp, path).map_err(|source| ConfigError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
+    if let Err(first_err) = fs::rename(&tmp, path) {
+        if path.exists() {
+            let swap_bak = sidecar_path(path, &format!(".swap.{}", uuid::Uuid::new_v4().simple()));
+            if fs::rename(path, &swap_bak).is_err() {
+                let _ = fs::remove_file(&tmp);
+                return Err(ConfigError::Io {
+                    path: path.to_path_buf(),
+                    source: first_err,
+                });
+            }
+            if let Err(source) = fs::rename(&tmp, path) {
+                let _ = fs::rename(&swap_bak, path);
+                let _ = fs::remove_file(&tmp);
+                return Err(ConfigError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+            let _ = fs::remove_file(&swap_bak);
+        } else {
+            let _ = fs::remove_file(&tmp);
+            return Err(ConfigError::Io {
+                path: path.to_path_buf(),
+                source: first_err,
+            });
+        }
     }
     Ok(())
 }

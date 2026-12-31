@@ -158,7 +158,7 @@ pub fn search_index(
         } else {
             max_results
         };
-        cmd.arg("-l").arg(limit.to_string());
+        cmd.arg("-l").arg(limit.to_string()).arg("--");
         for t in terms {
             cmd.arg(t);
         }
@@ -190,7 +190,8 @@ pub fn search_index(
             hits.push(IndexedHit { path, is_dir });
         }
         let status = child.wait().ok()?;
-        if !status.success() && hits.is_empty() {
+        // plocate/locate exit with status 1 when there are simply no matches.
+        if !status.success() && status.code() != Some(1) && hits.is_empty() {
             return None;
         }
         Some((IndexBackend::Plocate, hits))

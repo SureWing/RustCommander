@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -180,7 +180,7 @@ impl BuiltinSearchEngine {
                         if !dent.file_type().is_some_and(|ft| ft.is_file()) {
                             return ignore::WalkState::Continue;
                         }
-                        match find_content_line(path, needle, case_sensitive) {
+                        match find_content_line(path, needle, case_sensitive, &cancel) {
                             Some((line, preview)) => (Some(line), Some(preview)),
                             None => return ignore::WalkState::Continue,
                         }
@@ -225,17 +225,28 @@ fn find_content_line(
     path: &std::path::Path,
     needle: &str,
     case_sensitive: bool,
+    cancel: &AtomicBool,
 ) -> Option<(usize, String)> {
     let meta = std::fs::metadata(path).ok()?;
     if meta.len() > MAX_CONTENT_SEARCH_BYTES {
         return None;
     }
-    let file = File::open(path).ok()?;
-    let reader = BufReader::new(file);
-    for (idx, line) in reader.lines().enumerate() {
-        let Ok(text) = line else {
-            return None; // Skip binary / non-UTF-8 files cleanly.
-        };
+    let mut file = File::open(path).ok()?;
+    // Quick binary sniff on the first 8 KiB so binary blobs are skipped cleanly.
+    let mut sniff = [0u8; 8192];
+    let n = file.read(&mut sniff).ok()?;
+    if sniff[..n].contains(&0) {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    buf.extend_from_slice(&sniff[..n]);
+    file.read_to_end(&mut buf).ok()?;
+    for (idx, raw_line) in buf.split(|&b| b == b'\n').enumerate() {
+        if idx & 0xFF == 0 && cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let line_bytes = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let text = String::from_utf8_lossy(line_bytes);
         let found = if case_sensitive {
             text.contains(needle)
         } else {

@@ -86,6 +86,7 @@ fn write_clipboard_windows(files: &ClipboardFiles) -> Result<(), PlatformError> 
         }
         let locked = GlobalLock(hmem) as *mut u8;
         if locked.is_null() {
+            let _ = windows_sys::Win32::System::Memory::GlobalFree(hmem);
             CloseClipboard();
             return Err(PlatformError::Clipboard("GlobalLock failed".into()));
         }
@@ -99,7 +100,11 @@ fn write_clipboard_windows(files: &ClipboardFiles) -> Result<(), PlatformError> 
         let dst_chars = locked.add(size_of::<DROPFILES>()) as *mut u16;
         ptr::copy_nonoverlapping(wide_list.as_ptr(), dst_chars, wide_list.len());
         GlobalUnlock(hmem);
-        SetClipboardData(CF_HDROP, hmem);
+        if SetClipboardData(CF_HDROP, hmem).is_null() {
+            let _ = windows_sys::Win32::System::Memory::GlobalFree(hmem);
+            CloseClipboard();
+            return Err(PlatformError::Clipboard("SetClipboardData failed".into()));
+        }
 
         let fmt_name: Vec<u16> = OsStr::new("Preferred DropEffect")
             .encode_wide()
@@ -116,7 +121,11 @@ fn write_clipboard_windows(files: &ClipboardFiles) -> Result<(), PlatformError> 
                         ClipboardOp::Cut => DROPEFFECT_MOVE,
                     };
                     GlobalUnlock(eff_mem);
-                    SetClipboardData(drop_fmt, eff_mem);
+                    if SetClipboardData(drop_fmt, eff_mem).is_null() {
+                        let _ = windows_sys::Win32::System::Memory::GlobalFree(eff_mem);
+                    }
+                } else {
+                    let _ = windows_sys::Win32::System::Memory::GlobalFree(eff_mem);
                 }
             }
         }
@@ -205,7 +214,7 @@ fn write_clipboard_linux(files: &ClipboardFiles) -> Result<(), PlatformError> {
     let mut payload = String::from(mode);
     for p in &files.paths {
         payload.push_str("\nfile://");
-        payload.push_str(&p.to_string_lossy());
+        payload.push_str(&encode_file_uri_path(&p.to_string_lossy()));
     }
     let try_cmd = |cmd: &str, args: &[&str]| -> bool {
         if let Ok(mut child) = Command::new(cmd)
@@ -271,7 +280,11 @@ fn read_clipboard_linux() -> Result<Option<ClipboardFiles>, PlatformError> {
         _ => return Ok(None),
     };
     let paths: Vec<PathBuf> = lines
-        .filter_map(|l| l.strip_prefix("file://"))
+        .filter_map(|l| {
+            l.strip_prefix("file://localhost")
+                .or_else(|| l.strip_prefix("file://"))
+        })
+        .map(decode_file_uri_path)
         .map(PathBuf::from)
         .collect();
     if paths.is_empty() {
@@ -349,47 +362,88 @@ function run() {
   }
   return out.join("\n");
 }"#;
-    let out = Command::new("osascript")
+    let output = Command::new("osascript")
         .args(["-l", "JavaScript", "-e", script])
         .output()
         .ok()
         .filter(|o| o.status.success());
-    if let Some(output) = out {
-        let text = String::from_utf8_lossy(&output.stdout);
-        let mut lines = text.lines();
-        let change_count = lines
-            .next()
-            .and_then(|s| s.trim().parse::<i64>().ok())
-            .unwrap_or(-1);
-        let paths: Vec<PathBuf> = lines
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .collect();
-        if !paths.is_empty() {
-            let mut op = ClipboardOp::Copy;
-            if let Ok(guard) = macos_clipboard_state().lock() {
-                if let Some((stored_op, _, stored_cc)) = guard.as_ref() {
-                    if *stored_cc != 0
-                        && *stored_cc == change_count
-                        && *stored_op == ClipboardOp::Cut
-                    {
-                        op = ClipboardOp::Cut;
-                    }
+    let Some(output) = output else {
+        return Ok(None);
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut lines = text.lines();
+    let change_count = lines
+        .next()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .unwrap_or(-1);
+    let paths: Vec<PathBuf> = lines
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    if paths.is_empty() {
+        // Pasteboard no longer holds file URLs (e.g. text was copied after a cut): clear stale state.
+        if let Ok(mut guard) = macos_clipboard_state().lock() {
+            *guard = None;
+        }
+        return Ok(None);
+    }
+    let mut op = ClipboardOp::Copy;
+    if let Ok(guard) = macos_clipboard_state().lock() {
+        if let Some((stored_op, _, stored_cc)) = guard.as_ref() {
+            if *stored_cc != 0 && *stored_cc == change_count && *stored_op == ClipboardOp::Cut {
+                op = ClipboardOp::Cut;
+            }
+        }
+    }
+    Ok(Some(ClipboardFiles { op, paths }))
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn encode_file_uri_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for b in path.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn decode_file_uri_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
                 }
             }
-            return Ok(Some(ClipboardFiles { op, paths }));
         }
+        out.push(bytes[i]);
+        i += 1;
     }
-    if let Ok(guard) = macos_clipboard_state().lock() {
-        if let Some((op, paths, _)) = guard.as_ref() {
-            if !paths.is_empty() {
-                return Ok(Some(ClipboardFiles {
-                    op: *op,
-                    paths: paths.clone(),
-                }));
-            }
-        }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_uri_encode_decode_roundtrip() {
+        let p = "/home/user/我的 文档/a #1 100%.txt";
+        let enc = encode_file_uri_path(p);
+        assert!(!enc.contains(' '));
+        assert!(!enc.contains('#'));
+        assert_eq!(decode_file_uri_path(&enc), p);
     }
-    Ok(None)
 }

@@ -1,7 +1,7 @@
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -104,7 +104,7 @@ fn unique_zip_path(parent: &Path, base_stem: &str) -> PathBuf {
             return alt;
         }
     }
-    parent.join(format!("{base_stem}.zip"))
+    parent.join(format!("{base_stem}_{}.zip", uuid::Uuid::new_v4().simple()))
 }
 
 /// Determine the output `.zip` path for compressing `sources` inside `dst_dir`.
@@ -224,16 +224,31 @@ where
         indeterminate: false,
     });
 
+    let parent_dir = out_zip.parent().unwrap_or_else(|| Path::new("."));
+    let tmp_zip = parent_dir.join(format!(".rc_zip_{}.tmp", uuid::Uuid::new_v4().simple()));
+    let out_canon = fs::canonicalize(out_zip).ok();
+
     let res = (|| -> Result<(), ArchiveError> {
-        let file = File::create(out_zip)?;
+        let file = File::create(&tmp_zip)?;
+        let tmp_canon = fs::canonicalize(&tmp_zip).ok();
         let mut writer = ZipWriter::new(file);
-        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        // Enable ZIP64 (`large_file(true)`) so >= 4 GiB files compress cleanly.
+        let options = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .large_file(true);
 
         for src in sources {
             if cancel.load(Ordering::Relaxed) {
                 return Err(ArchiveError::Cancelled);
             }
-            if src.is_dir() {
+            let Ok(src_meta) = fs::symlink_metadata(src) else {
+                continue;
+            };
+            // Never follow top-level symlinks into unrelated trees.
+            if src_meta.file_type().is_symlink() {
+                continue;
+            }
+            if src_meta.file_type().is_dir() {
                 let root_parent = src.parent().unwrap_or(src);
                 for entry in WalkDir::new(src).follow_links(false) {
                     if cancel.load(Ordering::Relaxed) {
@@ -244,6 +259,14 @@ where
                         Err(_) => continue,
                     };
                     let path = entry.path();
+                    // Guard against self-inclusion when `out_zip` lives inside a source folder.
+                    if let Ok(p_canon) = fs::canonicalize(path) {
+                        if tmp_canon.as_ref() == Some(&p_canon)
+                            || out_canon.as_ref() == Some(&p_canon)
+                        {
+                            continue;
+                        }
+                    }
                     let Ok(rel) = path.strip_prefix(root_parent) else {
                         continue;
                     };
@@ -325,8 +348,28 @@ where
     })();
 
     if let Err(err) = res {
-        let _ = fs::remove_file(out_zip);
+        let _ = fs::remove_file(&tmp_zip);
         return Err(err);
+    }
+
+    // Atomically move finished archive into place without ever wiping an existing archive on failure.
+    if let Err(first_err) = fs::rename(&tmp_zip, out_zip) {
+        if out_zip.exists() {
+            let bak = parent_dir.join(format!(".rc_zip_bak_{}", uuid::Uuid::new_v4().simple()));
+            if fs::rename(out_zip, &bak).is_err() {
+                let _ = fs::remove_file(&tmp_zip);
+                return Err(ArchiveError::Io(first_err));
+            }
+            if let Err(err) = fs::rename(&tmp_zip, out_zip) {
+                let _ = fs::rename(&bak, out_zip);
+                let _ = fs::remove_file(&tmp_zip);
+                return Err(ArchiveError::Io(err));
+            }
+            let _ = fs::remove_file(&bak);
+        } else {
+            let _ = fs::remove_file(&tmp_zip);
+            return Err(ArchiveError::Io(first_err));
+        }
     }
 
     on_progress(ArchiveProgress {
@@ -489,6 +532,16 @@ where
                 },
             )?;
             files_done += 1;
+            on_progress(ArchiveProgress {
+                is_compress: false,
+                archive_name: archive_name.to_string(),
+                current_file: cur_name,
+                bytes_done,
+                bytes_total,
+                files_done,
+                files_total,
+                indeterminate: false,
+            });
         }
     }
     on_progress(ArchiveProgress {
@@ -537,6 +590,9 @@ fn extract_with_tar(
         .arg(archive_path)
         .arg("-C")
         .arg(dst_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
         .map_err(|_| ArchiveError::ToolNotFound)?;
     wait_child_cancellable(child, cancel, "tar")
@@ -561,9 +617,13 @@ fn extract_with_7z(
         let out_arg = format!("-o{}", dst_dir.to_string_lossy());
         match Command::new(bin)
             .arg("x")
-            .arg(archive_path)
             .arg(&out_arg)
             .arg("-y")
+            .arg("--")
+            .arg(archive_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn()
         {
             Ok(child) => return wait_child_cancellable(child, cancel, bin),
@@ -651,6 +711,44 @@ mod tests {
         let res = compress_to_zip_with_progress(&[f], &out_zip, &cancel, |_| {});
         assert!(matches!(res, Err(ArchiveError::Cancelled)));
         assert!(!out_zip.exists());
+    }
+
+    #[test]
+    fn compress_cancel_preserves_existing_zip_and_skips_self_inclusion() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("dir");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(src_dir.join("note.txt"), b"hello").unwrap();
+        let out_zip = src_dir.join("existing.zip");
+        let sentinel = b"PREVIOUS_ARCHIVE_DATA";
+        fs::write(&out_zip, sentinel).unwrap();
+
+        // Cancelled compress must never clobber the existing archive.
+        let cancel = Arc::new(AtomicBool::new(true));
+        let res = compress_to_zip_with_progress(
+            std::slice::from_ref(&src_dir),
+            &out_zip,
+            &cancel,
+            |_| {},
+        );
+        assert!(matches!(res, Err(ArchiveError::Cancelled)));
+        assert_eq!(fs::read(&out_zip).unwrap(), sentinel);
+
+        // Successful compress whose output sits inside the source dir must not include itself.
+        let res_ok = compress_to_zip_with_progress(
+            &[src_dir],
+            &out_zip,
+            &Arc::new(AtomicBool::new(false)),
+            |_| {},
+        );
+        assert!(res_ok.is_ok());
+        let file = File::open(&out_zip).unwrap();
+        let mut archive = ZipArchive::new(file).unwrap();
+        let names: Vec<String> = (0..archive.len())
+            .filter_map(|i| archive.by_index_raw(i).ok().map(|e| e.name().to_string()))
+            .collect();
+        assert!(names.iter().any(|n| n.ends_with("note.txt")));
+        assert!(!names.iter().any(|n| n.ends_with("existing.zip")));
     }
 
     #[test]

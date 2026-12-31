@@ -498,7 +498,7 @@ mod win_ipc {
         if sent {
             let mut msg: MSG = unsafe { std::mem::zeroed() };
             unsafe {
-                while GetMessageW(&mut msg, reply_hwnd, 0, 0) > 0 {
+                while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }

@@ -27,24 +27,40 @@ pub fn normalize_windows_path_str(raw: &str) -> Option<String> {
     if raw.starts_with(r"\\?\") || raw.starts_with(r"\\.\") {
         return None;
     }
-    if raw.len() < LONG_PATH_THRESHOLD {
+    if raw.encode_utf16().count() < LONG_PATH_THRESHOLD {
         return None;
     }
-    if let Some(rest) = raw.strip_prefix(r"\\") {
+    let normalized = raw.replace('/', r"\");
+    if normalized.contains(r"\.\") || normalized.contains(r"\..\") {
+        return None;
+    }
+    if let Some(rest) = normalized.strip_prefix(r"\\") {
         Some(format!(r"\\?\UNC\{rest}"))
-    } else if raw.len() >= 3 && raw.as_bytes()[1] == b':' && raw.as_bytes()[2] == b'\\' {
-        Some(format!(r"\\?\{raw}"))
+    } else if normalized.len() >= 3
+        && normalized.as_bytes()[1] == b':'
+        && normalized.as_bytes()[2] == b'\\'
+    {
+        Some(format!(r"\\?\{normalized}"))
     } else {
         None
     }
 }
 
 pub fn entry_from_metadata(path: PathBuf, name: String, meta: &Metadata) -> FileEntry {
+    entry_from_metadata_inner(path, name, meta, true)
+}
+
+fn entry_from_metadata_inner(
+    path: PathBuf,
+    name: String,
+    meta: &Metadata,
+    resolve_symlink_kind: bool,
+) -> FileEntry {
     let ft = meta.file_type();
     let kind = if ft.is_symlink() {
-        // Never follow symlinks to classify them on read_dir; check target type safely on local FS only if needed.
         #[cfg(windows)]
         {
+            let _ = resolve_symlink_kind;
             use std::os::windows::fs::MetadataExt;
             const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
             if (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0 {
@@ -55,7 +71,7 @@ pub fn entry_from_metadata(path: PathBuf, name: String, meta: &Metadata) -> File
         }
         #[cfg(not(windows))]
         {
-            if fs::metadata(&path).map(|m| m.is_dir()).unwrap_or(false) {
+            if resolve_symlink_kind && fs::metadata(&path).map(|m| m.is_dir()).unwrap_or(false) {
                 EntryKind::SymlinkDir
             } else {
                 EntryKind::SymlinkFile
@@ -80,6 +96,14 @@ pub fn entry_from_metadata(path: PathBuf, name: String, meta: &Metadata) -> File
     #[cfg(unix)]
     {
         if name.starts_with('.') {
+            flags |= FileFlags::HIDDEN;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        const UF_HIDDEN: u32 = 0x8000;
+        if (meta.st_flags() & UF_HIDDEN) != 0 {
             flags |= FileFlags::HIDDEN;
         }
     }
@@ -160,19 +184,32 @@ impl LocalFs {
                 Err(_) => continue,
             };
             let entry_path = dir_entry.path();
+            let entry_target = normalize_long_path(&entry_path);
             let name = dir_entry.file_name().to_string_lossy().into_owned();
-            // Always use symlink_metadata so we never follow links or trigger cloud recall.
-            let meta = match fs::symlink_metadata(&entry_path) {
+            // Always use symlink_metadata on normalized long paths so we never follow links or drop >260 char entries.
+            let meta = match fs::symlink_metadata(&entry_target) {
                 Ok(m) => m,
                 Err(_) => continue,
             };
-            let entry = entry_from_metadata(entry_path, name, &meta);
+            let entry = entry_from_metadata_inner(entry_path, name, &meta, false);
             if !opts.include_hidden && entry.is_hidden() {
                 continue;
             }
             entries.push(entry);
         }
         Ok(entries)
+    }
+
+    pub fn remove_file_sync(path: &Path) -> Result<(), VfsError> {
+        let target = normalize_long_path(path);
+        clear_readonly_if_windows(&target);
+        fs::remove_file(&target).map_err(|e| VfsError::io(path, e))
+    }
+
+    pub fn remove_dir_all_sync(path: &Path) -> Result<(), VfsError> {
+        let target = normalize_long_path(path);
+        clear_readonly_recursive_if_windows(&target);
+        fs::remove_dir_all(&target).map_err(|e| VfsError::io(path, e))
     }
 
     pub fn stat_sync(path: &Path) -> Result<FileEntry, VfsError> {
@@ -249,6 +286,7 @@ impl FileSystem for LocalFs {
         let owned = path.to_path_buf();
         tokio::task::spawn_blocking(move || {
             let target = normalize_long_path(&owned);
+            clear_readonly_if_windows(&target);
             fs::remove_file(&target).map_err(|e| VfsError::io(&owned, e))
         })
         .await
@@ -259,9 +297,44 @@ impl FileSystem for LocalFs {
         let owned = path.to_path_buf();
         tokio::task::spawn_blocking(move || {
             let target = normalize_long_path(&owned);
+            clear_readonly_recursive_if_windows(&target);
             fs::remove_dir_all(&target).map_err(|e| VfsError::io(&owned, e))
         })
         .await
         .map_err(|e| VfsError::Join(e.to_string()))?
     }
 }
+
+#[cfg(windows)]
+fn clear_readonly_if_windows(path: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(path, perms);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn clear_readonly_if_windows(_path: &Path) {}
+
+#[cfg(windows)]
+fn clear_readonly_recursive_if_windows(root: &Path) {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(p) = stack.pop() {
+        clear_readonly_if_windows(&p);
+        if let Ok(meta) = fs::symlink_metadata(&p) {
+            if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+                if let Ok(rd) = fs::read_dir(&p) {
+                    for entry in rd.flatten() {
+                        stack.push(entry.path());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn clear_readonly_recursive_if_windows(_root: &Path) {}

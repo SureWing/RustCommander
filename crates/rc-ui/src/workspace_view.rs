@@ -29,6 +29,8 @@ use rc_core::{
     TabLockMode, TabState, TabWidthMode, TextKey, ThemeMode, TransferControl, TransferEngine,
     TransferEvent, TransferJob, TransferKind, TransferProgress, TransferStatus, WatchEvent,
 };
+#[cfg(windows)]
+use rc_platform::start_external_file_drag;
 use rc_platform::{
     create_desktop_shortcuts, detect_index_backend, extract_native_icon, is_default_file_manager,
     launch_sendto_target, list_drives, list_sendto_targets, native_icon_cache_key, open_default,
@@ -72,7 +74,7 @@ fn is_valid_folder_drop(payload: &FileDragPayload, dst: &Path) -> bool {
     !payload
         .paths
         .iter()
-        .any(|src| dst == src.as_path() || dst.starts_with(src))
+        .any(|src| dst == src.as_path() || dst.starts_with(src) || src.parent() == Some(dst))
 }
 
 fn drop_intent_to_mode(intent: &DropIntent) -> DragVisualMode {
@@ -270,6 +272,12 @@ pub(crate) enum UiMessage {
     ToastClear {
         token: u64,
     },
+    DeleteFinished {
+        pane: PaneId,
+        paths: Vec<PathBuf>,
+        message: Option<String>,
+        is_error: bool,
+    },
     SendToDone {
         message: String,
         is_error: bool,
@@ -425,6 +433,7 @@ pub struct RustCommanderWorkspace {
     msg_rx: Receiver<UiMessage>,
     _watcher: Option<DirectoryWatcher>,
     active_transfer: Option<(TransferProgress, TransferControl)>,
+    active_transfer_sources: Vec<PathBuf>,
     active_archive: Option<(ArchiveProgress, Arc<AtomicBool>)>,
     archive_gen: u64,
     pub(crate) toast: Option<(String, bool, u64)>,
@@ -434,6 +443,8 @@ pub struct RustCommanderWorkspace {
     cut_paths: HashSet<PathBuf>,
     pub(crate) folder_size_cancel: Option<Arc<AtomicBool>>,
     folder_size_gen: u64,
+    props_measure_cancel: Option<Arc<AtomicBool>>,
+    pending_conflicts: VecDeque<(ConflictInfo, Sender<rc_core::ConflictDecision>)>,
     pub(crate) search_cancel: Option<Arc<AtomicBool>>,
     pub(crate) search_scroll: UniformListScrollHandle,
     pub(crate) quick_jump_cancel: Option<Arc<AtomicBool>>,
@@ -446,8 +457,12 @@ pub struct RustCommanderWorkspace {
     pub(crate) modal: ActiveModal,
     pub(crate) status_note: String,
     item_click_consumed_pos: Option<Point<Pixels>>,
+    pending_item_click: Option<(PaneId, usize, PathBuf, bool)>,
     last_empty_click: Option<(PaneId, Instant, Point<Pixels>)>,
     last_item_click: Option<(PaneId, PathBuf, Instant)>,
+    last_loaded_path: (Option<VfsPath>, Option<VfsPath>),
+    #[cfg_attr(not(windows), allow(dead_code))]
+    external_drag_dispatched: bool,
     drag_hover: Option<DragHoverState>,
     drag_hover_candidate: Option<DragHoverState>,
     drag_active_feedback: Option<Arc<RwLock<DragFeedbackState>>>,
@@ -821,6 +836,7 @@ impl RustCommanderWorkspace {
             msg_rx,
             _watcher: watcher,
             active_transfer: None,
+            active_transfer_sources: Vec::new(),
             active_archive: None,
             archive_gen: 0,
             toast: None,
@@ -830,6 +846,8 @@ impl RustCommanderWorkspace {
             cut_paths: HashSet::new(),
             folder_size_cancel: None,
             folder_size_gen: 0,
+            props_measure_cancel: None,
+            pending_conflicts: VecDeque::new(),
             search_cancel: None,
             search_scroll: UniformListScrollHandle::new(),
             quick_jump_cancel: None,
@@ -841,8 +859,11 @@ impl RustCommanderWorkspace {
             modal: ActiveModal::None,
             status_note: String::new(),
             item_click_consumed_pos: None,
+            pending_item_click: None,
             last_empty_click: None,
             last_item_click: None,
+            last_loaded_path: (None, None),
+            external_drag_dispatched: false,
             drag_hover: None,
             drag_hover_candidate: None,
             drag_active_feedback: None,
@@ -979,6 +1000,7 @@ impl RustCommanderWorkspace {
             state.clear_quick_filter();
             state.selected_paths.clear();
             state.selection_anchor = None;
+            self.pending_sync_filter = true;
             self.set_pending_select_flag(pane, true);
             self.reload_pane(pane);
             self.sync_watched_dirs();
@@ -992,6 +1014,7 @@ impl RustCommanderWorkspace {
                 state.clear_quick_filter();
                 state.selected_paths.clear();
                 state.selection_anchor = None;
+                self.pending_sync_filter = true;
                 self.reload_pane(pane);
                 self.sync_watched_dirs();
                 self.persist_state();
@@ -1024,6 +1047,12 @@ impl RustCommanderWorkspace {
                         let had_pending = state.pending_cursor_name.is_some();
                         state.last_error = None;
                         state.set_entries(entries);
+                        let prev_slot = match pane {
+                            PaneId::Left => &mut self.last_loaded_path.0,
+                            PaneId::Right => &mut self.last_loaded_path.1,
+                        };
+                        let path_changed = prev_slot.as_ref() != Some(&expected_path);
+                        *prev_slot = Some(expected_path);
                         let should_select = self.take_pending_select_flag(pane);
                         if had_pending {
                             if should_select {
@@ -1035,12 +1064,13 @@ impl RustCommanderWorkspace {
                                 }
                             }
                             self.scroll_cursor_into_view(pane, ScrollStrategy::Center);
-                        } else {
+                        } else if path_changed {
                             self.scroll_handle(pane)
                                 .scroll_to_item(0, ScrollStrategy::Top);
                         }
                     }
                     Err(err) => {
+                        state.pending_cursor_name = None;
                         state.last_error = Some(err);
                         self.set_pending_select_flag(pane, false);
                     }
@@ -1105,9 +1135,10 @@ impl RustCommanderWorkspace {
                 is_error,
                 cancelled,
             } => {
-                if generation == self.archive_gen {
-                    self.active_archive = None;
+                if generation != self.archive_gen {
+                    return;
                 }
+                self.active_archive = None;
                 self.status_note = message.clone();
                 if let Some(out_path) = output_path {
                     if let Some(name) = out_path
@@ -1134,6 +1165,29 @@ impl RustCommanderWorkspace {
                     self.toast = None;
                 }
             }
+            UiMessage::DeleteFinished {
+                pane,
+                paths,
+                message,
+                is_error,
+            } => {
+                if let Some(msg) = message {
+                    self.status_note = msg.clone();
+                    if is_error {
+                        self.show_toast(msg, true);
+                    }
+                }
+                self.reload_pane(pane);
+                let opposite = pane.opposite();
+                if let Some(opp_local) = self.model.pane(opposite).current_path().as_local() {
+                    let same_dir =
+                        self.model.pane(pane).current_path().as_local() == Some(opp_local);
+                    let inside_deleted = paths.iter().any(|p| opp_local.starts_with(p));
+                    if same_dir || inside_deleted {
+                        self.reload_pane(opposite);
+                    }
+                }
+            }
             UiMessage::SendToDone { message, is_error } => {
                 self.status_note = message.clone();
                 self.show_toast(message, is_error);
@@ -1148,16 +1202,31 @@ impl RustCommanderWorkspace {
                     self.active_transfer = Some((prog, ctrl));
                 }
                 TransferEvent::Conflict { info, respond } => {
-                    self.modal = ActiveModal::Conflict {
-                        info,
-                        respond,
-                        apply_to_all: false,
-                    };
+                    let can_replace = matches!(
+                        self.modal,
+                        ActiveModal::None | ActiveModal::ContextMenu { .. }
+                    );
+                    if can_replace {
+                        self.modal_pos = None;
+                        self.modal = ActiveModal::Conflict {
+                            info,
+                            respond,
+                            apply_to_all: false,
+                        };
+                    } else {
+                        self.pending_conflicts.push_back((info, respond));
+                    }
                 }
                 TransferEvent::Finished(prog) => {
                     let locale = self.config.locale;
                     if prog.kind == TransferKind::Move && prog.status == TransferStatus::Completed {
-                        self.cut_paths.clear();
+                        let moved: HashSet<PathBuf> =
+                            std::mem::take(&mut self.active_transfer_sources)
+                                .into_iter()
+                                .collect();
+                        self.cut_paths.retain(|p| !moved.contains(p) || p.exists());
+                    } else {
+                        self.active_transfer_sources.clear();
                     }
                     self.status_note = match prog.status {
                         TransferStatus::Completed => format!(
@@ -1271,10 +1340,24 @@ impl RustCommanderWorkspace {
         if let Some(cancel) = self.folder_size_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
+        if let Some(cancel) = self.search_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(cancel) = self.props_measure_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
         self.dragging_modal = None;
         self.modal_pos = None;
-        self.modal = ActiveModal::None;
-        window.focus(&self.focus_handle, cx);
+        if let Some((info, respond)) = self.pending_conflicts.pop_front() {
+            self.modal = ActiveModal::Conflict {
+                info,
+                respond,
+                apply_to_all: false,
+            };
+        } else {
+            self.modal = ActiveModal::None;
+            window.focus(&self.focus_handle, cx);
+        }
     }
 
     fn any_input_focused(&self, window: &Window, cx: &App) -> bool {
@@ -1429,6 +1512,7 @@ impl RustCommanderWorkspace {
 
     fn go_back(&mut self, pane: PaneId) {
         if self.model.pane_mut(pane).tabs.go_back().is_some() {
+            self.pending_sync_filter = true;
             self.reload_pane(pane);
             self.sync_watched_dirs();
         }
@@ -1436,6 +1520,7 @@ impl RustCommanderWorkspace {
 
     fn go_forward(&mut self, pane: PaneId) {
         if self.model.pane_mut(pane).tabs.go_forward().is_some() {
+            self.pending_sync_filter = true;
             self.reload_pane(pane);
             self.sync_watched_dirs();
         }
@@ -1482,6 +1567,11 @@ impl RustCommanderWorkspace {
         let job_id = self.next_job_id;
         self.next_job_id += 1;
         let ctrl = TransferControl::new();
+        self.active_transfer_sources = if kind == TransferKind::Move {
+            sources.clone()
+        } else {
+            Vec::new()
+        };
         let rx = TransferEngine::spawn_job(
             TransferJob {
                 id: job_id,
@@ -1697,15 +1787,38 @@ impl RustCommanderWorkspace {
         };
         if files.op == ClipboardOp::Copy && files.paths.len() == 1 {
             let src = &files.paths[0];
-            if src.parent() == Some(dst_dir.as_path()) && src.is_file() {
+            if src.parent() == Some(dst_dir.as_path()) {
                 let name = src
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                let copy_name = generate_copy_name(&dst_dir, &name, false, self.config.locale);
-                let _ = std::fs::copy(src, dst_dir.join(copy_name));
-                self.reload_pane(self.model.active);
-                return;
+                let is_dir = src.is_dir();
+                let copy_name = generate_copy_name(&dst_dir, &name, is_dir, self.config.locale);
+                let target_dst = dst_dir.join(copy_name);
+                if !is_dir {
+                    let src_c = src.clone();
+                    let pane = self.model.active;
+                    let tx = self.msg_tx.clone();
+                    self.rt.spawn(async move {
+                        let res = tokio::task::spawn_blocking(move || {
+                            std::fs::copy(&src_c, &target_dst).map(|_| ())
+                        })
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r.map_err(|e| e.to_string()));
+                        let (message, is_error) = match res {
+                            Ok(()) => (None, false),
+                            Err(e) => (Some(e), true),
+                        };
+                        let _ = tx.send(UiMessage::DeleteFinished {
+                            pane,
+                            paths: Vec::new(),
+                            message,
+                            is_error,
+                        });
+                    });
+                    return;
+                }
             }
         }
         let kind = match files.op {
@@ -1741,33 +1854,50 @@ impl RustCommanderWorkspace {
             self.cut_paths.remove(p);
             self.model.pane_mut(pane).selected_paths.remove(p);
         }
-        if permanent {
-            let mut errors = Vec::new();
-            for p in &paths {
-                let res = if p.is_dir() {
-                    std::fs::remove_dir_all(p)
+        let tx = self.msg_tx.clone();
+        self.rt.spawn(async move {
+            let paths_job = paths.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                if permanent {
+                    let mut errors = Vec::new();
+                    for p in &paths_job {
+                        let meta = std::fs::symlink_metadata(p);
+                        let is_real_dir = meta
+                            .as_ref()
+                            .map(|m| m.file_type().is_dir())
+                            .unwrap_or(false);
+                        let r = if is_real_dir {
+                            rc_vfs::LocalFs::remove_dir_all_sync(p)
+                        } else {
+                            rc_vfs::LocalFs::remove_file_sync(p)
+                        };
+                        if let Err(e) = r {
+                            errors.push(format!("{}: {e}", p.display()));
+                        }
+                    }
+                    if errors.is_empty() {
+                        Ok(())
+                    } else {
+                        Err(errors.join("; "))
+                    }
                 } else {
-                    std::fs::remove_file(p)
-                };
-                if let Err(e) = res {
-                    errors.push(format!("{}: {e}", p.display()));
+                    trash_paths(&paths_job).map_err(|e| e.to_string())
                 }
-            }
-            if !errors.is_empty() {
-                self.status_note = errors.join("; ");
-            }
-        } else if let Err(e) = trash_paths(&paths) {
-            self.status_note = e.to_string();
-        }
-        self.reload_pane(pane);
-        let opposite = pane.opposite();
-        if let Some(opp_local) = self.model.pane(opposite).current_path().as_local() {
-            let same_dir = self.model.pane(pane).current_path().as_local() == Some(opp_local);
-            let inside_deleted = paths.iter().any(|p| opp_local.starts_with(p));
-            if same_dir || inside_deleted {
-                self.reload_pane(opposite);
-            }
-        }
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
+            let (message, is_error) = match res {
+                Ok(()) => (None, false),
+                Err(e) => (Some(e), true),
+            };
+            let _ = tx.send(UiMessage::DeleteFinished {
+                pane,
+                paths,
+                message,
+                is_error,
+            });
+        });
     }
 
     pub(crate) fn open_rename_modal(
@@ -2413,8 +2543,12 @@ impl RustCommanderWorkspace {
             } => {
                 if !value.is_empty() {
                     if let Some(parent) = target_path.parent() {
-                        match std::fs::rename(&target_path, parent.join(&value)) {
+                        let new_path = parent.join(&value);
+                        match std::fs::rename(&target_path, &new_path) {
                             Ok(()) => {
+                                if self.cut_paths.remove(&target_path) {
+                                    self.cut_paths.insert(new_path);
+                                }
                                 self.model.pane_mut(pane).pending_cursor_name = Some(value);
                                 self.reload_pane(pane);
                             }
@@ -2751,16 +2885,26 @@ impl RustCommanderWorkspace {
         &mut self,
         pane: PaneId,
         sources: Vec<PathBuf>,
-        fallback_target: PathBuf,
+        _fallback_target: PathBuf,
     ) {
         let locale = self.config.locale;
+        if self.active_archive.is_some() {
+            self.show_toast(
+                if locale == Locale::ZhCn {
+                    "已有压缩/解压任务正在进行中，请稍候".into()
+                } else {
+                    "Another archive operation is already in progress".into()
+                },
+                true,
+            );
+            return;
+        }
         let Some(dst_dir) = self
             .model
             .pane(pane)
             .current_path()
             .as_local()
             .map(PathBuf::from)
-            .or_else(|| fallback_target.parent().map(PathBuf::from))
         else {
             return;
         };
@@ -2834,6 +2978,17 @@ impl RustCommanderWorkspace {
         into_subfolder: bool,
     ) {
         let locale = self.config.locale;
+        if self.active_archive.is_some() {
+            self.show_toast(
+                if locale == Locale::ZhCn {
+                    "已有压缩/解压任务正在进行中，请稍候".into()
+                } else {
+                    "Another archive operation is already in progress".into()
+                },
+                true,
+            );
+            return;
+        }
         let Some(parent) = archive_path.parent().map(PathBuf::from) else {
             return;
         };
@@ -3037,10 +3192,15 @@ impl RustCommanderWorkspace {
         }
     }
 
-    pub(crate) fn measure_folder(&self, path: PathBuf) {
+    pub(crate) fn measure_folder(&mut self, path: PathBuf) {
+        if let Some(prev) = self.props_measure_cancel.take() {
+            prev.store(true, Ordering::Relaxed);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.props_measure_cancel = Some(cancel.clone());
         let tx = self.msg_tx.clone();
         self.rt.spawn(async move {
-            let size = calculate_folder_size(path.clone(), Arc::new(AtomicBool::new(false))).await;
+            let size = calculate_folder_size(path.clone(), cancel).await;
             let _ = tx.send(UiMessage::FolderSizeReady { path, size });
         });
     }
@@ -3152,6 +3312,7 @@ impl RustCommanderWorkspace {
         ev: &gpui::MouseDownEvent,
     ) {
         self.item_click_consumed_pos = Some(ev.position);
+        self.marquee = None;
         if self.model.active != pane {
             self.pending_sync_filter = true;
         }
@@ -3167,29 +3328,39 @@ impl RustCommanderWorkspace {
                         && *prev_path == path
                         && now.duration_since(*t) <= Duration::from_millis(450)
                 });
-        let pstate = self.model.pane_mut(pane);
-        if ev.modifiers.shift {
-            pstate.select_range_to(idx, ev.modifiers.control || ev.modifiers.platform);
-        } else if ev.modifiers.control || ev.modifiers.platform {
-            if !pstate.selected_paths.remove(&path) {
-                pstate.selected_paths.insert(path.clone());
-            }
-            pstate.selection_anchor = Some(idx);
-        } else if !is_double {
-            pstate.selected_paths.clear();
-            pstate.selected_paths.insert(path.clone());
-            pstate.selection_anchor = Some(idx);
-        }
         if is_double {
+            self.pending_item_click = None;
             self.last_item_click = None;
             if is_dir {
                 self.navigate_pane(pane, VfsPath::Local(path));
             } else {
                 let _ = open_default(&path);
             }
-        } else {
-            self.last_item_click = Some((pane, path, now));
+            return;
         }
+        let pstate = self.model.pane_mut(pane);
+        if ev.modifiers.shift {
+            self.pending_item_click = None;
+            pstate.select_range_to(idx, ev.modifiers.control || ev.modifiers.platform);
+        } else if ev.modifiers.control || ev.modifiers.platform {
+            if pstate.selected_paths.contains(&path) {
+                // Defer Ctrl-deselect until mouse_up so Ctrl+drag keeps the whole multi-selection.
+                self.pending_item_click = Some((pane, idx, path.clone(), true));
+            } else {
+                self.pending_item_click = None;
+                pstate.selected_paths.insert(path.clone());
+                pstate.selection_anchor = Some(idx);
+            }
+        } else if pstate.selected_paths.contains(&path) && pstate.selected_paths.len() > 1 {
+            // Defer collapsing multi-selection until mouse_up so dragging any selected item drags all of them.
+            self.pending_item_click = Some((pane, idx, path.clone(), false));
+        } else {
+            self.pending_item_click = None;
+            pstate.selected_paths.clear();
+            pstate.selected_paths.insert(path.clone());
+            pstate.selection_anchor = Some(idx);
+        }
+        self.last_item_click = Some((pane, path, now));
     }
 
     fn handle_empty_space_mouse_down(
@@ -3197,6 +3368,7 @@ impl RustCommanderWorkspace {
         pane: PaneId,
         pos: Point<Pixels>,
         click_count: usize,
+        modifiers: Modifiers,
     ) {
         if self.marquee_just_finished {
             self.marquee_just_finished = false;
@@ -3223,6 +3395,9 @@ impl RustCommanderWorkspace {
             self.last_empty_click = None;
             self.navigate_up(pane);
         } else {
+            if !modifiers.control && !modifiers.platform && !modifiers.shift {
+                self.model.pane_mut(pane).clear_selection();
+            }
             self.last_empty_click = Some((pane, now, pos));
         }
     }
@@ -3420,6 +3595,7 @@ impl RustCommanderWorkspace {
         let visible_entries: Vec<FileEntry> = state.visible_entries().cloned().collect();
         let cursor_idx = state.cursor_index;
         let selected = state.selected_paths.clone();
+        let selected_in_order = state.explicit_selection_in_order();
         let folder_sizes = state.folder_sizes.clone();
         let filter_text = state.quick_filter().to_string();
         let error_text = state.last_error.clone();
@@ -4778,7 +4954,7 @@ impl RustCommanderWorkspace {
                     let make_drag_payload = || FileDragPayload {
                         source_pane: pane,
                         paths: if selected.contains(&path_drag) {
-                            selected.iter().cloned().collect()
+                            selected_in_order.clone()
                         } else {
                             vec![path_drag.clone()]
                         },
@@ -4813,11 +4989,23 @@ impl RustCommanderWorkspace {
                                         );
                                         cx.notify();
                                     });
+                                    cx.stop_propagation();
                                 },
                             )
                         })
                         .when_some(name_drag, |d, payload| {
                             d.on_drag(payload, |p, _pos, _w, cx| cx.new(|_| p.clone()))
+                                .external_drag_payload(|p: &FileDragPayload, _w, _cx| {
+                                    let entries = p.paths.iter().map(|path| {
+                                        let is_d = std::fs::symlink_metadata(path)
+                                            .map(|m| m.is_dir())
+                                            .unwrap_or(false);
+                                        (path.clone(), is_d)
+                                    });
+                                    Some(gpui::ExternalDragPayload::Files(
+                                        gpui::FileDragPaths::new(entries),
+                                    ))
+                                })
                         })
                         .child(if let Some(nimg) = native_icon_img {
                             img(nimg)
@@ -4909,11 +5097,23 @@ impl RustCommanderWorkspace {
                                         this.handle_item_left_mouse_down(pane, idx, p, is_dir, ev);
                                         cx.notify();
                                     });
+                                    cx.stop_propagation();
                                 },
                             )
                         })
                         .when_some(row_drag, |d, payload| {
                             d.on_drag(payload, |p, _pos, _w, cx| cx.new(|_| p.clone()))
+                                .external_drag_payload(|p: &FileDragPayload, _w, _cx| {
+                                    let entries = p.paths.iter().map(|path| {
+                                        let is_d = std::fs::symlink_metadata(path)
+                                            .map(|m| m.is_dir())
+                                            .unwrap_or(false);
+                                        (path.clone(), is_d)
+                                    });
+                                    Some(gpui::ExternalDragPayload::Files(
+                                        gpui::FileDragPaths::new(entries),
+                                    ))
+                                })
                         })
                         .on_mouse_down(MouseButton::Right, move |ev, _w, cx| {
                             if is_drives_view {
@@ -5155,7 +5355,12 @@ impl RustCommanderWorkspace {
                         additive: ev.modifiers.control || ev.modifiers.platform,
                         base_selection: this.model.pane(pane).selected_paths.clone(),
                     });
-                    this.handle_empty_space_mouse_down(pane, ev.position, ev.click_count);
+                    this.handle_empty_space_mouse_down(
+                        pane,
+                        ev.position,
+                        ev.click_count,
+                        ev.modifiers,
+                    );
                     cx.notify();
                 }),
             )
@@ -5307,7 +5512,7 @@ impl RustCommanderWorkspace {
                         .py(px(3.0))
                         .bg(pal.danger)
                         .text_size(px(ui_fs - 1.0))
-                        .text_color(pal.text_primary)
+                        .text_color(pal.badge_text)
                         .child(SharedString::from(err)),
                 )
             })
@@ -6045,6 +6250,7 @@ impl Render for RustCommanderWorkspace {
             .flex_row()
             .items_center()
             .justify_between()
+            .gap(px(10.0))
             .w_full()
             .h(px((ui_fs + 14.0).max(26.0)))
             .px(px(10.0))
@@ -6053,7 +6259,16 @@ impl Render for RustCommanderWorkspace {
             .border_color(pal.border)
             .text_size(px((ui_fs - 1.0).max(10.5)))
             .text_color(pal.text_secondary)
-            .child(SharedString::from(status_left));
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(SharedString::from(status_left)),
+            );
 
         if let Some((prog, ctrl)) = self.active_transfer.clone() {
             let pct = if prog.bytes_total > 0 {
@@ -6180,10 +6395,18 @@ impl Render for RustCommanderWorkspace {
             } else {
                 (pct as f32 / 100.0).clamp(0.0, 1.0)
             };
+            let arc_name = {
+                let chars: Vec<char> = aprog.archive_name.chars().collect();
+                if chars.len() > 24 {
+                    format!("{}…", chars[..23].iter().collect::<String>())
+                } else {
+                    aprog.archive_name.clone()
+                }
+            };
             let label_text = if aprog.indeterminate {
-                format!("{op_label} {}...", aprog.archive_name)
+                format!("{op_label} {arc_name}...")
             } else {
-                format!("{op_label} {}{files_part}: {pct}%", aprog.archive_name)
+                format!("{op_label} {arc_name}{files_part}: {pct}%")
             };
             status_bar = status_bar.child(
                 div()
@@ -6313,12 +6536,47 @@ impl Render for RustCommanderWorkspace {
                 }),
             )
             .on_drag_move::<FileDragPayload>(cx.listener(
-                |this, ev: &gpui::DragMoveEvent<FileDragPayload>, _w, cx| {
+                |this, ev: &gpui::DragMoveEvent<FileDragPayload>, window, cx| {
                     this.active_modifiers = ev.event.modifiers;
                     this.drag_hover_candidate = None;
                     let payload = ev.drag(cx);
                     this.drag_active_feedback = Some(payload.feedback.clone());
                     this.drag_active_source = Some((payload.source_pane, payload.button));
+                    #[cfg(windows)]
+                    {
+                        let vp = window.viewport_size();
+                        let px_pos = f32::from(ev.event.position.x);
+                        let py_pos = f32::from(ev.event.position.y);
+                        let left_viewport = px_pos < 0.0
+                            || py_pos < 0.0
+                            || px_pos > f32::from(vp.width)
+                            || py_pos > f32::from(vp.height);
+                        if left_viewport
+                            && payload.button == MouseButton::Left
+                            && !payload.paths.is_empty()
+                            && !this.external_drag_dispatched
+                        {
+                            this.external_drag_dispatched = true;
+                            let paths = payload.paths.clone();
+                            let allow_move = ev.event.modifiers.shift;
+                            this.clear_drag_hover();
+                            cx.stop_active_drag(window);
+                            let entity = cx.entity().clone();
+                            window.defer(cx, move |_w, cx| {
+                                let ran = start_external_file_drag(&paths, allow_move);
+                                entity.update(cx, |ws, cx| {
+                                    ws.external_drag_dispatched = false;
+                                    if ran && allow_move {
+                                        ws.reload_pane(PaneId::Left);
+                                        ws.reload_pane(PaneId::Right);
+                                        cx.notify();
+                                    }
+                                });
+                            });
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    let _ = window;
                 },
             ))
             .when(self.resizing_column.is_some(), |d| d.cursor_col_resize())
@@ -6436,6 +6694,21 @@ impl Render for RustCommanderWorkspace {
                 MouseButton::Left,
                 cx.listener(|this, _ev, _w, cx| {
                     let mut changed = false;
+                    if let Some((p, idx, path, is_ctrl_toggle)) = this.pending_item_click.take() {
+                        if !cx.has_active_drag() && this.marquee.as_ref().is_none_or(|m| !m.active)
+                        {
+                            let pstate = this.model.pane_mut(p);
+                            if is_ctrl_toggle {
+                                pstate.selected_paths.remove(&path);
+                                pstate.selection_anchor = Some(idx);
+                            } else {
+                                pstate.selected_paths.clear();
+                                pstate.selected_paths.insert(path);
+                                pstate.selection_anchor = Some(idx);
+                            }
+                            changed = true;
+                        }
+                    }
                     if let Some(m) = this.marquee.take() {
                         if m.active {
                             this.marquee_just_finished = true;
@@ -6479,6 +6752,10 @@ impl Render for RustCommanderWorkspace {
                 let m = &ev.keystroke.modifiers;
 
                 if key == "escape" {
+                    if matches!(this.modal, ActiveModal::Conflict { .. }) {
+                        // Do not silently cancel an active transfer by dropping the conflict responder.
+                        return;
+                    }
                     if !matches!(this.modal, ActiveModal::None) {
                         this.stop_search();
                         this.close_modal(window, cx);
@@ -6661,8 +6938,10 @@ impl Render for RustCommanderWorkspace {
                     }
                     this.scroll_cursor_into_view(pane, ScrollStrategy::Nearest);
                 } else if key == "space" {
-                    let _ = this.model.pane_mut(pane).toggle_select_and_advance();
-                    this.scroll_cursor_into_view(pane, ScrollStrategy::Nearest);
+                    if !matches!(this.model.pane(pane).current_path(), VfsPath::Drives) {
+                        let _ = this.model.pane_mut(pane).toggle_select_and_advance();
+                        this.scroll_cursor_into_view(pane, ScrollStrategy::Nearest);
+                    }
                 } else if key == "f2" {
                     if !matches!(this.model.pane(pane).current_path(), VfsPath::Drives) {
                         if let Some(entry) = this.model.pane(pane).cursor_entry().cloned() {
@@ -6734,7 +7013,9 @@ impl Render for RustCommanderWorkspace {
                 } else if primary && key == "f" && m.shift {
                     this.open_global_search(window, cx);
                 } else if primary && key == "a" {
-                    this.model.pane_mut(pane).select_all();
+                    if !matches!(this.model.pane(pane).current_path(), VfsPath::Drives) {
+                        this.model.pane_mut(pane).select_all();
+                    }
                 } else if primary && key == "c" {
                     this.copy_or_cut_clipboard(ClipboardOp::Copy);
                 } else if primary && key == "x" {

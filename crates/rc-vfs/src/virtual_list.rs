@@ -64,15 +64,45 @@ impl FileSystem for VirtualListFs {
     }
 
     async fn rename(&self, from: &Path, to: &Path) -> Result<(), VfsError> {
-        crate::LocalFs::new().rename(from, to).await
+        crate::LocalFs::new().rename(from, to).await?;
+        let new_name = to
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if let Ok(mut guard) = self.lists.write() {
+            for entries in guard.values_mut() {
+                for entry in entries.iter_mut() {
+                    if entry.path == from {
+                        entry.path = to.to_path_buf();
+                        let (stem, ext) = crate::split_name_ext(&new_name, entry.is_dir());
+                        entry.name = new_name.clone();
+                        entry.stem = stem;
+                        entry.extension = ext;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn remove_file(&self, path: &Path) -> Result<(), VfsError> {
-        crate::LocalFs::new().remove_file(path).await
+        crate::LocalFs::new().remove_file(path).await?;
+        if let Ok(mut guard) = self.lists.write() {
+            for entries in guard.values_mut() {
+                entries.retain(|e| e.path != path);
+            }
+        }
+        Ok(())
     }
 
     async fn remove_dir_all(&self, path: &Path) -> Result<(), VfsError> {
-        crate::LocalFs::new().remove_dir_all(path).await
+        crate::LocalFs::new().remove_dir_all(path).await?;
+        if let Ok(mut guard) = self.lists.write() {
+            for entries in guard.values_mut() {
+                entries.retain(|e| e.path != path && !e.path.starts_with(path));
+            }
+        }
+        Ok(())
     }
 }
 

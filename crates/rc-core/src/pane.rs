@@ -149,6 +149,7 @@ impl PaneState {
     }
 
     pub fn set_entries(&mut self, mut entries: Vec<FileEntry>) {
+        let current_name = self.cursor_entry().map(|e| e.name.clone());
         sort_entries_with_sizes(
             &mut entries,
             &self.sort_spec,
@@ -156,12 +157,12 @@ impl PaneState {
             Locale::ZhCn,
         );
         self.entries = entries;
-        self.selection_anchor = None;
         self.selected_paths
             .retain(|p| self.entries.iter().any(|e| &e.path == p));
         self.rebuild_visible_indices();
 
-        if let Some(target_name) = self.pending_cursor_name.take() {
+        let restore_name = self.pending_cursor_name.take().or(current_name);
+        if let Some(target_name) = restore_name {
             if let Some(pos) = self
                 .visible_indices
                 .iter()
@@ -346,14 +347,11 @@ impl PaneState {
             .collect()
     }
 
-    /// TC contract: operate on checked selection if non-empty, else fall back to cursor item.
+    /// TC contract: operate on visible checked selection if non-empty, else fall back to cursor item.
     pub fn effective_selection(&self) -> Vec<PathBuf> {
-        if !self.selected_paths.is_empty() {
-            self.entries
-                .iter()
-                .filter(|e| self.selected_paths.contains(&e.path))
-                .map(|e| e.path.clone())
-                .collect()
+        let visible = self.explicit_selection_in_order();
+        if !visible.is_empty() {
+            visible
         } else if let Some(entry) = self.cursor_entry() {
             vec![entry.path.clone()]
         } else {

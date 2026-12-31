@@ -28,7 +28,7 @@ pub use system::{
 };
 pub use win_shell::{
     show_file_properties, show_native_context_menu, show_native_context_menu_ex,
-    show_native_sendto_menu,
+    show_native_sendto_menu, start_external_file_drag,
 };
 
 #[derive(Debug, thiserror::Error)]

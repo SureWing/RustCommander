@@ -191,8 +191,11 @@ pub fn create_desktop_shortcuts(paths: &[PathBuf]) -> Result<(), PlatformError> 
                 esc(&p_str)
             ));
         }
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let status = Command::new("powershell")
             .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+            .creation_flags(CREATE_NO_WINDOW)
             .status()?;
         if !status.success() {
             return Err(PlatformError::Io(std::io::Error::other(
@@ -223,7 +226,7 @@ pub fn launch_sendto_target(target: &Path, paths: &[PathBuf]) -> Result<(), Plat
             |s: &OsStr| -> Vec<u16> { s.encode_wide().chain(std::iter::once(0)).collect() };
         let params = paths
             .iter()
-            .map(|p| format!("\"{}\"", p.to_string_lossy()))
+            .map(|p| quote_win_arg(&p.to_string_lossy()))
             .collect::<Vec<_>>()
             .join(" ");
         let verb = to_wide(OsStr::new("open"));
@@ -253,9 +256,47 @@ pub fn launch_sendto_target(target: &Path, paths: &[PathBuf]) -> Result<(), Plat
     }
 }
 
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn quote_win_arg(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..backslashes * 2 + 1 {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..backslashes * 2 {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quote_win_arg_escapes_trailing_backslash() {
+        assert_eq!(quote_win_arg(r"C:\"), r#""C:\\""#);
+        assert_eq!(
+            quote_win_arg(r#"C:\dir\a "b".txt"#),
+            r#""C:\dir\a \"b\".txt""#
+        );
+    }
 
     #[test]
     fn classify_sendto_targets_correctly() {

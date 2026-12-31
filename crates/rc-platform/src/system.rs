@@ -7,7 +7,22 @@ pub fn trash_paths(paths: &[PathBuf]) -> Result<(), PlatformError> {
     if paths.is_empty() {
         return Ok(());
     }
-    trash::delete_all(paths).map_err(|e| PlatformError::Trash(e.to_string()))
+    #[cfg(windows)]
+    let cleaned: Vec<PathBuf> = paths
+        .iter()
+        .map(|p| {
+            let s = p.to_string_lossy();
+            let stripped = s
+                .strip_prefix(r"\\?\UNC\")
+                .map(|r| format!(r"\\{r}"))
+                .or_else(|| s.strip_prefix(r"\\?\").map(str::to_string))
+                .unwrap_or_else(|| s.into_owned());
+            PathBuf::from(stripped)
+        })
+        .collect();
+    #[cfg(not(windows))]
+    let cleaned = paths;
+    trash::delete_all(cleaned).map_err(|e| PlatformError::Trash(e.to_string()))
 }
 
 #[cfg(windows)]
@@ -188,7 +203,7 @@ pub fn open_terminal_at(dir: &Path, custom_terminal: Option<&str>) -> Result<(),
     #[cfg(target_os = "macos")]
     {
         Command::new("open")
-            .args(["-a", "Terminal", &dir.to_string_lossy()])
+            .args(["-a", "Terminal", "--", &dir.to_string_lossy()])
             .spawn()?;
         Ok(())
     }
@@ -212,7 +227,13 @@ pub fn open_terminal_at(dir: &Path, custom_terminal: Option<&str>) -> Result<(),
 pub fn reveal_in_system_explorer(path: &Path) -> Result<(), PlatformError> {
     #[cfg(windows)]
     {
-        let arg = format!("/select,{}", path.to_string_lossy());
+        let raw = path.to_string_lossy();
+        let clean = raw
+            .strip_prefix(r"\\?\UNC\")
+            .map(|r| format!(r"\\{r}"))
+            .or_else(|| raw.strip_prefix(r"\\?\").map(str::to_string))
+            .unwrap_or_else(|| raw.into_owned());
+        let arg = format!("/select,\"{clean}\"");
         Command::new("explorer.exe").arg(arg).spawn()?;
         Ok(())
     }
