@@ -124,7 +124,7 @@ mod windows_impl {
     use windows::Win32::UI::Shell::{
         IContextMenu, IContextMenu2, IContextMenu3, ILCreateFromPathW, ILFree, IShellFolder,
         SHBindToParent, SHObjectProperties, CMF_CANRENAME, CMF_EXPLORE, CMF_EXTENDEDVERBS,
-        CMF_NORMAL, CMIC_MASK_PTINVOKE, CMIC_MASK_UNICODE, CMINVOKECOMMANDINFOEX, SHOP_FILEPATH,
+        CMF_NORMAL, CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFOEX, SHOP_FILEPATH,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
@@ -138,6 +138,7 @@ mod windows_impl {
     use crate::PlatformError;
 
     const WM_SHELL_TASK: u32 = WM_APP + 1;
+    const CMIC_MASK_UNICODE: u32 = 0x0000_4000;
     const CLASS_NAME: &str = "RustCommanderShellHelper";
 
     enum ShellTask {
