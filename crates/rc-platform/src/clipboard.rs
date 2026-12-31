@@ -86,7 +86,7 @@ fn write_clipboard_windows(files: &ClipboardFiles) -> Result<(), PlatformError> 
         }
         let locked = GlobalLock(hmem) as *mut u8;
         if locked.is_null() {
-            let _ = windows_sys::Win32::System::Memory::GlobalFree(hmem);
+            let _ = windows_sys::Win32::Foundation::GlobalFree(hmem);
             CloseClipboard();
             return Err(PlatformError::Clipboard("GlobalLock failed".into()));
         }
@@ -101,7 +101,7 @@ fn write_clipboard_windows(files: &ClipboardFiles) -> Result<(), PlatformError> 
         ptr::copy_nonoverlapping(wide_list.as_ptr(), dst_chars, wide_list.len());
         GlobalUnlock(hmem);
         if SetClipboardData(CF_HDROP, hmem).is_null() {
-            let _ = windows_sys::Win32::System::Memory::GlobalFree(hmem);
+            let _ = windows_sys::Win32::Foundation::GlobalFree(hmem);
             CloseClipboard();
             return Err(PlatformError::Clipboard("SetClipboardData failed".into()));
         }
@@ -122,10 +122,10 @@ fn write_clipboard_windows(files: &ClipboardFiles) -> Result<(), PlatformError> 
                     };
                     GlobalUnlock(eff_mem);
                     if SetClipboardData(drop_fmt, eff_mem).is_null() {
-                        let _ = windows_sys::Win32::System::Memory::GlobalFree(eff_mem);
+                        let _ = windows_sys::Win32::Foundation::GlobalFree(eff_mem);
                     }
                 } else {
-                    let _ = windows_sys::Win32::System::Memory::GlobalFree(eff_mem);
+                    let _ = windows_sys::Win32::Foundation::GlobalFree(eff_mem);
                 }
             }
         }
