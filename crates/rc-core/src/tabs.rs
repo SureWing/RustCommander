@@ -160,13 +160,16 @@ impl PaneTabManager {
         let mut max_id = 0u64;
         for t in &mut tabs {
             max_id = max_id.max(t.id.0);
-            // Reset LockedAllowDirChange tabs back to their locked root on startup.
+            // Reset LockedAllowDirChange tabs back to their locked root on startup,
+            // and clear any stale locked_root on Unlocked tabs.
             if t.lock_mode.is_locked() {
                 if let Some(root) = t.locked_root.clone() {
                     t.current_path = root;
                 } else {
                     t.locked_root = Some(t.current_path.clone());
                 }
+            } else {
+                t.locked_root = None;
             }
             t.back_stack.clear();
             t.forward_stack.clear();

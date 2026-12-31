@@ -76,7 +76,10 @@ fn pill_btn(
         .text_size(px(ui_fs))
         .text_color(pal.text_primary)
         .child(label.into())
-        .on_mouse_down(MouseButton::Left, handler)
+        .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+            cx.stop_propagation();
+            handler(ev, window, cx);
+        })
 }
 
 impl RustCommanderWorkspace {
@@ -1610,7 +1613,15 @@ impl RustCommanderWorkspace {
                                                     ui_fs,
                                                     pal,
                                                     cx.listener(|this, _ev, window, cx| {
+                                                        let recent_searches =
+                                                            this.config.recent_searches.clone();
+                                                        let window_geometry =
+                                                            this.config.window_geometry;
                                                         this.config = AppConfig::default();
+                                                        this.config.recent_searches =
+                                                            recent_searches;
+                                                        this.config.window_geometry =
+                                                            window_geometry;
                                                         this.model.split = this.config.split_layout;
                                                         this.model.left.show_hidden =
                                                             this.config.show_hidden;
@@ -1687,7 +1698,7 @@ impl RustCommanderWorkspace {
                 let item_h = (ui_fs * 1.55 + 12.0).max(28.0);
                 let est_h = match &kind {
                     ContextMenuKind::Item { target, is_dir } => {
-                        let base = if *is_dir { 19.0 } else { 16.0 };
+                        let base = if *is_dir { 16.0 } else { 13.0 };
                         let extra = if !*is_dir && detect_archive_format(target).is_some() {
                             2.0
                         } else {
@@ -2176,9 +2187,17 @@ impl RustCommanderWorkspace {
                                 ui_fs,
                                 pal,
                                 cx.listener(move |this, _ev, window, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        p_copy.to_string_lossy().into_owned(),
-                                    ));
+                                    let selected = this.model.pane(pane).effective_selection();
+                                    let text = if selected.len() > 1 && selected.contains(&p_copy) {
+                                        selected
+                                            .iter()
+                                            .map(|p| p.to_string_lossy().into_owned())
+                                            .collect::<Vec<_>>()
+                                            .join("\n")
+                                    } else {
+                                        p_copy.to_string_lossy().into_owned()
+                                    };
+                                    cx.write_to_clipboard(ClipboardItem::new_string(text));
                                     this.status_note = t(locale, TextKey::StatusPathCopied).into();
                                     this.close_modal(window, cx);
                                     cx.notify();
@@ -2230,9 +2249,15 @@ impl RustCommanderWorkspace {
                                     ui_fs,
                                     pal,
                                     cx.listener(move |this, _ev, window, cx| {
-                                        let target = p_sz.clone();
+                                        let selected = this.model.pane(pane).effective_selection();
+                                        let targets =
+                                            if selected.len() > 1 && selected.contains(&p_sz) {
+                                                selected
+                                            } else {
+                                                vec![p_sz.clone()]
+                                            };
                                         this.close_modal(window, cx);
-                                        this.open_folder_size_modal(pane, Some(vec![target]));
+                                        this.open_folder_size_modal(pane, Some(targets));
                                         cx.notify();
                                     }),
                                 ))
@@ -2688,6 +2713,20 @@ impl RustCommanderWorkspace {
                         .items_center()
                         .justify_center()
                         .bg(gpui::hsla(0.0, 0.0, 0.0, 0.35))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, window, cx| {
+                                this.close_modal(window, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this, _ev, window, cx| {
+                                this.close_modal(window, cx);
+                                cx.notify();
+                            }),
+                        )
                         .child(
                             div()
                                 .w(px(220.0))
@@ -2699,6 +2738,9 @@ impl RustCommanderWorkspace {
                                 .flex()
                                 .flex_col()
                                 .gap(px(4.0))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
                                 .child(menu_item(
                                     "rd-copy",
                                     t(locale, TextKey::BtnCopy),
@@ -4125,7 +4167,7 @@ impl RustCommanderWorkspace {
                 let (card_x, card_y) = match self.quick_jump_pos {
                     Some((x, y)) => (
                         x.clamp(8.0, (f32::from(vp.width) - card_w - 8.0).max(8.0)),
-                        y.clamp(8.0, (f32::from(vp.height) - 120.0).max(8.0)),
+                        y.clamp(8.0, (f32::from(vp.height) - 100.0).max(8.0)),
                     ),
                     None => (default_x, default_y),
                 };
@@ -4263,6 +4305,7 @@ impl RustCommanderWorkspace {
                                                     return;
                                                 }
                                             }
+                                            cx.stop_propagation();
                                             return;
                                         }
 
@@ -4776,7 +4819,11 @@ impl RustCommanderWorkspace {
                                                         .bg(accent_color)
                                                         .cursor_pointer()
                                                         .text_size(px(ui_fs))
-                                                        .text_color(pal.badge_text)
+                                                        .text_color(if permanent {
+                                                            pal.badge_text
+                                                        } else {
+                                                            gpui::rgb(0x1e2430).into()
+                                                        })
                                                         .child(t(locale, btn_key))
                                                         .on_mouse_down(
                                                             MouseButton::Left,
@@ -5860,6 +5907,13 @@ impl RustCommanderWorkspace {
                                 cx.notify();
                             }),
                         )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this, _ev, window, cx| {
+                                this.close_modal(window, cx);
+                                cx.notify();
+                            }),
+                        )
                         .child(card),
                 )
             }
@@ -6126,6 +6180,13 @@ impl RustCommanderWorkspace {
                         .inset_0()
                         .on_mouse_down(
                             MouseButton::Left,
+                            cx.listener(|this, _ev, window, cx| {
+                                this.close_modal(window, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
                             cx.listener(|this, _ev, window, cx| {
                                 this.close_modal(window, cx);
                                 cx.notify();

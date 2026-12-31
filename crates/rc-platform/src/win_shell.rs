@@ -35,14 +35,21 @@ pub fn show_file_properties(path: &Path) -> Result<bool, PlatformError> {
     }
 }
 
+/// Outcome of an OS-native outbound file drag session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalDragResult {
+    NotStarted,
+    Cancelled,
+    Copied,
+    Moved,
+}
+
 /// Start an OS-native outbound file drag session (Windows OLE `DoDragDrop`).
 ///
 /// Defaults strictly to `DROPEFFECT_COPY` so dragging into Windows Explorer on the same drive
 /// copies instead of accidentally moving. Pass `allow_move = true` only when the user explicitly
 /// holds `Shift`.
-///
-/// Returns `true` when a native drag session ran on this platform.
-pub fn start_external_file_drag(paths: &[PathBuf], allow_move: bool) -> bool {
+pub fn start_external_file_drag(paths: &[PathBuf], allow_move: bool) -> ExternalDragResult {
     #[cfg(windows)]
     {
         windows_impl::start_external_drag(paths, allow_move)
@@ -50,7 +57,7 @@ pub fn start_external_file_drag(paths: &[PathBuf], allow_move: bool) -> bool {
     #[cfg(not(windows))]
     {
         let _ = (paths, allow_move);
-        false
+        ExternalDragResult::NotStarted
     }
 }
 
@@ -216,59 +223,64 @@ mod windows_impl {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        if msg == WM_SHELL_TASK {
-            let pending = TASK_QUEUE
-                .get()
-                .and_then(|q| q.lock().ok().map(|mut g| g.drain(..).collect::<Vec<_>>()))
-                .unwrap_or_default();
-            for task in pending {
-                match task {
-                    ShellTask::Properties(p) => run_properties(p),
-                    ShellTask::ContextMenu {
-                        paths,
-                        bg_dir,
-                        extended_verbs,
-                    } => run_context_menu(hwnd, &paths, bg_dir.as_deref(), extended_verbs),
-                    ShellTask::SendToMenu { paths } => run_sendto_menu(hwnd, &paths),
-                }
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            thread_local! {
+                static IN_TASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
             }
-            return LRESULT(0);
-        }
+            if msg == WM_SHELL_TASK {
+                // Prevent re-entrant modal menu loops from corrupting ACTIVE_CM2/ACTIVE_CM3.
+                if IN_TASK.with(|f| f.get()) {
+                    let _ = PostMessageW(Some(hwnd), WM_SHELL_TASK, WPARAM(0), LPARAM(0));
+                    return LRESULT(0);
+                }
+                IN_TASK.with(|f| f.set(true));
+                let pending = TASK_QUEUE
+                    .get()
+                    .and_then(|q| q.lock().ok().map(|mut g| g.drain(..).collect::<Vec<_>>()))
+                    .unwrap_or_default();
+                for task in pending {
+                    match task {
+                        ShellTask::Properties(p) => run_properties(p),
+                        ShellTask::ContextMenu {
+                            paths,
+                            bg_dir,
+                            extended_verbs,
+                        } => run_context_menu(hwnd, &paths, bg_dir.as_deref(), extended_verbs),
+                        ShellTask::SendToMenu { paths } => run_sendto_menu(hwnd, &paths),
+                    }
+                }
+                IN_TASK.with(|f| f.set(false));
+                return LRESULT(0);
+            }
 
-        if matches!(
-            msg,
-            WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR
-        ) {
-            let handled3 = ACTIVE_CM3.with(|cell| {
-                if let Some(cm3) = cell.borrow().as_ref() {
+            if matches!(
+                msg,
+                WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR
+            ) {
+                let cm3_opt = ACTIVE_CM3.with(|cell| cell.borrow().clone());
+                if let Some(cm3) = cm3_opt {
                     let mut res = LRESULT(0);
                     if cm3
                         .HandleMenuMsg2(msg, wparam, lparam, Some(&mut res))
                         .is_ok()
                     {
-                        return Some(res);
+                        if msg == WM_MENUCHAR {
+                            return res;
+                        }
+                        return LRESULT(0);
                     }
                 }
-                None
-            });
-            if let Some(res) = handled3 {
-                if msg == WM_MENUCHAR {
-                    return res;
+                let cm2_opt = ACTIVE_CM2.with(|cell| cell.borrow().clone());
+                if let Some(cm2) = cm2_opt {
+                    if cm2.HandleMenuMsg(msg, wparam, lparam).is_ok() {
+                        return LRESULT(0);
+                    }
                 }
-                return LRESULT(0);
             }
-            let handled2 = ACTIVE_CM2.with(|cell| {
-                if let Some(cm2) = cell.borrow().as_ref() {
-                    return cm2.HandleMenuMsg(msg, wparam, lparam).is_ok();
-                }
-                false
-            });
-            if handled2 {
-                return LRESULT(0);
-            }
-        }
 
-        DefWindowProcW(hwnd, msg, wparam, lparam)
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }))
+        .unwrap_or(LRESULT(0))
     }
 
     unsafe fn run_properties(path: PathBuf) {
@@ -287,7 +299,7 @@ mod windows_impl {
         let cm_res: Option<IContextMenu> = if !paths.is_empty() {
             // Bind to parent folder using the first item and only include siblings sharing the same parent.
             let mut parent_folder: Option<IShellFolder> = None;
-            let mut expected_parent: Option<String> = None;
+            let mut expected_parent: Option<Option<String>> = None;
             let mut child_ptrs: Vec<*const ITEMIDLIST> = Vec::with_capacity(paths.len());
             for p in paths {
                 let norm = strip_extended_path_prefix(&p.to_string_lossy());
@@ -295,7 +307,7 @@ mod windows_impl {
                     .parent()
                     .map(|pr| pr.to_string_lossy().to_lowercase());
                 if let Some(ref exp) = expected_parent {
-                    if cur_parent.as_ref() != Some(exp) {
+                    if &cur_parent != exp {
                         continue;
                     }
                 }
@@ -308,7 +320,7 @@ mod windows_impl {
                 if parent_folder.is_none() {
                     if let Ok(folder) = SHBindToParent::<IShellFolder>(pidl, Some(&mut child_ptr)) {
                         parent_folder = Some(folder);
-                        expected_parent = cur_parent;
+                        expected_parent = Some(cur_parent);
                         child_ptrs.push(child_ptr);
                     }
                 } else if SHBindToParent::<IShellFolder>(pidl, Some(&mut child_ptr)).is_ok() {
@@ -409,7 +421,7 @@ mod windows_impl {
         }
         let mut owned_pidls: Vec<*mut ITEMIDLIST> = Vec::new();
         let mut parent_folder: Option<IShellFolder> = None;
-        let mut expected_parent: Option<String> = None;
+        let mut expected_parent: Option<Option<String>> = None;
         let mut child_ptrs: Vec<*const ITEMIDLIST> = Vec::with_capacity(paths.len());
         for p in paths {
             let norm = strip_extended_path_prefix(&p.to_string_lossy());
@@ -417,7 +429,7 @@ mod windows_impl {
                 .parent()
                 .map(|pr| pr.to_string_lossy().to_lowercase());
             if let Some(ref exp) = expected_parent {
-                if cur_parent.as_ref() != Some(exp) {
+                if &cur_parent != exp {
                     continue;
                 }
             }
@@ -430,7 +442,7 @@ mod windows_impl {
             if parent_folder.is_none() {
                 if let Ok(folder) = SHBindToParent::<IShellFolder>(pidl, Some(&mut child_ptr)) {
                     parent_folder = Some(folder);
-                    expected_parent = cur_parent;
+                    expected_parent = Some(cur_parent);
                     child_ptrs.push(child_ptr);
                 }
             } else if SHBindToParent::<IShellFolder>(pidl, Some(&mut child_ptr)).is_ok() {
@@ -560,7 +572,7 @@ mod windows_impl {
                     };
                     let _ = tx.send(Some(hwnd.0 as isize));
                     let mut msg = MSG::default();
-                    while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                         let _ = TranslateMessage(&msg);
                         DispatchMessageW(&msg);
                     }
@@ -609,15 +621,16 @@ mod windows_impl {
         Ok(())
     }
 
-    pub fn start_external_drag(paths: &[PathBuf], allow_move: bool) -> bool {
+    pub fn start_external_drag(paths: &[PathBuf], allow_move: bool) -> super::ExternalDragResult {
+        use super::ExternalDragResult;
         use windows::core::{implement, BOOL, HRESULT};
         use windows::Win32::Foundation::{
-            DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, S_OK,
+            DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, S_FALSE, S_OK,
         };
         use windows::Win32::System::Com::IBindCtx;
         use windows::Win32::System::Ole::{
-            DoDragDrop, IDropSource, IDropSource_Impl, DROPEFFECT, DROPEFFECT_COPY,
-            DROPEFFECT_MOVE, DROPEFFECT_NONE,
+            DoDragDrop, IDropSource, IDropSource_Impl, OleUninitialize, DROPEFFECT,
+            DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE,
         };
         use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
         use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
@@ -648,16 +661,31 @@ mod windows_impl {
         }
 
         if paths.is_empty() {
-            return false;
+            return ExternalDragResult::NotStarted;
         }
 
         unsafe {
-            let _ = OleInitialize(None);
+            let ole_hr = OleInitialize(None);
+            let need_uninit = ole_hr == S_OK || ole_hr == S_FALSE;
+            if ole_hr.is_err() && !need_uninit {
+                return ExternalDragResult::NotStarted;
+            }
+            struct OleGuard(bool);
+            impl Drop for OleGuard {
+                fn drop(&mut self) {
+                    if self.0 {
+                        unsafe {
+                            OleUninitialize();
+                        }
+                    }
+                }
+            }
+            let _ole_guard = OleGuard(need_uninit);
 
             let mut owned_pidls: Vec<*mut ITEMIDLIST> = Vec::with_capacity(paths.len());
             let mut const_pidls: Vec<*const ITEMIDLIST> = Vec::with_capacity(paths.len());
             let mut parent_folder: Option<IShellFolder> = None;
-            let mut expected_parent: Option<String> = None;
+            let mut expected_parent: Option<Option<String>> = None;
             let mut all_same_parent = true;
             let mut child_ptrs: Vec<*const ITEMIDLIST> = Vec::with_capacity(paths.len());
 
@@ -673,7 +701,7 @@ mod windows_impl {
                 }
                 if all_same_parent {
                     if let Some(ref exp) = expected_parent {
-                        if cur_parent.as_ref() != Some(exp) {
+                        if &cur_parent != exp {
                             all_same_parent = false;
                         }
                     }
@@ -685,7 +713,7 @@ mod windows_impl {
                             SHBindToParent::<IShellFolder>(pidl, Some(&mut child_ptr))
                         {
                             parent_folder = Some(folder);
-                            expected_parent = cur_parent;
+                            expected_parent = Some(cur_parent);
                             child_ptrs.push(child_ptr);
                         } else {
                             all_same_parent = false;
@@ -701,7 +729,7 @@ mod windows_impl {
             }
 
             if owned_pidls.is_empty() {
-                return false;
+                return ExternalDragResult::NotStarted;
             }
 
             let data_obj: Option<IDataObject> = if all_same_parent && !child_ptrs.is_empty() {
@@ -721,7 +749,7 @@ mod windows_impl {
                     })
             });
 
-            let ran = if let Some(data_obj) = data_obj {
+            let result = if let Some(data_obj) = data_obj {
                 let _ = ReleaseCapture();
                 let drop_source: IDropSource = ShellDropSource.into();
                 let allowed = if allow_move {
@@ -730,16 +758,24 @@ mod windows_impl {
                     DROPEFFECT_COPY
                 };
                 let mut final_effect = DROPEFFECT_NONE;
-                let _ = DoDragDrop(&data_obj, &drop_source, allowed, &mut final_effect);
-                true
+                let hr = DoDragDrop(&data_obj, &drop_source, allowed, &mut final_effect);
+                if hr == DRAGDROP_S_DROP && final_effect != DROPEFFECT_NONE {
+                    if (final_effect.0 & DROPEFFECT_MOVE.0) != 0 {
+                        ExternalDragResult::Moved
+                    } else {
+                        ExternalDragResult::Copied
+                    }
+                } else {
+                    ExternalDragResult::Cancelled
+                }
             } else {
-                false
+                ExternalDragResult::NotStarted
             };
 
             for pidl in owned_pidls {
                 ILFree(Some(pidl));
             }
-            ran
+            result
         }
     }
 }

@@ -156,10 +156,18 @@ impl Default for PaneColumnConfig {
     }
 }
 
+fn safe_col_width(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(44.0, 420.0)
+    } else {
+        fallback
+    }
+}
+
 impl PaneColumnConfig {
     pub fn clamp_widths(&mut self) {
-        for w in self.column_widths.values_mut() {
-            *w = w.clamp(44.0, 420.0);
+        for (&col, w) in self.column_widths.iter_mut() {
+            *w = safe_col_width(*w, col.default_width());
         }
     }
 
@@ -188,12 +196,13 @@ impl PaneColumnConfig {
         self.column_widths
             .get(&col)
             .copied()
+            .map(|w| safe_col_width(w, col.default_width()))
             .unwrap_or_else(|| col.default_width())
-            .clamp(44.0, 420.0)
     }
 
     pub fn set_column_width(&mut self, col: ColumnKind, width: f32) {
-        self.column_widths.insert(col, width.clamp(44.0, 420.0));
+        self.column_widths
+            .insert(col, safe_col_width(width, col.default_width()));
     }
 
     pub fn reset_column_widths(&mut self) {
@@ -380,6 +389,12 @@ impl AppConfig {
         }
         self.left_columns.clamp_widths();
         self.right_columns.clamp_widths();
+        if self.window_geometry.x.is_some_and(|x| !x.is_finite()) {
+            self.window_geometry.x = None;
+        }
+        if self.window_geometry.y.is_some_and(|y| !y.is_finite()) {
+            self.window_geometry.y = None;
+        }
         self.window_geometry.width = safe_clamp(self.window_geometry.width, 640.0, 7680.0, 1280.0);
         self.window_geometry.height = safe_clamp(self.window_geometry.height, 420.0, 4320.0, 800.0);
     }
@@ -446,12 +461,13 @@ impl AppConfig {
         self.column_widths
             .get(&col)
             .copied()
+            .map(|w| safe_col_width(w, col.default_width()))
             .unwrap_or_else(|| col.default_width())
-            .clamp(44.0, 420.0)
     }
 
     pub fn set_column_width(&mut self, col: ColumnKind, width: f32) {
-        self.column_widths.insert(col, width.clamp(44.0, 420.0));
+        self.column_widths
+            .insert(col, safe_col_width(width, col.default_width()));
     }
 
     pub fn reset_column_widths(&mut self) {

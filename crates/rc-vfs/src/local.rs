@@ -24,15 +24,35 @@ pub fn normalize_long_path(path: &Path) -> PathBuf {
 
 /// Pure helper so Windows long-path normalization can be unit-tested on any OS.
 pub fn normalize_windows_path_str(raw: &str) -> Option<String> {
-    if raw.starts_with(r"\\?\") || raw.starts_with(r"\\.\") {
-        return None;
-    }
-    if raw.encode_utf16().count() < LONG_PATH_THRESHOLD {
-        return None;
-    }
     let normalized = raw.replace('/', r"\");
-    if normalized.contains(r"\.\") || normalized.contains(r"\..\") {
+    if normalized.starts_with(r"\\?\") || normalized.starts_with(r"\\.\") {
         return None;
+    }
+    if normalized.encode_utf16().count() < LONG_PATH_THRESHOLD {
+        return None;
+    }
+    // Reject relative `.` / `..` segments (including trailing `\.` or `\..`),
+    // duplicate internal separators, or trailing dots/spaces that Win32 normally strips.
+    let body = normalized.strip_prefix(r"\\").or_else(|| {
+        if normalized.len() >= 3
+            && normalized.as_bytes()[1] == b':'
+            && normalized.as_bytes()[2] == b'\\'
+        {
+            Some(&normalized[3..])
+        } else {
+            None
+        }
+    })?;
+    if body.contains(r"\\") {
+        return None;
+    }
+    for seg in body.split('\\') {
+        if seg == "." || seg == ".." {
+            return None;
+        }
+        if !seg.is_empty() && (seg.ends_with('.') || seg.ends_with(' ')) {
+            return None;
+        }
     }
     if let Some(rest) = normalized.strip_prefix(r"\\") {
         Some(format!(r"\\?\UNC\{rest}"))
@@ -44,6 +64,31 @@ pub fn normalize_windows_path_str(raw: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+/// Returns true if `meta` represents a symlink OR (on Windows) an NTFS junction / mount point
+/// (`IO_REPARSE_TAG_MOUNT_POINT` = `0xA000_0003`) that should not be traversed recursively.
+#[cfg(windows)]
+pub fn is_symlink_or_junction(meta: &Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+    const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+    let attrs = meta.file_attributes();
+    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+        let tag = meta.reparse_point_tag();
+        return tag == IO_REPARSE_TAG_MOUNT_POINT || tag == IO_REPARSE_TAG_SYMLINK;
+    }
+    false
+}
+
+#[cfg(not(windows))]
+pub fn is_symlink_or_junction(meta: &Metadata) -> bool {
+    meta.file_type().is_symlink()
 }
 
 pub fn entry_from_metadata(path: PathBuf, name: String, meta: &Metadata) -> FileEntry {
@@ -306,26 +351,38 @@ impl FileSystem for LocalFs {
 }
 
 #[cfg(windows)]
-fn clear_readonly_if_windows(path: &Path) {
+fn clear_readonly_if_windows(path: &Path) -> bool {
     if let Ok(meta) = fs::symlink_metadata(path) {
         let mut perms = meta.permissions();
         if perms.readonly() {
             perms.set_readonly(false);
-            let _ = fs::set_permissions(path, perms);
+            return fs::set_permissions(path, perms).is_ok();
         }
     }
+    false
 }
 
 #[cfg(not(windows))]
-fn clear_readonly_if_windows(_path: &Path) {}
+fn clear_readonly_if_windows(_path: &Path) -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn restore_readonly_if_windows(path: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        let mut perms = meta.permissions();
+        perms.set_readonly(true);
+        let _ = fs::set_permissions(path, perms);
+    }
+}
 
 #[cfg(windows)]
 fn clear_readonly_recursive_if_windows(root: &Path) {
     let mut stack = vec![root.to_path_buf()];
     while let Some(p) = stack.pop() {
-        clear_readonly_if_windows(&p);
+        let _ = clear_readonly_if_windows(&p);
         if let Ok(meta) = fs::symlink_metadata(&p) {
-            if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+            if meta.file_type().is_dir() && !is_symlink_or_junction(&meta) {
                 if let Ok(rd) = fs::read_dir(&p) {
                     for entry in rd.flatten() {
                         stack.push(entry.path());

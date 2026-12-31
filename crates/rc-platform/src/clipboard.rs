@@ -66,18 +66,34 @@ fn write_clipboard_windows(files: &ClipboardFiles) -> Result<(), PlatformError> 
 
     let mut wide_list: Vec<u16> = Vec::new();
     for p in &files.paths {
-        wide_list.extend(p.as_os_str().encode_wide());
+        let raw = p.to_string_lossy();
+        let clean = raw
+            .strip_prefix(r"\\?\UNC\")
+            .map(|r| format!(r"\\{r}"))
+            .or_else(|| raw.strip_prefix(r"\\?\").map(str::to_string))
+            .unwrap_or_else(|| raw.into_owned());
+        if clean.contains('\0') {
+            continue;
+        }
+        wide_list.extend(clean.encode_utf16());
         wide_list.push(0);
     }
     wide_list.push(0); // double null terminator
 
-    let byte_len = size_of::<DROPFILES>() + wide_list.len() * size_of::<u16>();
+    let byte_len = wide_list
+        .len()
+        .checked_mul(size_of::<u16>())
+        .and_then(|n| n.checked_add(size_of::<DROPFILES>()))
+        .ok_or_else(|| PlatformError::Clipboard("clipboard payload too large".into()))?;
 
     unsafe {
         if OpenClipboard(ptr::null_mut()) == 0 {
             return Err(PlatformError::Clipboard("OpenClipboard failed".into()));
         }
-        EmptyClipboard();
+        if EmptyClipboard() == 0 {
+            CloseClipboard();
+            return Err(PlatformError::Clipboard("EmptyClipboard failed".into()));
+        }
 
         let hmem = GlobalAlloc(GHND, byte_len);
         if hmem.is_null() {
@@ -143,11 +159,14 @@ fn read_clipboard_windows() -> Result<Option<ClipboardFiles>, PlatformError> {
         CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
         RegisterClipboardFormatW,
     };
-    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
     use windows_sys::Win32::UI::Shell::DragQueryFileW;
 
     const CF_HDROP: u32 = 15;
+    const DROPEFFECT_COPY: u32 = 1;
     const DROPEFFECT_MOVE: u32 = 2;
+    const MAX_FILES: u32 = 100_000;
+    const MAX_PATH_CHARS: u32 = 32_768;
 
     unsafe {
         if IsClipboardFormatAvailable(CF_HDROP) == 0 {
@@ -161,17 +180,23 @@ fn read_clipboard_windows() -> Result<Option<ClipboardFiles>, PlatformError> {
             CloseClipboard();
             return Ok(None);
         }
-        let count = DragQueryFileW(hdrop as _, u32::MAX, ptr::null_mut(), 0);
-        let mut paths = Vec::with_capacity(count as usize);
+        let count = DragQueryFileW(hdrop as _, u32::MAX, ptr::null_mut(), 0).min(MAX_FILES);
+        let mut paths = Vec::with_capacity((count as usize).min(1024));
         for i in 0..count {
             let len = DragQueryFileW(hdrop as _, i, ptr::null_mut(), 0);
-            if len == 0 {
+            if len == 0 || len > MAX_PATH_CHARS {
                 continue;
             }
-            let mut buf = vec![0u16; len as usize + 1];
-            DragQueryFileW(hdrop as _, i, buf.as_mut_ptr(), len + 1);
+            let Some(buf_len) = (len as usize).checked_add(1) else {
+                continue;
+            };
+            let mut buf = vec![0u16; buf_len];
+            let written = DragQueryFileW(hdrop as _, i, buf.as_mut_ptr(), len + 1);
+            if written == 0 {
+                continue;
+            }
             paths.push(PathBuf::from(std::ffi::OsString::from_wide(
-                &buf[..len as usize],
+                &buf[..(written as usize).min(len as usize)],
             )));
         }
 
@@ -183,10 +208,11 @@ fn read_clipboard_windows() -> Result<Option<ClipboardFiles>, PlatformError> {
         let drop_fmt = RegisterClipboardFormatW(fmt_name.as_ptr());
         if drop_fmt != 0 && IsClipboardFormatAvailable(drop_fmt) != 0 {
             let eff = GetClipboardData(drop_fmt);
-            if !eff.is_null() {
+            if !eff.is_null() && GlobalSize(eff) >= std::mem::size_of::<u32>() {
                 let p = GlobalLock(eff) as *const u32;
                 if !p.is_null() {
-                    if (*p & DROPEFFECT_MOVE) != 0 {
+                    let flags = *p;
+                    if (flags & DROPEFFECT_MOVE) != 0 && (flags & DROPEFFECT_COPY) == 0 {
                         op = ClipboardOp::Cut;
                     }
                     GlobalUnlock(eff);
@@ -254,11 +280,13 @@ fn write_clipboard_linux(files: &ClipboardFiles) -> Result<(), PlatformError> {
 fn read_clipboard_linux() -> Result<Option<ClipboardFiles>, PlatformError> {
     use std::process::Command;
 
-    let output = Command::new("wl-paste")
-        .args(["--type", "x-special/gnome-copied-files"])
-        .output()
-        .or_else(|_| {
-            Command::new("xclip")
+    let output = {
+        let wl = Command::new("wl-paste")
+            .args(["--type", "x-special/gnome-copied-files"])
+            .output();
+        match wl {
+            Ok(out) if out.status.success() => Some(out),
+            _ => Command::new("xclip")
                 .args([
                     "-selection",
                     "clipboard",
@@ -267,8 +295,9 @@ fn read_clipboard_linux() -> Result<Option<ClipboardFiles>, PlatformError> {
                     "x-special/gnome-copied-files",
                 ])
                 .output()
-        })
-        .ok();
+                .ok(),
+        }
+    };
     let Some(out) = output.filter(|o| o.status.success()) else {
         return Ok(None);
     };

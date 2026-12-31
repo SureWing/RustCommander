@@ -190,12 +190,16 @@ pub fn open_terminal_at(dir: &Path, custom_terminal: Option<&str>) -> Result<(),
     }
     #[cfg(windows)]
     {
-        if Command::new("wt.exe")
-            .args(["-d", &dir.to_string_lossy()])
-            .spawn()
-            .is_ok()
-        {
-            return Ok(());
+        let dir_str = dir.to_string_lossy();
+        // `wt.exe` splits arguments on unescaped `;` and breaks on trailing `\` inside quotes.
+        if !dir_str.contains(';') && !dir_str.ends_with('\\') {
+            if Command::new("wt.exe")
+                .args(["-d", dir_str.as_ref()])
+                .spawn()
+                .is_ok()
+            {
+                return Ok(());
+            }
         }
         Command::new("powershell.exe").current_dir(dir).spawn()?;
         Ok(())
@@ -227,14 +231,15 @@ pub fn open_terminal_at(dir: &Path, custom_terminal: Option<&str>) -> Result<(),
 pub fn reveal_in_system_explorer(path: &Path) -> Result<(), PlatformError> {
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
         let raw = path.to_string_lossy();
         let clean = raw
             .strip_prefix(r"\\?\UNC\")
             .map(|r| format!(r"\\{r}"))
             .or_else(|| raw.strip_prefix(r"\\?\").map(str::to_string))
             .unwrap_or_else(|| raw.into_owned());
-        let arg = format!("/select,\"{clean}\"");
-        Command::new("explorer.exe").arg(arg).spawn()?;
+        let raw_arg = format!("/select,\"{clean}\"");
+        Command::new("explorer.exe").raw_arg(raw_arg).spawn()?;
         Ok(())
     }
     #[cfg(target_os = "macos")]

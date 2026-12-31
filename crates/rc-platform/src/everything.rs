@@ -342,13 +342,16 @@ mod win_ipc {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        match msg {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match msg {
             WM_COPYDATA => {
                 let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ReplyState;
                 if !state_ptr.is_null() && lparam != 0 {
                     let state = &mut *state_ptr;
                     let cds = &*(lparam as *const COPYDATASTRUCT);
-                    if cds.dwData == state.expected_dw_data && !cds.lpData.is_null() {
+                    if cds.dwData == state.expected_dw_data
+                        && !cds.lpData.is_null()
+                        && (cds.cbData as usize) <= (isize::MAX as usize)
+                    {
                         let slice = std::slice::from_raw_parts(
                             cds.lpData as *const u8,
                             cds.cbData as usize,
@@ -373,7 +376,8 @@ mod win_ipc {
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-        }
+        }))
+        .unwrap_or(0)
     }
 
     fn ensure_class_registered() -> (windows_sys::Win32::Foundation::HINSTANCE, Vec<u16>) {
@@ -469,12 +473,19 @@ mod win_ipc {
                 && send_result != 0
         };
 
-        if !sent {
+        if !sent && !unsafe { (*state_ptr).received } {
+            const REPLY_TAG_V1: usize = 0x5243_4531;
             unsafe {
                 (*state_ptr).is_v2 = false;
+                (*state_ptr).expected_dw_data = REPLY_TAG_V1;
             }
-            let mut q1 =
-                encode_query1_bytes(reply_hwnd_u32, REPLY_TAG, search_flags, max_results, &expr);
+            let mut q1 = encode_query1_bytes(
+                reply_hwnd_u32,
+                REPLY_TAG_V1,
+                search_flags,
+                max_results,
+                &expr,
+            );
             let cds1 = COPYDATASTRUCT {
                 dwData: EVERYTHING_IPC_COPYDATAQUERYW,
                 cbData: q1.len() as u32,
@@ -495,7 +506,7 @@ mod win_ipc {
             };
         }
 
-        if sent {
+        if sent && !unsafe { (*state_ptr).received } {
             let mut msg: MSG = unsafe { std::mem::zeroed() };
             unsafe {
                 while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {

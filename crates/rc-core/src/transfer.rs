@@ -3,7 +3,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use flume::{Receiver, Sender};
 use rc_vfs::{normalize_long_path, FileFlags, LocalFs};
@@ -232,7 +232,7 @@ where
         match fs::symlink_metadata(root) {
             Ok(meta) => {
                 let ft = meta.file_type();
-                if ft.is_symlink() {
+                if rc_vfs::is_symlink_or_junction(&meta) {
                     continue;
                 }
                 if ft.is_dir() {
@@ -322,6 +322,24 @@ fn canonical_or_normalized(path: &Path) -> PathBuf {
     }
 }
 
+fn is_same_path_entry(a: &Path, b: &Path, is_symlink: bool) -> bool {
+    if is_symlink {
+        let ap = a.parent().map(canonical_or_normalized);
+        let bp = b.parent().map(canonical_or_normalized);
+        let an = a.file_name().map(|n| n.to_string_lossy().into_owned());
+        let bn = b.file_name().map(|n| n.to_string_lossy().into_owned());
+        #[cfg(windows)]
+        {
+            return ap == bp && an.map(|s| s.to_lowercase()) == bn.map(|s| s.to_lowercase());
+        }
+        #[cfg(not(windows))]
+        {
+            return ap == bp && an == bn;
+        }
+    }
+    canonical_or_normalized(a) == canonical_or_normalized(b)
+}
+
 fn is_same_path(a: &Path, b: &Path) -> bool {
     canonical_or_normalized(a) == canonical_or_normalized(b)
 }
@@ -341,17 +359,13 @@ fn dest_entry_exists(path: &Path) -> bool {
     fs::symlink_metadata(normalize_long_path(path)).is_ok()
 }
 
-fn auto_rename_dest(dst: &Path) -> PathBuf {
+fn auto_rename_dest(dst: &Path, src_is_dir: bool) -> PathBuf {
     let parent = dst.parent().unwrap_or_else(|| Path::new("."));
     let name = dst
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let dst_norm = normalize_long_path(dst);
-    let is_dir = fs::symlink_metadata(&dst_norm)
-        .map(|m| m.file_type().is_dir())
-        .unwrap_or(false);
-    let (stem, ext) = rc_vfs::split_name_ext(&name, is_dir);
+    let (stem, ext) = rc_vfs::split_name_ext(&name, src_is_dir);
     for i in 1..=10_000 {
         let candidate = if ext.is_empty() {
             format!("{stem} ({i})")
@@ -414,7 +428,7 @@ fn collect_ops(
         })?;
         let mut target = dst_dir.join(name);
         if same_dir && kind == TransferKind::Copy && dest_entry_exists(&target) {
-            target = auto_rename_dest(&target);
+            target = auto_rename_dest(&target, meta.file_type().is_dir());
         }
         if meta.file_type().is_symlink() {
             ops.push(FileOp {
@@ -614,11 +628,16 @@ fn run_stream_ops(
 
     let mut sticky_choice: Option<ConflictChoice> = None;
     let mut moved_dirs: Vec<PathBuf> = Vec::new();
+    let mut seen_src: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut copy_buf = vec![0u8; CHUNK_SIZE];
 
     for op in &ops {
         if let Err(TransferError::Cancelled) = control.wait_if_paused_sync() {
             progress.status = TransferStatus::Cancelled;
             return progress;
+        }
+        if !op.is_dir && !seen_src.insert(canonical_or_normalized(&op.src)) {
+            continue;
         }
         if op.is_dir {
             if let Err(source) = fs::create_dir_all(normalize_long_path(&op.dst)) {
@@ -636,9 +655,8 @@ fn run_stream_ops(
         let mut target_dst = op.dst.clone();
 
         // Guard against ever overwriting/deleting the exact same source file.
-        if is_same_path(&op.src, &target_dst) {
+        if is_same_path_entry(&op.src, &target_dst, op.is_symlink) {
             progress.files_done += 1;
-            progress.bytes_done = progress.bytes_done.saturating_add(op.size);
             continue;
         }
 
@@ -670,34 +688,47 @@ fn run_stream_ops(
                     progress.status = TransferStatus::Cancelled;
                     return progress;
                 }
-                match resp_rx.recv() {
-                    Ok(decision) => {
-                        if decision.apply_to_all {
-                            sticky_choice = Some(decision.choice);
-                        }
-                        decision.choice
+                loop {
+                    if control.is_cancelled() {
+                        break ConflictChoice::Cancel;
                     }
-                    Err(_) => ConflictChoice::Cancel,
+                    match resp_rx.recv_timeout(Duration::from_millis(120)) {
+                        Ok(decision) => {
+                            if decision.apply_to_all {
+                                sticky_choice = Some(decision.choice);
+                            }
+                            break decision.choice;
+                        }
+                        Err(flume::RecvTimeoutError::Timeout) => continue,
+                        Err(flume::RecvTimeoutError::Disconnected) => {
+                            break ConflictChoice::Cancel;
+                        }
+                    }
                 }
             };
             progress.status = TransferStatus::Running;
             match choice {
                 ConflictChoice::Skip => {
                     progress.files_done += 1;
-                    progress.bytes_done = progress.bytes_done.saturating_add(op.size);
                     continue;
                 }
                 ConflictChoice::OverwriteIfNewer => {
                     let sm = src_meta.and_then(|m| m.modified().ok());
                     let dm = dst_meta.and_then(|m| m.modified().ok());
-                    if sm <= dm {
-                        progress.files_done += 1;
-                        progress.bytes_done = progress.bytes_done.saturating_add(op.size);
-                        continue;
+                    // Treat missing timestamps conservatively (overwrite), and allow 2s FAT32 rounding.
+                    if let (Some(s), Some(d)) = (sm, dm) {
+                        let s_newer = s
+                            .duration_since(d)
+                            .map(|dur| dur > Duration::from_secs(2))
+                            .unwrap_or(false);
+                        if !s_newer {
+                            progress.files_done += 1;
+                            continue;
+                        }
                     }
                 }
                 ConflictChoice::AutoRename => {
-                    target_dst = auto_rename_dest(&target_dst);
+                    target_dst = auto_rename_dest(&target_dst, op.is_dir);
                 }
                 ConflictChoice::Overwrite => {}
                 ConflictChoice::Cancel => {
@@ -718,13 +749,28 @@ fn run_stream_ops(
         let copy_res = if op.is_symlink {
             copy_symlink(&op.src, &target_dst)
         } else {
-            stream_copy_file(&op.src, &target_dst, &control, &mut progress, start, tx)
+            stream_copy_file(
+                &op.src,
+                &target_dst,
+                &control,
+                &mut progress,
+                start,
+                tx,
+                &mut copy_buf,
+            )
         };
 
         match copy_res {
             Ok(()) => {
                 if kind == TransferKind::Move {
-                    if let Err(source) = fs::remove_file(normalize_long_path(&op.src)) {
+                    let src_norm = normalize_long_path(&op.src);
+                    let rm_res = if op.is_symlink {
+                        remove_symlink_path(&src_norm)
+                    } else {
+                        clear_readonly_if_windows(&src_norm);
+                        fs::remove_file(&src_norm)
+                    };
+                    if let Err(source) = rm_res {
                         progress.status = TransferStatus::Failed;
                         progress.error = Some(source.to_string());
                         return progress;
@@ -758,6 +804,43 @@ fn run_stream_ops(
     progress
 }
 
+fn clear_readonly_if_windows(path: &Path) {
+    #[cfg(windows)]
+    {
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            let mut perms = meta.permissions();
+            if perms.readonly() {
+                perms.set_readonly(false);
+                let _ = fs::set_permissions(path, perms);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+    }
+}
+
+fn remove_symlink_path(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+        let is_dir_link = fs::symlink_metadata(path)
+            .map(|m| (m.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0)
+            .unwrap_or(false);
+        if is_dir_link {
+            fs::remove_dir(path)
+        } else {
+            fs::remove_file(path)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        fs::remove_file(path)
+    }
+}
+
 fn copy_symlink(src: &Path, dst: &Path) -> Result<(), TransferError> {
     let src_norm = normalize_long_path(src);
     let dst_norm = normalize_long_path(dst);
@@ -765,33 +848,70 @@ fn copy_symlink(src: &Path, dst: &Path) -> Result<(), TransferError> {
         path: src.to_path_buf(),
         source,
     })?;
-    if dest_entry_exists(&dst_norm) {
-        let _ = fs::remove_file(&dst_norm);
-    }
+    // Create symlink at a temp sibling first so an existing destination is never deleted on failure.
+    let tmp_link = dst_norm
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!(".rc_lnk_{}", Uuid::new_v4()));
     #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(&link_target, &dst_norm).map_err(|source| TransferError::Io {
-            path: dst.to_path_buf(),
-            source,
-        })
-    }
+    let create_res = std::os::unix::fs::symlink(&link_target, &tmp_link);
     #[cfg(windows)]
-    {
+    let create_res = {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
         let is_dir_link = fs::symlink_metadata(&src_norm)
             .map(|m| (m.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0)
             .unwrap_or(false);
-        let res = if is_dir_link {
-            std::os::windows::fs::symlink_dir(&link_target, &dst_norm)
+        if is_dir_link {
+            std::os::windows::fs::symlink_dir(&link_target, &tmp_link)
         } else {
-            std::os::windows::fs::symlink_file(&link_target, &dst_norm)
-        };
-        res.map_err(|source| TransferError::Io {
-            path: dst.to_path_buf(),
-            source,
-        })
+            std::os::windows::fs::symlink_file(&link_target, &tmp_link)
+        }
+    };
+    create_res.map_err(|source| TransferError::Io {
+        path: dst.to_path_buf(),
+        source,
+    })?;
+
+    if let Err(first_err) = fs::rename(&tmp_link, &dst_norm) {
+        if let Ok(dmeta) = fs::symlink_metadata(&dst_norm) {
+            if dmeta.file_type().is_dir() && !dmeta.file_type().is_symlink() {
+                let _ = remove_symlink_path(&tmp_link);
+                return Err(TransferError::Io {
+                    path: dst.to_path_buf(),
+                    source: first_err,
+                });
+            }
+            let bak_link = dst_norm
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(format!(".rc_bak_{}", Uuid::new_v4()));
+            if fs::rename(&dst_norm, &bak_link).is_err() {
+                let _ = remove_symlink_path(&tmp_link);
+                return Err(TransferError::Io {
+                    path: dst.to_path_buf(),
+                    source: first_err,
+                });
+            }
+            if let Err(source) = fs::rename(&tmp_link, &dst_norm) {
+                let _ = fs::rename(&bak_link, &dst_norm);
+                let _ = remove_symlink_path(&tmp_link);
+                return Err(TransferError::Io {
+                    path: dst.to_path_buf(),
+                    source,
+                });
+            }
+            clear_readonly_if_windows(&bak_link);
+            let _ = remove_symlink_path(&bak_link);
+        } else {
+            let _ = remove_symlink_path(&tmp_link);
+            return Err(TransferError::Io {
+                path: dst.to_path_buf(),
+                source: first_err,
+            });
+        }
     }
+    Ok(())
 }
 
 fn stream_copy_file(
@@ -801,14 +921,28 @@ fn stream_copy_file(
     progress: &mut TransferProgress,
     start: Instant,
     tx: &Sender<TransferEvent>,
+    buf: &mut [u8],
 ) -> Result<(), TransferError> {
     let src_norm = normalize_long_path(src);
     let dst_norm = normalize_long_path(dst);
+    // Refuse replacing an existing directory with a file (never strand it as `.rc_bak_*`).
+    if let Ok(dmeta) = fs::symlink_metadata(&dst_norm) {
+        if dmeta.file_type().is_dir() && !dmeta.file_type().is_symlink() {
+            return Err(TransferError::Io {
+                path: dst.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::IsADirectory,
+                    "cannot overwrite a directory with a file",
+                ),
+            });
+        }
+    }
     let src_meta = fs::symlink_metadata(&src_norm).map_err(|source| TransferError::Io {
         path: src.to_path_buf(),
         source,
     })?;
     let mtime = src_meta.modified().ok();
+    let src_perms = src_meta.permissions();
 
     let tmp_name = format!(".rc_part_{}", Uuid::new_v4());
     let tmp_path = dst_norm
@@ -825,12 +959,11 @@ fn stream_copy_file(
             path: tmp_path.clone(),
             source,
         })?;
-        let mut buf = vec![0u8; CHUNK_SIZE];
         let mut last_emit = Instant::now();
 
         loop {
             control.wait_if_paused_sync()?;
-            let n = reader.read(&mut buf).map_err(|source| TransferError::Io {
+            let n = reader.read(buf).map_err(|source| TransferError::Io {
                 path: src.to_path_buf(),
                 source,
             })?;
@@ -862,6 +995,10 @@ fn stream_copy_file(
                 let _ = f.set_modified(mt);
             }
         }
+        #[cfg(unix)]
+        {
+            let _ = fs::set_permissions(&tmp_path, src_perms);
+        }
 
         if let Err(first_err) = fs::rename(&tmp_path, &dst_norm) {
             if dest_entry_exists(&dst_norm) {
@@ -882,12 +1019,19 @@ fn stream_copy_file(
                         source,
                     });
                 }
+                clear_readonly_if_windows(&bak_path);
                 let _ = fs::remove_file(&bak_path);
             } else {
                 return Err(TransferError::Io {
                     path: dst.to_path_buf(),
                     source: first_err,
                 });
+            }
+        }
+        #[cfg(windows)]
+        {
+            if src_perms.readonly() {
+                let _ = fs::set_permissions(&dst_norm, src_perms);
             }
         }
         Ok(())

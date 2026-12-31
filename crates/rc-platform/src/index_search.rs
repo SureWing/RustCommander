@@ -48,11 +48,16 @@ pub fn detect_index_backend(everything_instance: Option<&str>) -> Option<IndexBa
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn find_locate_binary() -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
     let path_var = std::env::var_os("PATH")?;
     for name in ["plocate", "locate"] {
         for dir in std::env::split_paths(&path_var) {
             let candidate = dir.join(name);
-            if candidate.is_file() {
+            if candidate.is_file()
+                && std::fs::metadata(&candidate)
+                    .map(|m| (m.permissions().mode() & 0o111) != 0)
+                    .unwrap_or(false)
+            {
                 return Some(candidate);
             }
         }

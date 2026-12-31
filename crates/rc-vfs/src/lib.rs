@@ -8,7 +8,7 @@ use thiserror::Error;
 pub mod local;
 pub mod virtual_list;
 
-pub use local::{normalize_long_path, LocalFs};
+pub use local::{is_symlink_or_junction, normalize_long_path, LocalFs};
 pub use virtual_list::VirtualListFs;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

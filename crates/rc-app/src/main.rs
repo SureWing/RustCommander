@@ -70,7 +70,22 @@ fn parse_args() -> CliArgs {
                     paths.push(PathBuf::from(rest));
                 }
             }
-            _ => paths.push(PathBuf::from(arg)),
+            _ => {
+                let cleaned = strip_wrapping_quotes(&arg);
+                // Strip the `\.` sentinel added by Windows default_fm for drive roots (`C:\.`).
+                let normalized = if let Some(base) = cleaned.strip_suffix(r"\.") {
+                    if base.len() == 2 && base.as_bytes()[1] == b':' {
+                        format!(r"{base}\")
+                    } else {
+                        base.to_string()
+                    }
+                } else {
+                    cleaned.to_string()
+                };
+                if !normalized.is_empty() {
+                    paths.push(PathBuf::from(normalized));
+                }
+            }
         }
     }
     CliArgs {
@@ -84,26 +99,38 @@ fn parse_args() -> CliArgs {
 
 fn initial_window_bounds(config: &AppConfig, cx: &App) -> WindowBounds {
     let geo = config.window_geometry;
-    let w = geo.width.clamp(640.0, 7680.0);
-    let h = geo.height.clamp(420.0, 4320.0);
+    let w = if geo.width.is_finite() {
+        geo.width.clamp(640.0, 7680.0)
+    } else {
+        1280.0
+    };
+    let h = if geo.height.is_finite() {
+        geo.height.clamp(420.0, 4320.0)
+    } else {
+        800.0
+    };
     let centered = Bounds::centered(None, size(px(w), px(h)), cx);
 
     let restore_bounds = if let (Some(x), Some(y)) = (geo.x, geo.y) {
-        let candidate = Bounds::new(Point { x: px(x), y: px(y) }, size(px(w), px(h)));
-        let visible = cx.displays().iter().any(|d| {
-            let db = d.bounds();
-            let dx0 = f32::from(db.origin.x);
-            let dy0 = f32::from(db.origin.y);
-            let dx1 = dx0 + f32::from(db.size.width);
-            let dy1 = dy0 + f32::from(db.size.height);
-            let overlap_x = (x + w).min(dx1) - x.max(dx0);
-            let overlap_y = (y + h).min(dy1) - y.max(dy0);
-            overlap_x >= 80.0 && overlap_y >= 60.0
-        });
-        if visible {
-            candidate
-        } else {
+        if !x.is_finite() || !y.is_finite() {
             centered
+        } else {
+            let candidate = Bounds::new(Point { x: px(x), y: px(y) }, size(px(w), px(h)));
+            let visible = cx.displays().iter().any(|d| {
+                let db = d.bounds();
+                let dx0 = f32::from(db.origin.x);
+                let dy0 = f32::from(db.origin.y);
+                let dx1 = dx0 + f32::from(db.size.width);
+                let dy1 = dy0 + f32::from(db.size.height);
+                let overlap_x = (x + w).min(dx1) - x.max(dx0);
+                let overlap_y = (y + h).min(dy1) - y.max(dy0);
+                overlap_x >= 80.0 && overlap_y >= 60.0
+            });
+            if visible {
+                candidate
+            } else {
+                centered
+            }
         }
     } else {
         centered
@@ -162,8 +189,8 @@ fn main() {
             Ok(Some(guard)) => Some(guard),
             Ok(None) => return, // Forwarded CLI paths to active window; exit cleanly.
             Err(e) => {
-                tracing::warn!(error = %e, "single-instance IPC unavailable; running standalone");
-                persist_enabled = true;
+                tracing::warn!(error = %e, "single-instance IPC unavailable; disabling config persistence to avoid concurrent clobber");
+                persist_enabled = false;
                 None
             }
         }

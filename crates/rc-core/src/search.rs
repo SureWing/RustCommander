@@ -57,10 +57,8 @@ pub enum SearchEvent {
 pub struct BuiltinSearchEngine;
 
 fn wildcard_to_regex(pattern: &str, case_sensitive: bool) -> Result<Regex, regex::Error> {
-    let mut rx = String::with_capacity(pattern.len() + 8);
-    if !case_sensitive {
-        rx.push_str("(?i)");
-    }
+    let mut rx = String::with_capacity(pattern.len() + 12);
+    rx.push_str(if case_sensitive { "(?s)" } else { "(?si)" });
     rx.push('^');
     for ch in pattern.chars() {
         match ch {
@@ -149,6 +147,7 @@ impl BuiltinSearchEngine {
 
                 Box::new(move |result| {
                     if cancel.load(Ordering::Relaxed)
+                        || tx.is_disconnected()
                         || matched.load(Ordering::Relaxed) >= max_results
                     {
                         return ignore::WalkState::Quit;
@@ -201,10 +200,12 @@ impl BuiltinSearchEngine {
                 })
             });
 
-            let _ = tx.send(SearchEvent::Done {
-                scanned: scanned.load(Ordering::Relaxed),
-                matched: matched.load(Ordering::Relaxed).min(max_results),
-            });
+            if !cancel.load(Ordering::Relaxed) && !tx.is_disconnected() {
+                let _ = tx.send(SearchEvent::Done {
+                    scanned: scanned.load(Ordering::Relaxed),
+                    matched: matched.load(Ordering::Relaxed).min(max_results),
+                });
+            }
         });
         rx
     }
@@ -227,20 +228,25 @@ fn find_content_line(
     case_sensitive: bool,
     cancel: &AtomicBool,
 ) -> Option<(usize, String)> {
-    let meta = std::fs::metadata(path).ok()?;
-    if meta.len() > MAX_CONTENT_SEARCH_BYTES {
+    let norm = rc_vfs::normalize_long_path(path);
+    let file = File::open(&norm).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_CONTENT_SEARCH_BYTES {
         return None;
     }
-    let mut file = File::open(path).ok()?;
-    // Quick binary sniff on the first 8 KiB so binary blobs are skipped cleanly.
     let mut sniff = [0u8; 8192];
-    let n = file.read(&mut sniff).ok()?;
+    let mut limited = file.take(MAX_CONTENT_SEARCH_BYTES + 1);
+    let n = limited.read(&mut sniff).ok()?;
+    // Quick binary sniff on the first 8 KiB so binary blobs are skipped cleanly.
     if sniff[..n].contains(&0) {
         return None;
     }
-    let mut buf = Vec::with_capacity(meta.len() as usize);
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
     buf.extend_from_slice(&sniff[..n]);
-    file.read_to_end(&mut buf).ok()?;
+    limited.read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > MAX_CONTENT_SEARCH_BYTES {
+        return None;
+    }
     for (idx, raw_line) in buf.split(|&b| b == b'\n').enumerate() {
         if idx & 0xFF == 0 && cancel.load(Ordering::Relaxed) {
             return None;
@@ -322,11 +328,25 @@ pub fn rank_and_dedup_quick_jump_hits(
     query: &str,
     max_results: usize,
 ) -> Vec<QuickJumpHit> {
+    let dedup_key = |p: &Path| -> PathBuf {
+        #[cfg(windows)]
+        {
+            PathBuf::from(p.to_string_lossy().replace('/', "\\").to_ascii_lowercase())
+        }
+        #[cfg(not(windows))]
+        {
+            p.to_path_buf()
+        }
+    };
+    let dir_key = current_dir.map(dedup_key);
     let mut map: HashMap<PathBuf, QuickJumpHit> = HashMap::with_capacity(hits.len());
     for mut hit in hits {
-        let in_tree = current_dir.is_some_and(|dir| hit.path.starts_with(dir) && hit.path != dir);
+        let hkey = dedup_key(&hit.path);
+        let in_tree = dir_key
+            .as_ref()
+            .is_some_and(|dir| hkey.starts_with(dir) && hkey != *dir);
         hit.in_current_tree |= in_tree;
-        map.entry(hit.path.clone())
+        map.entry(hkey)
             .and_modify(|existing| {
                 existing.in_current_tree |= hit.in_current_tree;
                 existing.is_dir |= hit.is_dir;

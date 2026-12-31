@@ -136,23 +136,50 @@ fn scan_sources(sources: &[PathBuf]) -> (usize, u64) {
     let mut files = 0usize;
     let mut bytes = 0u64;
     for src in sources {
-        if src.is_dir() {
+        let Ok(meta) = fs::symlink_metadata(src) else {
+            continue;
+        };
+        if rc_vfs::is_symlink_or_junction(&meta) {
+            continue;
+        }
+        if meta.file_type().is_dir() {
             for entry in WalkDir::new(src).follow_links(false).into_iter().flatten() {
                 if entry.file_type().is_file() {
                     files += 1;
-                    if let Ok(meta) = entry.metadata() {
-                        bytes = bytes.saturating_add(meta.len());
+                    if let Ok(m) = entry.metadata() {
+                        bytes = bytes.saturating_add(m.len());
                     }
                 }
             }
-        } else if src.is_file() {
+        } else if meta.file_type().is_file() {
             files += 1;
-            if let Ok(meta) = fs::metadata(src) {
-                bytes = bytes.saturating_add(meta.len());
-            }
+            bytes = bytes.saturating_add(meta.len());
         }
     }
     (files, bytes)
+}
+
+const MAX_ZIP_FILE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+const MAX_ZIP_TOTAL_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
+fn disambiguate_zip_entry(name: &str, used: &mut std::collections::HashSet<String>) -> String {
+    if used.insert(name.to_string()) {
+        return name.to_string();
+    }
+    let (stem, ext) = rc_vfs::split_name_ext(name, false);
+    for i in 1..=10_000 {
+        let candidate = if ext.is_empty() {
+            format!("{stem} ({i})")
+        } else {
+            format!("{stem} ({i}).{ext}")
+        };
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
+    let fallback = format!("{name}_{}", uuid::Uuid::new_v4().simple());
+    used.insert(fallback.clone());
+    fallback
 }
 
 fn copy_stream_with_progress<R: Read, W: Write, F>(
@@ -237,15 +264,16 @@ where
             .compression_method(CompressionMethod::Deflated)
             .large_file(true);
 
+        let mut used_names = std::collections::HashSet::new();
         for src in sources {
             if cancel.load(Ordering::Relaxed) {
                 return Err(ArchiveError::Cancelled);
             }
-            let Ok(src_meta) = fs::symlink_metadata(src) else {
+            let Ok(src_meta) = fs::symlink_metadata(rc_vfs::normalize_long_path(src)) else {
                 continue;
             };
-            // Never follow top-level symlinks into unrelated trees.
-            if src_meta.file_type().is_symlink() {
+            // Never follow top-level symlinks or Windows junctions into unrelated trees.
+            if rc_vfs::is_symlink_or_junction(&src_meta) {
                 continue;
             }
             if src_meta.file_type().is_dir() {
@@ -284,14 +312,17 @@ where
                         } else {
                             format!("{rel_str}/")
                         };
-                        writer.add_directory(dir_name, options)?;
+                        if used_names.insert(dir_name.clone()) {
+                            writer.add_directory(dir_name, options)?;
+                        }
                     } else if entry.file_type().is_file() {
                         let cur_name = path
                             .file_name()
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or_default();
-                        writer.start_file(rel_str, options)?;
-                        let mut src_file = File::open(path)?;
+                        let entry_name = disambiguate_zip_entry(&rel_str, &mut used_names);
+                        writer.start_file(entry_name, options)?;
+                        let mut src_file = File::open(rc_vfs::normalize_long_path(path))?;
                         copy_stream_with_progress(
                             &mut src_file,
                             &mut writer,
@@ -314,13 +345,20 @@ where
                         files_done += 1;
                     }
                 }
-            } else if src.is_file() {
+            } else if src_meta.file_type().is_file() {
+                if let Ok(p_canon) = fs::canonicalize(src) {
+                    if tmp_canon.as_ref() == Some(&p_canon) || out_canon.as_ref() == Some(&p_canon)
+                    {
+                        continue;
+                    }
+                }
                 let name = src
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "file".to_string());
-                writer.start_file(name.clone(), options)?;
-                let mut src_file = File::open(src)?;
+                let entry_name = disambiguate_zip_entry(&name, &mut used_names);
+                writer.start_file(entry_name, options)?;
+                let mut src_file = File::open(rc_vfs::normalize_long_path(src))?;
                 copy_stream_with_progress(
                     &mut src_file,
                     &mut writer,
@@ -354,7 +392,11 @@ where
 
     // Atomically move finished archive into place without ever wiping an existing archive on failure.
     if let Err(first_err) = fs::rename(&tmp_zip, out_zip) {
-        if out_zip.exists() {
+        if let Ok(ometa) = fs::symlink_metadata(out_zip) {
+            if ometa.file_type().is_dir() && !ometa.file_type().is_symlink() {
+                let _ = fs::remove_file(&tmp_zip);
+                return Err(ArchiveError::Io(first_err));
+            }
             let bak = parent_dir.join(format!(".rc_zip_bak_{}", uuid::Uuid::new_v4().simple()));
             if fs::rename(out_zip, &bak).is_err() {
                 let _ = fs::remove_file(&tmp_zip);
@@ -364,6 +406,14 @@ where
                 let _ = fs::rename(&bak, out_zip);
                 let _ = fs::remove_file(&tmp_zip);
                 return Err(ArchiveError::Io(err));
+            }
+            #[cfg(windows)]
+            if let Ok(bm) = fs::symlink_metadata(&bak) {
+                let mut p = bm.permissions();
+                if p.readonly() {
+                    p.set_readonly(false);
+                    let _ = fs::set_permissions(&bak, p);
+                }
             }
             let _ = fs::remove_file(&bak);
         } else {
@@ -378,7 +428,7 @@ where
         current_file: String::new(),
         bytes_done: bytes_total.max(bytes_done),
         bytes_total: bytes_total.max(bytes_done),
-        files_done: files_total,
+        files_done,
         files_total,
         indeterminate: false,
     });
@@ -496,11 +546,26 @@ where
             return Err(ArchiveError::Cancelled);
         }
         let mut entry = archive.by_index(i)?;
-        // `enclosed_name` guards against Zip-Slip path traversal (`..` / absolute paths).
+        // `enclosed_name` guards against lexical Zip-Slip (`..` / absolute paths).
         let Some(rel_path) = entry.enclosed_name() else {
             continue;
         };
-        let out_path = dst_dir.join(rel_path);
+        // Reject paths traversing pre-existing symlinks inside `dst_dir`.
+        let mut check_path = dst_dir.to_path_buf();
+        let mut symlink_blocked = false;
+        for comp in rel_path.components() {
+            check_path.push(comp);
+            if let Ok(m) = fs::symlink_metadata(rc_vfs::normalize_long_path(&check_path)) {
+                if rc_vfs::is_symlink_or_junction(&m) {
+                    symlink_blocked = true;
+                    break;
+                }
+            }
+        }
+        if symlink_blocked {
+            continue;
+        }
+        let out_path = rc_vfs::normalize_long_path(&dst_dir.join(&rel_path));
         if entry.is_dir() {
             fs::create_dir_all(&out_path)?;
         } else {
@@ -511,9 +576,13 @@ where
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent)?;
             }
+            let remaining_budget = MAX_ZIP_TOTAL_BYTES.saturating_sub(bytes_done);
+            let max_entry = remaining_budget.min(MAX_ZIP_FILE_BYTES);
+            let start_bytes = bytes_done;
             let mut out_file = File::create(&out_path)?;
+            let mut limited = entry.by_ref().take(max_entry.saturating_add(1));
             copy_stream_with_progress(
-                &mut entry,
+                &mut limited,
                 &mut out_file,
                 cancel,
                 &mut bytes_done,
@@ -531,6 +600,23 @@ where
                     });
                 },
             )?;
+            if bytes_done.saturating_sub(start_bytes) > max_entry {
+                drop(out_file);
+                let _ = fs::remove_file(&out_path);
+                return Err(ArchiveError::CommandFailed(
+                    "Archive exceeds safe extraction size limit".into(),
+                ));
+            }
+            drop(out_file);
+            #[cfg(unix)]
+            if let Some(mode) = entry.unix_mode() {
+                use std::os::unix::fs::PermissionsExt;
+                // Strip setuid/setgid/sticky bits for safety while preserving executable/read/write bits.
+                let safe_mode = mode & 0o0777;
+                if safe_mode != 0 {
+                    let _ = fs::set_permissions(&out_path, fs::Permissions::from_mode(safe_mode));
+                }
+            }
             files_done += 1;
             on_progress(ArchiveProgress {
                 is_compress: false,
@@ -558,22 +644,55 @@ where
 }
 
 fn wait_child_cancellable(
-    mut child: std::process::Child,
+    child: std::process::Child,
     cancel: &AtomicBool,
     label: &str,
 ) -> Result<(), ArchiveError> {
+    struct ChildGuard(Option<std::process::Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+    let mut guard = ChildGuard(Some(child));
+    let stderr_handle = guard.0.as_mut().and_then(|c| c.stderr.take());
+    let stderr_reader = stderr_handle.map(|mut err| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = err.by_ref().take(2048).read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).trim().to_string()
+        })
+    });
     loop {
         if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
+            if let Some(mut c) = guard.0.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
             return Err(ArchiveError::Cancelled);
         }
-        match child.try_wait()? {
-            Some(status) if status.success() => return Ok(()),
+        let status_opt = match guard.0.as_mut() {
+            Some(c) => c.try_wait()?,
+            None => return Err(ArchiveError::Cancelled),
+        };
+        match status_opt {
+            Some(status) if status.success() => {
+                let _ = guard.0.take();
+                return Ok(());
+            }
             Some(status) => {
-                return Err(ArchiveError::CommandFailed(format!(
-                    "{label} exited with {status}"
-                )));
+                let _ = guard.0.take();
+                let detail = stderr_reader
+                    .and_then(|h| h.join().ok())
+                    .filter(|s| !s.is_empty());
+                let msg = match detail {
+                    Some(d) => format!("{label} exited with {status}: {d}"),
+                    None => format!("{label} exited with {status}"),
+                };
+                return Err(ArchiveError::CommandFailed(msg));
             }
             None => thread::sleep(Duration::from_millis(80)),
         }
@@ -585,16 +704,21 @@ fn extract_with_tar(
     dst_dir: &Path,
     cancel: &AtomicBool,
 ) -> Result<(), ArchiveError> {
-    let child = Command::new("tar")
-        .arg("-xf")
+    let mut cmd = Command::new("tar");
+    cmd.arg("-xf")
         .arg(archive_path)
         .arg("-C")
         .arg(dst_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| ArchiveError::ToolNotFound)?;
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let child = cmd.spawn().map_err(|_| ArchiveError::ToolNotFound)?;
     wait_child_cancellable(child, cancel, "tar")
 }
 
@@ -615,17 +739,22 @@ fn extract_with_7z(
     };
     for bin in candidates {
         let out_arg = format!("-o{}", dst_dir.to_string_lossy());
-        match Command::new(bin)
-            .arg("x")
+        let mut cmd = Command::new(bin);
+        cmd.arg("x")
             .arg(&out_arg)
             .arg("-y")
             .arg("--")
             .arg(archive_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
         {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        match cmd.spawn() {
             Ok(child) => return wait_child_cancellable(child, cancel, bin),
             Err(_) => continue,
         }

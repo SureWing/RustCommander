@@ -76,7 +76,9 @@ mod windows_impl {
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
     };
-    use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+    use windows_sys::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+    };
     use windows_sys::Win32::UI::Shell::{
         SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON, SHGFI_USEFILEATTRIBUTES,
     };
@@ -84,9 +86,22 @@ mod windows_impl {
 
     use super::{is_per_file_icon_ext, NativeIconData};
 
+    struct ComInitGuard(bool);
+    impl Drop for ComInitGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe {
+                    CoUninitialize();
+                }
+            }
+        }
+    }
+
     thread_local! {
-        static COM_INIT: () = unsafe {
-            let _ = CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32);
+        static COM_INIT: ComInitGuard = unsafe {
+            let hr = CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32);
+            // S_OK (0) or S_FALSE (1) require matching CoUninitialize on thread exit.
+            ComInitGuard(hr == 0 || hr == 1)
         };
     }
 

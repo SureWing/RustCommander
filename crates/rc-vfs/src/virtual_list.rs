@@ -30,6 +30,104 @@ impl VirtualListFs {
             guard.remove(id);
         }
     }
+
+    pub fn retain_ids(&self, active_ids: &std::collections::HashSet<String>) {
+        if let Ok(mut guard) = self.lists.write() {
+            guard.retain(|id, _| active_ids.contains(id));
+        }
+    }
+
+    pub fn rename_in_memory(&self, from: &Path, to: &Path) {
+        let new_name = to
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if let Ok(mut guard) = self.lists.write() {
+            for entries in guard.values_mut() {
+                for entry in entries.iter_mut() {
+                    if path_eq_platform(&entry.path, from) {
+                        entry.path = to.to_path_buf();
+                        let (stem, ext) = crate::split_name_ext(&new_name, entry.is_dir());
+                        entry.name = new_name.clone();
+                        entry.stem = stem;
+                        entry.extension = ext;
+                    } else if let Ok(rel) = strip_prefix_platform(&entry.path, from) {
+                        entry.path = to.join(rel);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn remove_in_memory(&self, paths: &[std::path::PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.lists.write() {
+            for entries in guard.values_mut() {
+                entries.retain(|e| {
+                    !paths.iter().any(|p| {
+                        path_eq_platform(&e.path, p) || path_starts_with_platform(&e.path, p)
+                    })
+                });
+            }
+        }
+    }
+}
+
+fn path_eq_platform(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+fn path_starts_with_platform(path: &Path, prefix: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let p = path
+            .to_string_lossy()
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        let pre = prefix
+            .to_string_lossy()
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        let pre_trimmed = pre.trim_end_matches('\\');
+        p == pre_trimmed || p.starts_with(&format!("{pre_trimmed}\\"))
+    }
+    #[cfg(not(windows))]
+    {
+        path.starts_with(prefix)
+    }
+}
+
+fn strip_prefix_platform(path: &Path, prefix: &Path) -> Result<std::path::PathBuf, ()> {
+    #[cfg(windows)]
+    {
+        let p = path.to_string_lossy().replace('/', "\\");
+        let pre = prefix.to_string_lossy().replace('/', "\\");
+        let pre_trimmed = pre.trim_end_matches('\\');
+        if p.len() > pre_trimmed.len()
+            && p.as_bytes()[pre_trimmed.len()] == b'\\'
+            && p[..pre_trimmed.len()].eq_ignore_ascii_case(pre_trimmed)
+        {
+            Ok(std::path::PathBuf::from(&p[pre_trimmed.len() + 1..]))
+        } else {
+            Err(())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        path.strip_prefix(prefix)
+            .map(Path::to_path_buf)
+            .map_err(|_| ())
+    }
 }
 
 impl FileSystem for VirtualListFs {
@@ -65,43 +163,19 @@ impl FileSystem for VirtualListFs {
 
     async fn rename(&self, from: &Path, to: &Path) -> Result<(), VfsError> {
         crate::LocalFs::new().rename(from, to).await?;
-        let new_name = to
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        if let Ok(mut guard) = self.lists.write() {
-            for entries in guard.values_mut() {
-                for entry in entries.iter_mut() {
-                    if entry.path == from {
-                        entry.path = to.to_path_buf();
-                        let (stem, ext) = crate::split_name_ext(&new_name, entry.is_dir());
-                        entry.name = new_name.clone();
-                        entry.stem = stem;
-                        entry.extension = ext;
-                    }
-                }
-            }
-        }
+        self.rename_in_memory(from, to);
         Ok(())
     }
 
     async fn remove_file(&self, path: &Path) -> Result<(), VfsError> {
         crate::LocalFs::new().remove_file(path).await?;
-        if let Ok(mut guard) = self.lists.write() {
-            for entries in guard.values_mut() {
-                entries.retain(|e| e.path != path);
-            }
-        }
+        self.remove_in_memory(&[path.to_path_buf()]);
         Ok(())
     }
 
     async fn remove_dir_all(&self, path: &Path) -> Result<(), VfsError> {
         crate::LocalFs::new().remove_dir_all(path).await?;
-        if let Ok(mut guard) = self.lists.write() {
-            for entries in guard.values_mut() {
-                entries.retain(|e| e.path != path && !e.path.starts_with(path));
-            }
-        }
+        self.remove_in_memory(&[path.to_path_buf()]);
         Ok(())
     }
 }

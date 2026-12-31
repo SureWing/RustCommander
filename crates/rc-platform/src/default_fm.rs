@@ -213,7 +213,8 @@ mod windows_impl {
 
     pub fn set_default(exe_path: &Path) -> Result<(), PlatformError> {
         let exe = strip_long_prefix(&exe_path.to_string_lossy());
-        let cmd = format!("\"{exe}\" \"%1\"");
+        // `%1\.` avoids `\"` escaping when Explorer passes a drive root like `C:\`.
+        let cmd = format!("\"{exe}\" \"%1\\.\"");
         for root in [DIR_SHELL, DRIVE_SHELL] {
             set_default_value(root, WIN_VERB_NAME)?;
             set_default_value(&format!(r"{root}\{WIN_VERB_NAME}"), "Open in RustCommander")?;

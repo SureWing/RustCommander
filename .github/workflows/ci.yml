@@ -135,6 +135,7 @@ jobs:
               && hdiutil attach -readwrite -noverify -noautoopen RustCommander-rw.dmg -mountpoint /Volumes/RustCommander \
               && ditto dmg_stage/RustCommander.app /Volumes/RustCommander/RustCommander.app \
               && cp dmg_stage/.VolumeIcon.icns /Volumes/RustCommander/.VolumeIcon.icns \
+              && (which SetFile >/dev/null 2>&1 && SetFile -a C /Volumes/RustCommander || true) \
               && ln -s /Applications /Volumes/RustCommander/Applications \
               && sync \
               && hdiutil detach /Volumes/RustCommander -force \

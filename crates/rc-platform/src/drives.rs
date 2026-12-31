@@ -141,30 +141,66 @@ fn list_drives_linux() -> Vec<DriveInfo> {
     if let Ok(mounts) = std::fs::read_to_string("/proc/mounts") {
         for line in mounts.lines() {
             let mut cols = line.split_whitespace();
-            let (_dev, mnt) = match (cols.next(), cols.next()) {
-                (Some(d), Some(m)) => (d, m),
+            let (_dev, raw_mnt, fstype) = match (cols.next(), cols.next(), cols.next()) {
+                (Some(d), Some(m), Some(t)) => (d, m, t),
                 _ => continue,
             };
+            let mnt = unescape_proc_mount(raw_mnt);
             if (mnt.starts_with("/media/")
                 || mnt.starts_with("/mnt/")
                 || mnt.starts_with("/run/media/"))
-                && !out.iter().any(|d| d.path == std::path::Path::new(mnt))
+                && !out.iter().any(|d| d.path == std::path::Path::new(&mnt))
             {
-                let p = PathBuf::from(mnt);
+                let p = PathBuf::from(&mnt);
                 let label = p
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| mnt.to_string());
-                let (free_bytes, total_bytes) = unix_disk_space(&p);
+                    .unwrap_or_else(|| mnt.clone());
+                let is_network = matches!(
+                    fstype,
+                    "nfs" | "nfs4" | "cifs" | "smbfs" | "sshfs" | "afpfs" | "webdav"
+                );
+                // Avoid blocking on unreachable network mounts.
+                let (free_bytes, total_bytes) = if is_network {
+                    (None, None)
+                } else {
+                    unix_disk_space(&p)
+                };
                 out.push(DriveInfo {
                     label,
                     path: p,
-                    kind: DriveKind::Removable,
+                    kind: if is_network {
+                        DriveKind::Network
+                    } else {
+                        DriveKind::Removable
+                    },
                     free_bytes,
                     total_bytes,
                 });
             }
         }
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn unescape_proc_mount(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            if let Ok(oct) = std::str::from_utf8(&bytes[i + 1..i + 4]) {
+                if let Ok(val) = u8::from_str_radix(oct, 8) {
+                    out.push(val as char);
+                    i += 4;
+                    continue;
+                }
+            }
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
 }

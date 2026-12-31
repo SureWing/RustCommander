@@ -80,8 +80,10 @@ impl SingleInstanceGuard {
         let (tx, rx) = mpsc::channel();
         let socket_key = key.to_string();
         let handle = thread::spawn(move || {
+            use std::io::Read;
+            const MAX_IPC_LINE_BYTES: u64 = 128 * 1024;
             for conn in listener.incoming().flatten() {
-                let mut reader = BufReader::new(conn);
+                let mut reader = BufReader::new(conn).take(MAX_IPC_LINE_BYTES);
                 let mut line = String::new();
                 if reader.read_line(&mut line).is_ok() {
                     if let Some(parsed) = parse_json_line(&line) {

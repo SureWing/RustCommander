@@ -180,7 +180,9 @@ pub fn format_entry_attributes(entry: &FileEntry) -> String {
     }
 
     let mut s = String::with_capacity(6);
-    if entry.is_dir() {
+    if entry.is_dir() && entry.flags.contains(FileFlags::SYMLINK) {
+        s.push_str("DL");
+    } else if entry.is_dir() {
         s.push('D');
     } else if entry.flags.contains(FileFlags::SYMLINK) {
         s.push('L');

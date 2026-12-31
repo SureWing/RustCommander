@@ -148,17 +148,22 @@ impl PaneState {
         &self.tabs.active_tab().current_path
     }
 
-    pub fn set_entries(&mut self, mut entries: Vec<FileEntry>) {
+    pub fn set_entries(&mut self, entries: Vec<FileEntry>) {
+        self.set_entries_with_locale(entries, Locale::ZhCn);
+    }
+
+    pub fn set_entries_with_locale(&mut self, mut entries: Vec<FileEntry>, locale: Locale) {
         let current_name = self.cursor_entry().map(|e| e.name.clone());
-        sort_entries_with_sizes(
-            &mut entries,
-            &self.sort_spec,
-            &self.folder_sizes,
-            Locale::ZhCn,
-        );
+        sort_entries_with_sizes(&mut entries, &self.sort_spec, &self.folder_sizes, locale);
         self.entries = entries;
-        self.selected_paths
-            .retain(|p| self.entries.iter().any(|e| &e.path == p));
+        if self.selected_paths.len() > 8 {
+            let valid: HashSet<&Path> = self.entries.iter().map(|e| e.path.as_path()).collect();
+            self.selected_paths.retain(|p| valid.contains(p.as_path()));
+        } else {
+            self.selected_paths
+                .retain(|p| self.entries.iter().any(|e| &e.path == p));
+        }
+        self.selection_anchor = None;
         self.rebuild_visible_indices();
 
         let restore_name = self.pending_cursor_name.take().or(current_name);
@@ -207,6 +212,7 @@ impl PaneState {
             &self.folder_sizes,
             locale,
         );
+        self.selection_anchor = None;
         self.rebuild_visible_indices();
         if let Some(name) = current_name {
             if let Some(pos) = self
@@ -442,7 +448,12 @@ pub fn collapse_breadcrumb_segments(
     if max_visible == 0 || segs.len() <= max_visible {
         return (None, segs.to_vec());
     }
-    let tail_count = max_visible.saturating_sub(1).max(1);
+    if max_visible == 1 {
+        let last = segs.last().unwrap().clone();
+        let jump = segs.get(segs.len() - 2).map(|s| s.1.clone());
+        return (jump, vec![last]);
+    }
+    let tail_count = max_visible.saturating_sub(1);
     let tail_start = segs.len().saturating_sub(tail_count);
     if tail_start <= 1 {
         return (None, segs.to_vec());

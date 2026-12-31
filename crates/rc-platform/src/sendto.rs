@@ -171,7 +171,20 @@ pub fn create_desktop_shortcuts(paths: &[PathBuf]) -> Result<(), PlatformError> 
         if paths.is_empty() {
             return Ok(());
         }
-        let esc = |s: &str| s.replace('\'', "''");
+        // Escape ASCII and Unicode single-quote delimiters PowerShell accepts, and strip `\\?\`.
+        let esc = |s: &str| {
+            let clean = s
+                .strip_prefix(r"\\?\UNC\")
+                .map(|r| format!(r"\\{r}"))
+                .or_else(|| s.strip_prefix(r"\\?\").map(str::to_string))
+                .unwrap_or_else(|| s.to_string());
+            clean
+                .replace('\'', "''")
+                .replace('\u{2018}', "\u{2018}\u{2018}")
+                .replace('\u{2019}', "\u{2019}\u{2019}")
+                .replace('\u{201A}', "\u{201A}\u{201A}")
+                .replace('\u{201B}', "\u{201B}\u{201B}")
+        };
         let mut script = String::from(
             "$ws = New-Object -ComObject WScript.Shell; \
              $desk = [Environment]::GetFolderPath('Desktop'); ",
@@ -182,12 +195,15 @@ pub fn create_desktop_shortcuts(paths: &[PathBuf]) -> Result<(), PlatformError> 
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "Shortcut".into());
-            let lnk_name = format!("{base} - 快捷方式.lnk");
+            let lnk_name = format!("{base} - Shortcut.lnk");
             script.push_str(&format!(
-                "$s = $ws.CreateShortcut((Join-Path $desk '{}')); \
+                "$dst = Join-Path $desk '{}'; $i = 2; \
+                 while (Test-Path -LiteralPath $dst) {{ $dst = Join-Path $desk ('{} (' + $i + ').lnk'); $i++ }}; \
+                 $s = $ws.CreateShortcut($dst); \
                  $s.TargetPath = '{}'; \
                  $s.Save(); ",
                 esc(&lnk_name),
+                esc(&format!("{base} - Shortcut")),
                 esc(&p_str)
             ));
         }
