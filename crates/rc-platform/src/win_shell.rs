@@ -666,8 +666,8 @@ mod windows_impl {
 
         unsafe {
             let ole_hr = OleInitialize(None);
-            let need_uninit = ole_hr == S_OK || ole_hr == S_FALSE;
-            if ole_hr.is_err() && !need_uninit {
+            // In `windows` 0.61, `OleInitialize` returns `Ok(())` for both `S_OK` and `S_FALSE`.
+            if ole_hr.is_err() {
                 return ExternalDragResult::NotStarted;
             }
             struct OleGuard(bool);
@@ -680,7 +680,7 @@ mod windows_impl {
                     }
                 }
             }
-            let _ole_guard = OleGuard(need_uninit);
+            let _ole_guard = OleGuard(true);
 
             let mut owned_pidls: Vec<*mut ITEMIDLIST> = Vec::with_capacity(paths.len());
             let mut const_pidls: Vec<*const ITEMIDLIST> = Vec::with_capacity(paths.len());

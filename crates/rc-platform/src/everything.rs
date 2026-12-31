@@ -481,7 +481,7 @@ mod win_ipc {
             }
             let mut q1 = encode_query1_bytes(
                 reply_hwnd_u32,
-                REPLY_TAG_V1,
+                REPLY_TAG_V1 as u32,
                 search_flags,
                 max_results,
                 &expr,
