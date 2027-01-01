@@ -174,16 +174,29 @@ jobs:
           codesign --verify --verbose=2 "$APP_DIR"
           cp README.md LICENSE-MIT LICENSE-APACHE dist/RustCommander/
           ditto -c -k --keepParent dist/RustCommander RustCommander-macos-universal-portable.zip
-          ICED_DIR="dist/RustCommander-iced"
-          mkdir -p "$ICED_DIR/config"
+          ICED_APP_DIR="dist/RustCommander-iced/RustCommander-iced.app"
+          mkdir -p "$ICED_APP_DIR/Contents/MacOS" "$ICED_APP_DIR/Contents/Resources" dist/RustCommander-iced/config
           lipo -create \
             target/aarch64-apple-darwin/release/rust-commander-iced \
             target/x86_64-apple-darwin/release/rust-commander-iced \
-            -output "$ICED_DIR/rust-commander-iced"
-          chmod +x "$ICED_DIR/rust-commander-iced"
-          lipo -info "$ICED_DIR/rust-commander-iced"
-          cp README.md LICENSE-MIT LICENSE-APACHE "$ICED_DIR/"
-          ditto -c -k --keepParent "$ICED_DIR" RustCommander-iced-macos-universal-portable.zip
+            -output "$ICED_APP_DIR/Contents/MacOS/rust-commander-iced"
+          chmod +x "$ICED_APP_DIR/Contents/MacOS/rust-commander-iced"
+          python3 -c "
+          import plistlib
+          p = plistlib.load(open('crates/rc-app/resources/macos/Info.plist', 'rb'))
+          p['CFBundleExecutable'] = 'rust-commander-iced'
+          p['CFBundleIdentifier'] = 'com.rustcommander.iced'
+          p['CFBundleName'] = 'RustCommander-iced'
+          p['CFBundleDisplayName'] = 'RustCommander (iced)'
+          plistlib.dump(p, open('$ICED_APP_DIR/Contents/Info.plist', 'wb'))
+          "
+          cp "$APP_DIR/Contents/Resources/AppIcon.icns" "$ICED_APP_DIR/Contents/Resources/AppIcon.icns"
+          codesign --force --deep --sign - "$ICED_APP_DIR"
+          lipo -info "$ICED_APP_DIR/Contents/MacOS/rust-commander-iced"
+          otool -l "$ICED_APP_DIR/Contents/MacOS/rust-commander-iced" | grep -A4 LC_BUILD_VERSION || true
+          codesign --verify --verbose=2 "$ICED_APP_DIR"
+          cp README.md LICENSE-MIT LICENSE-APACHE dist/RustCommander-iced/
+          ditto -c -k --keepParent dist/RustCommander-iced RustCommander-iced-macos-universal-portable.zip
           mkdir -p dmg_stage
           ditto "$APP_DIR" dmg_stage/RustCommander.app
           cp "$APP_DIR/Contents/Resources/AppIcon.icns" dmg_stage/.VolumeIcon.icns
@@ -227,6 +240,49 @@ jobs:
             echo "hdiutil create failed (attempt $attempt/5), retrying in 10s..."
             sleep 10
           done
+          # Build iced DMG
+          rm -rf dmg_stage_iced
+          mkdir -p dmg_stage_iced
+          ditto "$ICED_APP_DIR" dmg_stage_iced/RustCommander-iced.app
+          cp "$ICED_APP_DIR/Contents/Resources/AppIcon.icns" dmg_stage_iced/.VolumeIcon.icns
+          (which SetFile >/dev/null 2>&1 && SetFile -a C dmg_stage_iced) || true
+          ln -s /Applications dmg_stage_iced/Applications
+          codesign --verify --verbose=2 dmg_stage_iced/RustCommander-iced.app
+          ICED_STAGE_MB=$(du -sm dmg_stage_iced | awk '{print $1}')
+          ICED_DMG_MB=$((ICED_STAGE_MB + 40))
+          if [ "$ICED_DMG_MB" -lt 100 ]; then
+            ICED_DMG_MB=100
+          fi
+          echo "Sizing iced DMG to ${ICED_DMG_MB}m (stage=${ICED_STAGE_MB}m)"
+          for attempt in 1 2 3 4 5; do
+            hdiutil detach "/Volumes/RustCommander-iced" -force >/dev/null 2>&1 || true
+            rm -f RustCommander-iced-macos-universal.dmg RustCommander-iced-rw.dmg
+            if hdiutil create \
+              -size "${ICED_DMG_MB}m" \
+              -fs HFS+ \
+              -volname "RustCommander-iced" \
+              -ov \
+              RustCommander-iced-rw.dmg \
+              && hdiutil attach -readwrite -noverify -noautoopen RustCommander-iced-rw.dmg -mountpoint /Volumes/RustCommander-iced \
+              && ditto dmg_stage_iced/RustCommander-iced.app /Volumes/RustCommander-iced/RustCommander-iced.app \
+              && cp dmg_stage_iced/.VolumeIcon.icns /Volumes/RustCommander-iced/.VolumeIcon.icns \
+              && (which SetFile >/dev/null 2>&1 && SetFile -a C /Volumes/RustCommander-iced || true) \
+              && ln -s /Applications /Volumes/RustCommander-iced/Applications \
+              && sync \
+              && hdiutil detach /Volumes/RustCommander-iced -force \
+              && hdiutil convert RustCommander-iced-rw.dmg -format UDZO -o RustCommander-iced-macos-universal.dmg \
+              && rm -f RustCommander-iced-rw.dmg; then
+              break
+            fi
+            hdiutil detach "/Volumes/RustCommander-iced" -force >/dev/null 2>&1 || true
+            rm -f RustCommander-iced-rw.dmg RustCommander-iced-macos-universal.dmg
+            if [ "$attempt" -eq 5 ]; then
+              echo "iced hdiutil create failed after 5 attempts"
+              exit 1
+            fi
+            echo "iced hdiutil create failed (attempt $attempt/5), retrying in 10s..."
+            sleep 10
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: RustCommander-macos-universal
@@ -235,8 +291,10 @@ jobs:
             RustCommander-macos-universal.dmg
       - uses: actions/upload-artifact@v4
         with:
-          name: RustCommander-iced-macos-universal-portable
-          path: RustCommander-iced-macos-universal-portable.zip
+          name: RustCommander-iced-macos-universal
+          path: |
+            RustCommander-iced-macos-universal-portable.zip
+            RustCommander-iced-macos-universal.dmg
 
   release:
     needs: [test-core, build-windows, build-linux, build-macos]
