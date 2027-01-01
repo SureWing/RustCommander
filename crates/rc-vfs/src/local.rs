@@ -121,8 +121,8 @@ pub fn is_symlink_or_junction_at(path: &Path, meta: &Metadata) -> bool {
     }
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::MetadataExt;
-    use windows_sys::Win32::Foundation::{FindClose, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::Storage::FileSystem::{FindFirstFileW, WIN32_FIND_DATAW};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW};
 
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
     const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
