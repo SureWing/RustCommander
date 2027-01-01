@@ -193,6 +193,24 @@ pub enum RowKind {
 }
 
 /// File list row styling with zebra stripes, cut dimming, cursor ring, and active/inactive contrast.
+pub fn row_ex(
+    theme: &Theme,
+    kind: RowKind,
+    pane_active: bool,
+    alt: bool,
+    is_cut: bool,
+    drop_target_mode: Option<bool>,
+) -> container::Style {
+    let mut style = row(theme, kind, pane_active, alt, drop_target_mode);
+    if is_cut && drop_target_mode.is_none() {
+        if let Some(tc) = &mut style.text_color {
+            tc.a *= 0.55;
+        }
+    }
+    style
+}
+
+/// File list row styling with zebra stripes, cursor ring, and active/inactive contrast.
 pub fn row(
     theme: &Theme,
     kind: RowKind,

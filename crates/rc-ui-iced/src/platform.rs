@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use iced::{window, Task};
+use rc_core::PaneId;
 
 use crate::message::Message;
 use crate::state::{BackendEvent, UiAction};
@@ -45,9 +46,9 @@ pub fn show_native_context_menu(
 ) -> Task<Message> {
     native_window_handle().then(move |hwnd| {
         let Some(h) = hwnd else {
-            return Task::done(Message::Backend(BackendEvent::OpenFinished(Err(
-                "Native context menu unavailable on this platform".into(),
-            ))));
+            // Wayland / unsupported handle: silently skip native menu without alarming error toast.
+            tracing::debug!("native context menu unavailable for current window handle");
+            return Task::none();
         };
         let p = paths.clone();
         let bg = bg_dir.clone();
@@ -75,22 +76,27 @@ pub fn show_native_context_menu(
     })
 }
 
-pub fn show_native_properties(paths: Vec<PathBuf>) -> Task<Message> {
+pub fn show_native_properties(pane: PaneId, paths: Vec<PathBuf>) -> Task<Message> {
     let Some(first) = paths.into_iter().next() else {
         return Task::none();
     };
+    let fallback_path = first.clone();
     Task::perform(
         async move {
-            tokio::task::spawn_blocking(move || {
-                rc_platform::show_file_properties(&first)
-                    .map(|_| ())
-                    .map_err(|e| e.to_string())
-            })
-            .await
-            .map_err(|e| e.to_string())
-            .and_then(|r| r)
+            tokio::task::spawn_blocking(move || rc_platform::show_file_properties(&first))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r.map_err(|e| e.to_string()))
         },
-        |r| Message::Backend(BackendEvent::OpenFinished(r)),
+        move |res| match res {
+            Ok(true) => Message::Action(UiAction::Noop),
+            // `Ok(false)` means the OS has no native dialog here -> fall back to in-app modal.
+            Ok(false) => Message::Backend(BackendEvent::NativePropertiesFallback {
+                pane,
+                path: fallback_path.clone(),
+            }),
+            Err(err) => Message::Backend(BackendEvent::OpenFinished(Err(err))),
+        },
     )
 }
 

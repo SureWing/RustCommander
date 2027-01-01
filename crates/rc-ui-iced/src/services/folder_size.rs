@@ -1,7 +1,7 @@
 //! Cancellable folder size workers with <= 10 Hz progress reporting.
 
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -42,14 +42,19 @@ pub fn run_folder_size(
                     msg = rx.recv_async() => {
                         match msg {
                             Ok(stats) => {
-                                let _ = output
+                                if output
                                     .send(Message::Backend(BackendEvent::FolderSizeProgress {
                                         generation,
                                         stats,
                                         done: false,
                                         cancelled: false,
                                     }))
-                                    .await;
+                                    .await
+                                    .is_err()
+                                {
+                                    cancel.store(true, Ordering::SeqCst);
+                                    return;
+                                }
                             }
                             Err(_) => break,
                         }

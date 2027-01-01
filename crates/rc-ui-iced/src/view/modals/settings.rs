@@ -77,6 +77,13 @@ pub fn view<'a>(app: &App, draft: &SettingsDraft) -> Element<'a, Message> {
                     .size(12)
                     .padding([4, 8])
                     .on_input(|s| Message::Action(UiAction::SetSettingsUiFont(s))),
+                text(if locale == Locale::ZhCn {
+                    "(重启生效)"
+                } else {
+                    "(restart)"
+                })
+                .size(10)
+                .color(pal.text_muted),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
@@ -107,7 +114,7 @@ pub fn view<'a>(app: &App, draft: &SettingsDraft) -> Element<'a, Message> {
                 text(t(locale, TextKey::SettingsListFontSize))
                     .size(12)
                     .width(140),
-                slider(10.0..=20.0, cfg.list_font_size, |v| {
+                slider(10.0..=24.0, cfg.list_font_size, |v| {
                     Message::Action(UiAction::SetSettingsListFontSize(v))
                 })
                 .width(180),
@@ -119,7 +126,7 @@ pub fn view<'a>(app: &App, draft: &SettingsDraft) -> Element<'a, Message> {
                 text(t(locale, TextKey::SettingsRowHeight))
                     .size(12)
                     .width(140),
-                slider(18.0..=44.0, cfg.row_height, |v| {
+                slider(18.0..=48.0, cfg.row_height, |v| {
                     Message::Action(UiAction::SetSettingsRowHeight(v))
                 })
                 .width(180),
@@ -238,9 +245,24 @@ pub fn view<'a>(app: &App, draft: &SettingsDraft) -> Element<'a, Message> {
             checkbox(cfg.confirm_trash_delete)
                 .label(t(locale, TextKey::SettingsConfirmTrashDelete))
                 .on_toggle(|v| Message::Action(UiAction::SetSettingsConfirmTrashDelete(v))),
+            row![
+                text(t(locale, TextKey::SettingsTabFixedWidth))
+                    .size(12)
+                    .width(140),
+                slider(90.0..=320.0, cfg.tab_fixed_width, |v| {
+                    Message::Action(UiAction::SetSettingsTabFixedWidth(v))
+                })
+                .width(180),
+                text(format!("{:.0} px", cfg.tab_fixed_width)).size(12),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
             checkbox(cfg.tab_multi_row)
                 .label(t(locale, TextKey::SettingsTabMultiRow))
                 .on_toggle(|v| Message::Action(UiAction::SetSettingsTabMultiRow(v))),
+            checkbox(cfg.use_native_icons)
+                .label(t(locale, TextKey::SettingsUseNativeIcons))
+                .on_toggle(|v| Message::Action(UiAction::SetSettingsUseNativeIcons(v))),
         ]
         .spacing(8)
         .into(),
@@ -270,21 +292,22 @@ pub fn view<'a>(app: &App, draft: &SettingsDraft) -> Element<'a, Message> {
             rule::horizontal(1),
             row![
                 text(format!(
-                    "Default File Manager: {}",
+                    "{}: {}",
+                    t(locale, TextKey::SettingsDefaultFmTitle),
                     if app.state.default_fm_active {
-                        "Active"
+                        t(locale, TextKey::SettingsDefaultFmActive)
                     } else {
-                        "Inactive"
+                        t(locale, TextKey::SettingsDefaultFmInactive)
                     }
                 ))
                 .size(12)
                 .color(pal.text_secondary),
                 space::horizontal(),
-                button(text("Enable").size(12))
+                button(text(t(locale, TextKey::SettingsDefaultFmEnable)).size(12))
                     .padding([4, 10])
                     .style(theme::flat_button)
                     .on_press(Message::Action(UiAction::EnableDefaultFm)),
-                button(text("Restore").size(12))
+                button(text(t(locale, TextKey::SettingsDefaultFmRestore)).size(12))
                     .padding([4, 10])
                     .style(theme::flat_button)
                     .on_press(Message::Action(UiAction::RestoreDefaultFm)),
@@ -292,7 +315,12 @@ pub fn view<'a>(app: &App, draft: &SettingsDraft) -> Element<'a, Message> {
             .spacing(8)
             .align_y(Alignment::Center),
             text(format!(
-                "Renderer: {} ({})",
+                "{}: {} ({})",
+                if locale == Locale::ZhCn {
+                    "渲染器"
+                } else {
+                    "Renderer"
+                },
                 app.renderer_info.as_deref().unwrap_or("detecting..."),
                 if cfg!(debug_assertions) {
                     "debug"
@@ -324,11 +352,16 @@ pub fn view<'a>(app: &App, draft: &SettingsDraft) -> Element<'a, Message> {
                 .style(theme::flat_button)
                 .on_press(Message::Action(UiAction::ResetSettingsDefaults)),
             space::horizontal(),
+            button(text(t(locale, TextKey::Cancel)).size(12))
+                .padding([5, 12])
+                .style(theme::flat_button)
+                .on_press(Message::Action(UiAction::SettingsCancel)),
             button(text(t(locale, TextKey::SettingsSaveClose)).size(12))
                 .padding([5, 14])
                 .style(theme::primary_button)
-                .on_press(Message::Action(UiAction::CloseModal)),
+                .on_press(Message::Action(UiAction::SettingsSave)),
         ]
+        .spacing(8)
         .align_y(Alignment::Center),
     ]
     .spacing(12)

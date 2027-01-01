@@ -151,17 +151,30 @@ pub fn properties<'a>(
     column![
         text(t(locale, TextKey::CtxProperties)).size(16),
         rule::horizontal(1),
-        field("Name", entry.name.clone()),
-        field("Path", path.to_string_lossy().into_owned()),
-        field("Type", format_entry_type(entry, locale)),
-        field("Size", size_txt),
-        field("Attributes", format_entry_attributes(entry)),
+        field(t(locale, TextKey::ColName), entry.name.clone()),
         field(
-            "Modified",
+            t(locale, TextKey::PropsLocation),
+            path.to_string_lossy().into_owned(),
+        ),
+        field(
+            t(locale, TextKey::PropsType),
+            format_entry_type(entry, locale),
+        ),
+        field(t(locale, TextKey::PropsSize), size_txt),
+        field(
+            t(locale, TextKey::PropsAttributes),
+            format_entry_attributes(entry),
+        ),
+        field(
+            t(locale, TextKey::PropsModified),
             rc_platform::format_system_time_local(entry.modified),
         ),
         field(
-            "Created",
+            t(locale, TextKey::PropsAccessed),
+            rc_platform::format_system_time_local(entry.accessed),
+        ),
+        field(
+            t(locale, TextKey::PropsCreated),
             rc_platform::format_system_time_local(entry.created),
         ),
         rule::horizontal(1),
@@ -169,9 +182,10 @@ pub fn properties<'a>(
             button(text("System Properties").size(12))
                 .padding([5, 12])
                 .style(theme::flat_button)
-                .on_press(Message::Action(UiAction::OpenNativeProperties(vec![
-                    path.to_path_buf()
-                ]))),
+                .on_press(Message::Action(UiAction::OpenNativeProperties {
+                    pane: app.state.model.active,
+                    paths: vec![path.to_path_buf()],
+                })),
             space::horizontal(),
             button(text(t(locale, TextKey::AboutClose)).size(12))
                 .padding([5, 14])
@@ -194,15 +208,15 @@ pub fn folder_size<'a>(
     let pal = Palette::for_mode(app.state.config.theme);
 
     let status_txt = if calculating {
-        t(locale, TextKey::StatusMeasuringFolders)
+        t(locale, TextKey::FolderSizeCalculating)
     } else if cancelled {
-        t(locale, TextKey::StatusCancelled)
+        t(locale, TextKey::FolderSizeCancelled)
     } else {
         t(locale, TextKey::StatusDoneFiles)
     };
 
     column![
-        text(t(locale, TextKey::BtnFolderSize)).size(16),
+        text(t(locale, TextKey::FolderSizeTitle)).size(16),
         rule::horizontal(1),
         text(display_label.to_string()).size(13),
         container(
@@ -210,9 +224,15 @@ pub fn folder_size<'a>(
                 text(format!("{} ({} B)", format_size(stats.bytes), stats.bytes))
                     .size(18)
                     .color(pal.accent),
-                text(format!("Files: {} · Folders: {}", stats.files, stats.dirs))
-                    .size(12)
-                    .color(pal.text_secondary),
+                text(format!(
+                    "{}: {} · {}: {}",
+                    t(locale, TextKey::FolderSizeFilesCount),
+                    stats.files,
+                    t(locale, TextKey::FolderSizeDirsCount),
+                    stats.dirs
+                ))
+                .size(12)
+                .color(pal.text_secondary),
                 text(status_txt).size(11).color(pal.text_muted),
             ]
             .spacing(6),

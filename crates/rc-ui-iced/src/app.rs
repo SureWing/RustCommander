@@ -1,6 +1,6 @@
 //! iced application glue: boot / update / view / subscription / theme + Effect executor.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -48,8 +48,12 @@ pub struct App {
     pub current_modifiers: keyboard::Modifiers,
     pub last_cursor: crate::state::Point2,
     pub renderer_info: Option<String>,
+    pub list_font: Option<iced::Font>,
+    list_font_cache: HashMap<String, &'static str>,
     cancel_flags: HashMap<WorkerKey, Arc<AtomicBool>>,
     transfer_controls: HashMap<u64, TransferControl>,
+    in_flight_icons: HashSet<String>,
+    pending_file_drops: Vec<PathBuf>,
     watcher: Option<DirectoryWatcher>,
     watcher_rx: Option<Receiver<WatchEvent>>,
     incoming_rx: Option<std::sync::mpsc::Receiver<InstanceMessage>>,
@@ -58,21 +62,31 @@ pub struct App {
 impl App {
     fn boot(
         init: StateInit,
+        initial_size: Size,
         incoming_rx: Option<std::sync::mpsc::Receiver<InstanceMessage>>,
     ) -> (Self, Task<Message>) {
+        let mut state = AppState::new(init);
+        if initial_size.width.is_finite() && initial_size.height.is_finite() {
+            state.window_size = (initial_size.width, initial_size.height);
+        }
         let mut app = Self {
-            state: AppState::new(init),
+            state,
             viewports: [ListViewport::default(); 2],
             icon_cache: IconCache::default(),
             current_modifiers: keyboard::Modifiers::empty(),
             last_cursor: crate::state::Point2::new(240.0, 180.0),
             renderer_info: None,
+            list_font: None,
+            list_font_cache: HashMap::new(),
             cancel_flags: HashMap::new(),
             transfer_controls: HashMap::new(),
+            in_flight_icons: HashSet::new(),
+            pending_file_drops: Vec::new(),
             watcher: None,
             watcher_rx: None,
             incoming_rx,
         };
+        app.sync_list_font();
         let effects = reducer::boot(&mut app.state);
         let task = app.run_effects(effects);
         let sysinfo_task = iced::system::information()
@@ -84,6 +98,10 @@ impl App {
         self.watcher_rx.is_some() || self.incoming_rx.is_some()
     }
 
+    pub fn has_pending_file_drops(&self) -> bool {
+        !self.pending_file_drops.is_empty()
+    }
+
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Action(UiAction::PauseOrResumeTransfer) => {
@@ -91,10 +109,14 @@ impl App {
                     if let Some(ctrl) = self.transfer_controls.get(&act.job_id) {
                         if ctrl.is_paused() {
                             ctrl.resume();
-                            act.progress.status = TransferStatus::Running;
+                            if act.progress.status == TransferStatus::Paused {
+                                act.progress.status = TransferStatus::Running;
+                            }
                         } else {
                             ctrl.pause();
-                            act.progress.status = TransferStatus::Paused;
+                            if act.progress.status == TransferStatus::Running {
+                                act.progress.status = TransferStatus::Paused;
+                            }
                         }
                     }
                 }
@@ -110,6 +132,10 @@ impl App {
                     UiAction::GesturePressRow { origin, .. }
                     | UiAction::GestureStartTabDrag { origin, .. } => {
                         *origin = self.last_cursor;
+                    }
+                    UiAction::GestureStartSplitResize { origin_x, origin_y } => {
+                        *origin_x = self.last_cursor.x;
+                        *origin_y = self.last_cursor.y;
                     }
                     UiAction::GesturePressBlank {
                         pane,
@@ -167,17 +193,32 @@ impl App {
                                     modifiers: mods,
                                 },
                             ));
+                        } else if matches!(
+                            self.state.gesture,
+                            crate::state::GestureState::DraggingTab { active: true, .. }
+                        ) {
+                            let hover_tab = crate::state::layout::hit_test_tab(&self.state, pos);
+                            effects.extend(reducer::reduce(
+                                &mut self.state,
+                                UiAction::GestureHoverTab(hover_tab),
+                            ));
                         }
                         return self.run_effects(effects);
                     }
                     _ => {}
                 }
                 let effects = reducer::reduce(&mut self.state, action);
+                self.sync_list_font();
                 self.run_effects(effects)
             }
             Message::Backend(event) => {
                 if let BackendEvent::NativeIconReady { key, data } = &event {
+                    self.in_flight_icons.remove(key);
                     self.icon_cache.insert_data(key.clone(), data.clone());
+                    return Task::none();
+                }
+                if let BackendEvent::NativeIconFailed { key } = &event {
+                    self.in_flight_icons.remove(key);
                     return Task::none();
                 }
                 if let BackendEvent::Transfer {
@@ -188,6 +229,7 @@ impl App {
                     self.transfer_controls.remove(job_id);
                 }
                 let effects = reducer::apply(&mut self.state, event);
+                self.sync_list_font();
                 self.run_effects(effects)
             }
             Message::View(ViewEvent::ListScrolled {
@@ -219,6 +261,7 @@ impl App {
             }
             Message::View(ViewEvent::DriveTick) => self.run_effects(vec![Effect::LoadDrives]),
             Message::View(ViewEvent::PollChannels) => self.poll_background_channels(),
+            Message::View(ViewEvent::FlushFileDrops) => self.flush_file_drops(),
         }
     }
 
@@ -239,7 +282,7 @@ impl App {
         }
 
         let active = self.state.model.active;
-        if keymap::is_close_tab_shortcut(&event) {
+        if keymap::is_close_tab_shortcut(&event, &self.state.keymap) {
             let idx = self.state.pane(active).tabs.active_index();
             return self.update(Message::Action(UiAction::RequestCloseTab {
                 pane: active,
@@ -274,15 +317,20 @@ impl App {
                 Task::none()
             }
             iced::mouse::Event::ButtonReleased(
-                iced::mouse::Button::Left | iced::mouse::Button::Right,
+                btn @ (iced::mouse::Button::Left | iced::mouse::Button::Right),
             ) => {
                 if !self.state.gesture.is_idle() {
+                    let button = match btn {
+                        iced::mouse::Button::Right => rc_core::DragButton::Right,
+                        _ => rc_core::DragButton::Left,
+                    };
                     let modifiers = rc_core::DragModifiers {
                         shift: self.current_modifiers.shift(),
                         ctrl: self.current_modifiers.command(),
                     };
                     return self.update(Message::Action(UiAction::GestureRelease {
                         position: self.last_cursor,
+                        button,
                         modifiers,
                     }));
                 }
@@ -315,25 +363,8 @@ impl App {
                 self.run_effects(effects)
             }
             window::Event::FileDropped(path) => {
-                let target_dir = self
-                    .state
-                    .model
-                    .active_pane()
-                    .current_path()
-                    .as_local()
-                    .map(PathBuf::from);
-                if let Some(dst) = target_dir {
-                    let effects = reducer::reduce(
-                        &mut self.state,
-                        UiAction::ExternalFilesDropped {
-                            paths: vec![path],
-                            target_dir: dst,
-                        },
-                    );
-                    self.run_effects(effects)
-                } else {
-                    Task::none()
-                }
+                self.pending_file_drops.push(path);
+                Task::none()
             }
             window::Event::CloseRequested => {
                 let effects = reducer::reduce(&mut self.state, UiAction::WindowCloseRequested);
@@ -343,33 +374,98 @@ impl App {
         }
     }
 
+    fn flush_file_drops(&mut self) -> Task<Message> {
+        let paths = std::mem::take(&mut self.pending_file_drops);
+        if paths.is_empty() {
+            return Task::none();
+        }
+        let target_dir = crate::state::layout::hit_test_drop_target(
+            &self.state,
+            self.last_cursor,
+            [self.viewports[0].offset_y, self.viewports[1].offset_y],
+        )
+        .map(|t| t.dir().clone())
+        .or_else(|| {
+            self.state
+                .model
+                .active_pane()
+                .current_path()
+                .as_local()
+                .map(PathBuf::from)
+        });
+        if let Some(dst) = target_dir {
+            let effects = reducer::reduce(
+                &mut self.state,
+                UiAction::ExternalFilesDropped {
+                    paths,
+                    target_dir: dst,
+                },
+            );
+            self.run_effects(effects)
+        } else {
+            Task::none()
+        }
+    }
+
     fn poll_background_channels(&mut self) -> Task<Message> {
         let mut effects = Vec::new();
+        let mut watcher_disconnected = false;
         if let Some(rx) = &self.watcher_rx {
-            while let Ok(ev) = rx.try_recv() {
-                let WatchEvent::Changed(path) = ev;
-                effects.extend(reducer::apply(
-                    &mut self.state,
-                    BackendEvent::FsChanged(path),
-                ));
+            loop {
+                match rx.try_recv() {
+                    Ok(WatchEvent::Changed(path)) => {
+                        effects.extend(reducer::apply(
+                            &mut self.state,
+                            BackendEvent::FsChanged(path),
+                        ));
+                    }
+                    Err(flume::TryRecvError::Empty) => break,
+                    Err(flume::TryRecvError::Disconnected) => {
+                        watcher_disconnected = true;
+                        break;
+                    }
+                }
             }
         }
+        if watcher_disconnected {
+            tracing::warn!("directory watcher channel disconnected");
+            self.watcher_rx = None;
+            self.watcher = None;
+        }
+
         let mut incoming_msgs = Vec::new();
+        let mut ipc_disconnected = false;
         if let Some(rx) = &self.incoming_rx {
-            while let Ok(msg) = rx.try_recv() {
-                incoming_msgs.push(msg);
+            loop {
+                match rx.try_recv() {
+                    Ok(msg) => incoming_msgs.push(msg),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        ipc_disconnected = true;
+                        break;
+                    }
+                }
             }
         }
+        if ipc_disconnected {
+            tracing::warn!("single-instance IPC channel disconnected");
+            self.incoming_rx = None;
+        }
+
+        let mut tasks = Vec::new();
         for msg in incoming_msgs {
-            effects.extend(reducer::apply(
-                &mut self.state,
-                BackendEvent::IncomingInstance(msg),
+            tasks.push(Task::perform(
+                services::fs::resolve_incoming_instance(msg),
+                Message::Backend,
             ));
         }
-        if effects.is_empty() {
+        if !effects.is_empty() {
+            tasks.push(self.run_effects(effects));
+        }
+        if tasks.is_empty() {
             Task::none()
         } else {
-            self.run_effects(effects)
+            Task::batch(tasks)
         }
     }
 
@@ -472,20 +568,17 @@ impl App {
                     pane,
                     paths,
                     permanent,
-                } => {
-                    let paths_c = paths.clone();
-                    Task::perform(
-                        services::fs::delete_paths(paths, permanent),
-                        move |(message, is_error)| {
-                            Message::Backend(BackendEvent::DeleteFinished {
-                                pane,
-                                paths: paths_c.clone(),
-                                message,
-                                is_error,
-                            })
-                        },
-                    )
-                }
+                } => Task::perform(
+                    services::fs::delete_paths(paths, permanent),
+                    move |(succeeded, message, is_error)| {
+                        Message::Backend(BackendEvent::DeleteFinished {
+                            pane,
+                            succeeded,
+                            message,
+                            is_error,
+                        })
+                    },
+                ),
                 Effect::PruneCutPaths(candidates) => {
                     Task::perform(services::fs::prune_cut_paths(candidates), |stale| {
                         Message::Backend(BackendEvent::PruneCutPaths(stale))
@@ -523,25 +616,26 @@ impl App {
                 Effect::StartCompressZip {
                     generation,
                     sources,
-                    output_zip,
                     target_dir,
                 } => {
                     let cancel = self.reset_cancel_flag(WorkerKey::Archive);
-                    services::archive::run_compress_zip(
-                        generation, sources, output_zip, target_dir, cancel,
-                    )
+                    services::archive::run_compress_zip(generation, sources, target_dir, cancel)
                 }
                 Effect::StartExtractArchive {
                     generation,
                     archive_path,
-                    dest_dir,
+                    refresh_dir,
+                    into_subfolder,
+                    locale,
                     format,
                 } => {
                     let cancel = self.reset_cancel_flag(WorkerKey::Archive);
                     services::archive::run_extract_archive(
                         generation,
                         archive_path,
-                        dest_dir,
+                        refresh_dir,
+                        into_subfolder,
+                        locale,
                         format,
                         cancel,
                     )
@@ -591,7 +685,9 @@ impl App {
                 Effect::RequestNativeIcons(items) => {
                     let pending: Vec<_> = items
                         .into_iter()
-                        .filter(|(k, _, _, _)| !self.icon_cache.contains(k))
+                        .filter(|(k, _, _, _)| {
+                            !self.icon_cache.contains(k) && self.in_flight_icons.insert(k.clone())
+                        })
                         .collect();
                     services::icons::request_icons(pending)
                 }
@@ -608,7 +704,7 @@ impl App {
                     })
                 }),
                 Effect::InvokeSendTo { target, paths } => Task::perform(
-                    services::fs::invoke_sendto(target, paths),
+                    services::fs::invoke_sendto_app(target, paths),
                     |(message, is_error)| {
                         Message::Backend(BackendEvent::SendToDone { message, is_error })
                     },
@@ -621,7 +717,7 @@ impl App {
                 Effect::CheckDefaultFm => {
                     Task::perform(services::fs::check_default_fm(), |active| {
                         Message::Backend(BackendEvent::DefaultFmStatus {
-                            active,
+                            active: Some(active),
                             message: None,
                             is_error: false,
                         })
@@ -652,7 +748,9 @@ impl App {
                     bg_dir,
                     extended_verbs,
                 } => platform::show_native_context_menu(paths, bg_dir, extended_verbs),
-                Effect::NativeProperties(paths) => platform::show_native_properties(paths),
+                Effect::NativeProperties { pane, paths } => {
+                    platform::show_native_properties(pane, paths)
+                }
                 Effect::StartExternalDrag(paths) => platform::start_external_drag(paths),
                 Effect::BringWindowToFront => platform::bring_to_front(),
                 Effect::PersistState {
@@ -695,6 +793,10 @@ impl App {
                         y: Some(0.0),
                     },
                 )
+            }
+            UiEffect::SwapViewports => {
+                self.viewports.swap(0, 1);
+                Task::none()
             }
             UiEffect::EnsureCursorVisible(pane) => {
                 let cursor = self.state.pane(pane).cursor_index;
@@ -764,11 +866,32 @@ impl App {
         }
     }
 
+    fn sync_list_font(&mut self) {
+        let name = self.state.config.list_font_family.trim();
+        if name.is_empty() {
+            self.list_font = None;
+            return;
+        }
+        let leaked = if let Some(&s) = self.list_font_cache.get(name) {
+            s
+        } else {
+            let s: &'static str = Box::leak(name.to_string().into_boxed_str());
+            self.list_font_cache.insert(name.to_string(), s);
+            s
+        };
+        self.list_font = Some(iced::Font::with_name(leaked));
+    }
+
     fn sync_watcher(&mut self, dirs: &[PathBuf]) {
         if self.watcher.is_none() {
-            if let Ok((w, rx)) = DirectoryWatcher::new(Duration::from_millis(150)) {
-                self.watcher = Some(w);
-                self.watcher_rx = Some(rx);
+            match DirectoryWatcher::new(Duration::from_millis(150)) {
+                Ok((w, rx)) => {
+                    self.watcher = Some(w);
+                    self.watcher_rx = Some(rx);
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to initialize directory watcher");
+                }
             }
         }
         if let Some(w) = &mut self.watcher {
@@ -807,10 +930,11 @@ pub(crate) fn pane_slot(pane: PaneId) -> usize {
 /// Start the iced event loop. Blocks until the window closes.
 pub fn run(init: StateInit, mut launch: LaunchOptions) -> iced::Result {
     let incoming_rx = std::sync::Mutex::new(launch.incoming_rx.take());
+    let launch_size = launch.size;
     let mut app = iced::application(
         move || {
             let rx = incoming_rx.lock().ok().and_then(|mut g| g.take());
-            App::boot(init.clone(), rx)
+            App::boot(init.clone(), launch_size, rx)
         },
         App::update,
         view::root,

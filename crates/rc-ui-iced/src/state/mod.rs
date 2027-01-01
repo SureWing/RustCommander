@@ -75,7 +75,9 @@ pub struct AppState {
     pub persist_enabled: bool,
     pub last_loaded_path: (Option<VfsPath>, Option<VfsPath>),
     pub pending_select_cursor: (bool, bool),
+    pub pending_cut_paths: Option<HashSet<PathBuf>>,
     pub quick_filter_open: (bool, bool),
+    pub closing: bool,
     pub window_size: (f32, f32),
 }
 
@@ -104,9 +106,17 @@ impl AppState {
                 };
                 mgr.navigate(VfsPath::Local(target_dir));
             }
-            PaneState::new(mgr, SortSpec::default(), config.show_hidden)
+            PaneState::new(
+                mgr,
+                SortSpec {
+                    dirs_first: config.dirs_first,
+                    ..SortSpec::default()
+                },
+                config.show_hidden,
+            )
         };
         let mut left = make_pane(tabs.left, tabs.left_active, initial_left.clone());
+        let mut left_wants_select = false;
         if initial_select {
             if let Some(name) = initial_left
                 .as_deref()
@@ -115,6 +125,7 @@ impl AppState {
                 .map(|n| n.to_string_lossy().into_owned())
             {
                 left.pending_cursor_name = Some(name);
+                left_wants_select = true;
             }
         }
         let right = make_pane(tabs.right, tabs.right_active, initial_right);
@@ -138,8 +149,10 @@ impl AppState {
             default_fm_active: false,
             persist_enabled,
             last_loaded_path: (None, None),
-            pending_select_cursor: (initial_select, false),
+            pending_select_cursor: (left_wants_select, false),
+            pending_cut_paths: None,
             quick_filter_open: (false, false),
+            closing: false,
             window_size: (1280.0, 800.0),
         }
     }
@@ -165,6 +178,19 @@ impl AppState {
             PaneId::Left => self.quick_filter_open.0 = open,
             PaneId::Right => self.quick_filter_open.1 = open,
         }
+    }
+
+    /// Retain only virtual list snapshots still referenced by any open tab.
+    pub fn retain_live_virtual_lists(&self) {
+        let mut live = HashSet::new();
+        for p in [PaneId::Left, PaneId::Right] {
+            for tab in self.pane(p).tabs.tabs() {
+                if let VfsPath::VirtualList { id, .. } = &tab.current_path {
+                    live.insert(id.clone());
+                }
+            }
+        }
+        self.virtual_lists.retain_ids(&live);
     }
 
     pub fn watched_dirs(&self) -> Vec<PathBuf> {

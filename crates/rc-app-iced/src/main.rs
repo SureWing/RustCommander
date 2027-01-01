@@ -1,15 +1,5 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 //! RustCommander (iced edition) entry point.
-//!
-//! Full CLI parity with legacy `rc-app`:
-//!   - `--config-dir <dir>` / `--config-dir=<dir>`
-//!   - `--new-window` (independent process, disables persistence)
-//!   - `--select` / `-s` / `/S` / `--select=<path>` / `/select,<path>`
-//!   - `--new-tab` / `-t` / `/T`
-//!   - `/O` (Windows single-instance compat no-op)
-//!   - `--software` (or `RC_SOFTWARE_RENDER=1`) -> forces `ICED_BACKEND=tiny-skia`
-//!   - `--` end-of-options marker
-//!   - Windows `C:\.` drive-root sentinel normalization
 
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -38,6 +28,13 @@ fn strip_wrapping_quotes(s: &str) -> &str {
         .unwrap_or(s)
 }
 
+fn env_flag_truthy(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| {
+        let lower = v.trim().to_ascii_lowercase();
+        matches!(lower.as_str(), "1" | "true" | "yes" | "on")
+    })
+}
+
 fn normalize_cli_path(raw: &str) -> Option<PathBuf> {
     let cleaned = strip_wrapping_quotes(raw);
     #[cfg(windows)]
@@ -54,7 +51,18 @@ fn normalize_cli_path(raw: &str) -> Option<PathBuf> {
     };
     #[cfg(not(windows))]
     let normalized = cleaned.to_string();
-    (!normalized.is_empty()).then(|| PathBuf::from(normalized))
+    if normalized.is_empty() {
+        return None;
+    }
+    let pb = PathBuf::from(&normalized);
+    if pb.is_relative() {
+        std::env::current_dir()
+            .ok()
+            .map(|cwd| cwd.join(&pb))
+            .or(Some(pb))
+    } else {
+        Some(pb)
+    }
 }
 
 fn parse_args() -> CliArgs {
@@ -63,7 +71,7 @@ fn parse_args() -> CliArgs {
     let mut new_window = false;
     let mut select = false;
     let mut new_tab = false;
-    let mut software = std::env::var_os("RC_SOFTWARE_RENDER").is_some_and(|v| v != "0");
+    let mut software = env_flag_truthy("RC_SOFTWARE_RENDER");
     let mut after_double_dash = false;
     let mut paths = Vec::new();
     while let Some(arg) = args.next() {
@@ -79,11 +87,17 @@ fn parse_args() -> CliArgs {
             continue;
         }
         match arg.as_str() {
-            "--config-dir" => {
-                if let Some(p) = args.next() {
-                    config_dir = Some(PathBuf::from(p));
+            "--config-dir" => match args.next() {
+                Some(p) if !p.starts_with('-') => {
+                    config_dir = Some(PathBuf::from(strip_wrapping_quotes(&p)));
                 }
-            }
+                Some(other) => {
+                    eprintln!("warning: --config-dir expects a path, got flag `{other}`");
+                }
+                None => {
+                    eprintln!("warning: --config-dir requires a path argument");
+                }
+            },
             _ if arg.starts_with("--config-dir=") => {
                 let rest = strip_wrapping_quotes(&arg["--config-dir=".len()..]);
                 if !rest.is_empty() {
@@ -103,11 +117,15 @@ fn parse_args() -> CliArgs {
                     paths.push(p);
                 }
             }
-            _ if cfg!(windows)
-                && (lower.starts_with("/select,") || lower.starts_with("/select=")) =>
-            {
+            _ if cfg!(windows) && lower.starts_with("/select,") => {
                 select = true;
                 if let Some(p) = normalize_cli_path(&arg["/select,".len()..]) {
+                    paths.push(p);
+                }
+            }
+            _ if cfg!(windows) && lower.starts_with("/select=") => {
+                select = true;
+                if let Some(p) = normalize_cli_path(&arg["/select=".len()..]) {
                     paths.push(p);
                 }
             }
@@ -159,7 +177,7 @@ fn init_logging(paths: &PortablePaths) {
 
 fn main() -> iced::Result {
     let cli = parse_args();
-    if cli.software {
+    if cli.software && std::env::var_os("ICED_BACKEND").is_none() {
         // Must happen before iced creates its compositor (single-threaded here).
         std::env::set_var("ICED_BACKEND", "tiny-skia");
     }
@@ -191,7 +209,9 @@ fn main() -> iced::Result {
     };
     let incoming_rx = instance_guard.as_mut().and_then(|g| g.take_incoming());
 
-    let config: AppConfig = load_toml_or_default(&paths.config_file());
+    let mut config: AppConfig = load_toml_or_default(&paths.config_file());
+    let _ = config.migrate_if_needed();
+    config.clamp_metrics();
     let hotlist: HotlistConfig = load_toml_or_default(&paths.hotlist_file());
     let keymap: KeymapConfig = load_toml_or_default(&paths.keymap_file());
     let tabs: PersistedTabs = load_toml_or_default(&paths.tabs_file());
@@ -207,15 +227,24 @@ fn main() -> iced::Result {
     } else {
         800.0
     };
+    // Guard against stale off-screen coordinates (e.g. disconnected secondary monitor).
     let position = match (geo.x, geo.y) {
-        (Some(x), Some(y)) if x.is_finite() && y.is_finite() && x > -30000.0 && y > -30000.0 => {
+        (Some(x), Some(y))
+            if x.is_finite()
+                && y.is_finite()
+                && x >= -16000.0
+                && y >= -16000.0
+                && x <= 16000.0
+                && y <= 16000.0 =>
+        {
             Some(Point::new(x, y))
         }
         _ => None,
     };
 
-    let ui_font = (!config.ui_font_family.trim().is_empty())
-        .then(|| Box::leak(config.ui_font_family.clone().into_boxed_str()) as &'static str);
+    let trimmed_font = config.ui_font_family.trim();
+    let ui_font = (!trimmed_font.is_empty())
+        .then(|| Box::leak(trimmed_font.to_owned().into_boxed_str()) as &'static str);
 
     let launch = LaunchOptions {
         maximized: config.window_start_mode == WindowStartMode::AlwaysMaximized || geo.maximized,

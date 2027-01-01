@@ -121,6 +121,7 @@ pub enum GestureState {
     },
     ResizingSplit {
         origin_x: f32,
+        origin_y: f32,
         initial_ratio: f32,
     },
     ResizingColumn {
@@ -174,11 +175,25 @@ impl GestureState {
 }
 
 /// Pure drag-over target validation: cannot drop onto self, descendant, or current parent.
+/// Normalizes Windows extended-length prefixes (`\\?\`) and folds case on Windows.
 pub fn is_valid_paths_drop(paths: &[PathBuf], dst: &std::path::Path) -> bool {
+    let norm = |p: &std::path::Path| -> PathBuf {
+        let stripped = rc_vfs::strip_extended_path_prefix(&p.to_string_lossy());
+        #[cfg(windows)]
+        {
+            PathBuf::from(stripped.replace('/', "\\").to_lowercase())
+        }
+        #[cfg(not(windows))]
+        {
+            PathBuf::from(stripped)
+        }
+    };
+    let dst_n = norm(dst);
     !paths.is_empty()
-        && !paths
-            .iter()
-            .any(|src| dst == src.as_path() || dst.starts_with(src) || src.parent() == Some(dst))
+        && !paths.iter().any(|src| {
+            let src_n = norm(src);
+            dst_n == src_n || dst_n.starts_with(&src_n) || src_n.parent() == Some(dst_n.as_path())
+        })
 }
 
 #[cfg(test)]

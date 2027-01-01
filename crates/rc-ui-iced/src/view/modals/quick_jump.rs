@@ -188,9 +188,16 @@ pub fn view(app: &App) -> Element<'_, Message> {
 
     body.push(
         row![
-            text("Enter: Open · Tab: Actions · Esc: Close")
-                .size(11)
-                .color(pal.text_muted),
+            text(if hits.len() > 120 {
+                format!(
+                    "Showing first 120 of {} · Enter: Open · Tab: Actions · Esc: Close",
+                    hits.len()
+                )
+            } else {
+                "Enter: Open · Tab: Actions · Esc: Close".to_string()
+            })
+            .size(11)
+            .color(pal.text_muted),
             space::horizontal(),
             button(text(t(locale, TextKey::QuickJumpActionTitle)).size(11))
                 .padding([3, 8])

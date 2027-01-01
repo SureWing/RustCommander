@@ -88,7 +88,7 @@ pub fn context_menu<'a>(app: &App, pane: PaneId, kind: &ContextMenuKind) -> Elem
             ));
             col = col.push(rule::horizontal(1));
             col = col.push(item(
-                "ZIP".into(),
+                t(locale, TextKey::CtxCompressZip).into(),
                 UiAction::CompressToZip {
                     pane,
                     target: t_path.clone(),
@@ -97,7 +97,7 @@ pub fn context_menu<'a>(app: &App, pane: PaneId, kind: &ContextMenuKind) -> Elem
             ));
             if detect_archive_format(&t_path).is_some() {
                 col = col.push(item(
-                    "Extract here".into(),
+                    t(locale, TextKey::CtxExtractHere).into(),
                     UiAction::ExtractArchive {
                         archive_path: t_path.clone(),
                         into_subfolder: false,
@@ -105,7 +105,7 @@ pub fn context_menu<'a>(app: &App, pane: PaneId, kind: &ContextMenuKind) -> Elem
                     true,
                 ));
                 col = col.push(item(
-                    "Extract to folder".into(),
+                    t(locale, TextKey::CtxExtractToFolder).into(),
                     UiAction::ExtractArchive {
                         archive_path: t_path.clone(),
                         into_subfolder: true,
@@ -159,7 +159,7 @@ pub fn context_menu<'a>(app: &App, pane: PaneId, kind: &ContextMenuKind) -> Elem
                 true,
             ));
             col = col.push(item(
-                "Send To…".into(),
+                t(locale, TextKey::CtxSendTo).into(),
                 UiAction::OpenSendToMenu {
                     pane,
                     paths: app.state.pane(pane).effective_selection(),
@@ -258,7 +258,14 @@ pub fn context_menu<'a>(app: &App, pane: PaneId, kind: &ContextMenuKind) -> Elem
                 t(locale, TextKey::BtnSetAlias).into(),
                 UiAction::OpenTabAliasModal {
                     pane,
-                    tab_index: idx,
+                    tab_id: app
+                        .state
+                        .pane(pane)
+                        .tabs
+                        .tabs()
+                        .get(idx)
+                        .map(|t| t.id)
+                        .unwrap_or(rc_core::TabId(0)),
                 },
                 true,
             ));
@@ -318,7 +325,7 @@ pub fn context_menu<'a>(app: &App, pane: PaneId, kind: &ContextMenuKind) -> Elem
         }
         ContextMenuKind::ColumnHeader => {
             col = col.push(
-                text(t(locale, TextKey::CtxSortLabel))
+                text(t(locale, TextKey::CtxColumnsTitle))
                     .size(11)
                     .color(pal.text_muted),
             );
@@ -386,7 +393,7 @@ pub fn tab_drop_menu<'a>(
     let locale = app.state.locale();
     column![
         item(
-            t(locale, TextKey::DragMove).into(),
+            t(locale, TextKey::TabDropMove).into(),
             UiAction::TransferTab {
                 source_pane,
                 source_index,
@@ -397,7 +404,7 @@ pub fn tab_drop_menu<'a>(
             true,
         ),
         item(
-            t(locale, TextKey::DragCopy).into(),
+            t(locale, TextKey::TabDropCopy).into(),
             UiAction::TransferTab {
                 source_pane,
                 source_index,
@@ -428,7 +435,7 @@ pub fn sendto_menu<'a>(
     let mut col = column![].spacing(2).width(Length::Fill);
     if targets.is_empty() {
         col = col.push(
-            text(t(locale, TextKey::EmptyItems))
+            text(t(locale, TextKey::SendToEmpty))
                 .size(12)
                 .color(pal.text_muted),
         );
@@ -446,7 +453,7 @@ pub fn sendto_menu<'a>(
     }
     col = col.push(rule::horizontal(1));
     col = col.push(item(
-        "Open SendTo folder".into(),
+        t(locale, TextKey::SendToOpenFolder).into(),
         UiAction::OpenSendToFolder,
         true,
     ));

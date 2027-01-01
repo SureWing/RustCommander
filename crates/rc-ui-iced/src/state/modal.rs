@@ -8,8 +8,8 @@ use std::path::PathBuf;
 
 use flume::Sender;
 use rc_core::{
-    ConflictDecision, ConflictInfo, FolderSizeStats, PaneId, QuickJumpEngine, QuickJumpHit,
-    QuickJumpScope, SearchHit, TabColor,
+    AppConfig, ConflictDecision, ConflictInfo, FolderSizeStats, PaneId, QuickJumpEngine,
+    QuickJumpHit, QuickJumpScope, SearchHit, TabColor, TabId,
 };
 use rc_platform::SendToTarget;
 use rc_vfs::FileEntry;
@@ -31,6 +31,8 @@ pub struct SettingsDraft {
     pub list_font: String,
     pub everything_instance: String,
     pub custom_terminal: String,
+    /// Snapshot captured when opening Settings so Cancel cleanly reverts live previews.
+    pub initial_config: Box<AppConfig>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -89,7 +91,7 @@ pub enum ModalState {
     },
     TabAlias {
         pane: PaneId,
-        tab_index: usize,
+        tab_id: TabId,
         text: String,
         color: TabColor,
     },
@@ -136,7 +138,7 @@ pub enum ModalState {
     },
     ConfirmCloseLockedTab {
         pane: PaneId,
-        tab_index: usize,
+        tab_id: TabId,
         title: String,
     },
     SendToMenu {

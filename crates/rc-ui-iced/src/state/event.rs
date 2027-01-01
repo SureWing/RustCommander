@@ -47,7 +47,7 @@ pub enum BackendEvent {
     },
     DeleteFinished {
         pane: PaneId,
-        paths: Vec<PathBuf>,
+        succeeded: Vec<PathBuf>,
         message: Option<String>,
         is_error: bool,
     },
@@ -105,6 +105,13 @@ pub enum BackendEvent {
         key: String,
         data: Option<NativeIconData>,
     },
+    NativeIconFailed {
+        key: String,
+    },
+    NativePropertiesFallback {
+        pane: PaneId,
+        path: PathBuf,
+    },
     SendToTargetsLoaded {
         pane: PaneId,
         paths: Vec<PathBuf>,
@@ -116,11 +123,16 @@ pub enum BackendEvent {
         is_error: bool,
     },
     DefaultFmStatus {
-        active: bool,
+        active: Option<bool>,
         message: Option<String>,
         is_error: bool,
     },
     IncomingInstance(InstanceMessage),
+    IncomingInstanceResolved {
+        /// Each item is `(vfs_path, optional_select_name, is_explicit_select)`.
+        items: Vec<(VfsPath, Option<String>, bool)>,
+        new_tab: bool,
+    },
     ToastClear {
         token: u64,
     },

@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use iced::widget::{button, column, container, row, rule, space, text};
 use iced::{Alignment, Element, Length};
-use rc_core::{t, PaneId, TextKey};
+use rc_core::{t, PaneId, TabId, TextKey};
 
 use crate::app::App;
 use crate::message::Message;
@@ -79,19 +79,19 @@ pub fn delete<'a>(app: &App, paths: &[PathBuf], permanent: bool) -> Element<'a, 
 pub fn close_locked_tab<'a>(
     app: &App,
     pane: PaneId,
-    tab_index: usize,
+    tab_id: TabId,
     title: &str,
 ) -> Element<'a, Message> {
     let locale = app.state.locale();
     let pal = Palette::for_mode(app.state.config.theme);
 
     column![
-        text(t(locale, TextKey::BtnCloseTab))
+        text(t(locale, TextKey::ConfirmCloseLockedTabTitle))
             .size(16)
             .color(pal.warning),
         rule::horizontal(1),
         text(format!("🔒 {title}")).size(13),
-        text("This tab is locked. Close it anyway?")
+        text(t(locale, TextKey::ConfirmCloseLockedTabBody))
             .size(12)
             .color(pal.text_secondary),
         row![
@@ -100,12 +100,12 @@ pub fn close_locked_tab<'a>(
                 .padding([5, 12])
                 .style(theme::flat_button)
                 .on_press(Message::Action(UiAction::CloseModal)),
-            button(text(t(locale, TextKey::BtnCloseTab)).size(12))
+            button(text(t(locale, TextKey::ConfirmCloseLockedTabBtn)).size(12))
                 .padding([5, 14])
                 .style(theme::danger_button)
-                .on_press(Message::Action(UiAction::ForceCloseTab {
+                .on_press(Message::Action(UiAction::ForceCloseTabById {
                     pane,
-                    index: tab_index,
+                    tab_id,
                 })),
         ]
         .spacing(8),

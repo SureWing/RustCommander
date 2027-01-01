@@ -31,9 +31,12 @@ pub fn view(app: &App) -> Element<'_, Message> {
         format!("{} {}", pane.visible_len(), t(locale, TextKey::StatusItems))
     };
 
-    let mut content = row![text(summary).size(12).color(pal.text_secondary)]
-        .spacing(10)
-        .align_y(Alignment::Center);
+    let mut content = row![text(summary)
+        .size(12)
+        .color(pal.text_secondary)
+        .wrapping(text::Wrapping::None)]
+    .spacing(10)
+    .align_y(Alignment::Center);
 
     if !pane.quick_filter().is_empty() {
         content = content.push(
@@ -94,7 +97,11 @@ pub fn view(app: &App) -> Element<'_, Message> {
         } else {
             0.0
         };
-        let verb = if p.is_compress { "ZIP" } else { "Extract" };
+        let verb = if p.is_compress {
+            t(locale, TextKey::ArchiveLabelCompress)
+        } else {
+            t(locale, TextKey::ArchiveLabelExtract)
+        };
         content = content
             .push(space::horizontal())
             .push(
@@ -114,9 +121,12 @@ pub fn view(app: &App) -> Element<'_, Message> {
             );
     } else {
         let status = app.state.status.clone().unwrap_or_default();
-        content = content
-            .push(space::horizontal())
-            .push(text(status).size(11).color(pal.text_muted));
+        content = content.push(space::horizontal()).push(
+            text(status)
+                .size(11)
+                .color(pal.text_muted)
+                .wrapping(text::Wrapping::None),
+        );
     }
 
     container(content)

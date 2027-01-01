@@ -239,12 +239,19 @@ pub fn hotlist<'a>(app: &App, new_label: &str) -> Element<'a, Message> {
         }
     }
 
-    let add_action = current_path.map(|path| {
+    let add_action = current_path.as_ref().map(|path| {
         Message::Action(UiAction::AddHotlistItem {
             label: new_label.to_string(),
-            path,
+            path: path.clone(),
         })
     });
+    let mut input = text_input(t(locale, TextKey::HotlistAddCurrent), new_label)
+        .size(12)
+        .padding([5, 8])
+        .on_input(|s| Message::Action(UiAction::SetHotlistNewLabel(s)));
+    if let Some(act) = add_action.clone() {
+        input = input.on_submit(act);
+    }
 
     column![
         text(t(locale, TextKey::HotlistSection)).size(16),
@@ -253,10 +260,7 @@ pub fn hotlist<'a>(app: &App, new_label: &str) -> Element<'a, Message> {
             .width(Length::Fill)
             .style(theme::panel_box),
         row![
-            text_input(t(locale, TextKey::HotlistAddCurrent), new_label)
-                .size(12)
-                .padding([5, 8])
-                .on_input(|s| Message::Action(UiAction::SetHotlistNewLabel(s))),
+            input,
             button(text(t(locale, TextKey::HotlistAddCurrent)).size(12))
                 .padding([5, 12])
                 .style(theme::primary_button)

@@ -1,6 +1,6 @@
 //! Top toolbar with core navigation, file operation, and tool triggers.
 
-use iced::widget::{button, container, row, rule, space, text};
+use iced::widget::{button, container, row, rule, scrollable, space, text};
 use iced::{Alignment, Element, Length};
 use rc_core::{t, TextKey};
 
@@ -130,18 +130,24 @@ pub fn view(app: &App) -> Element<'_, Message> {
     .spacing(3)
     .align_y(Alignment::Center);
 
+    let bar_content = row![
+        nav_group,
+        rule::vertical(1),
+        file_group,
+        rule::vertical(1),
+        tools_group,
+        space::horizontal(),
+        right_group,
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+
     container(
-        row![
-            nav_group,
-            rule::vertical(1),
-            file_group,
-            rule::vertical(1),
-            tools_group,
-            space::horizontal(),
-            right_group,
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center),
+        scrollable(bar_content)
+            .direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::new().width(2).scroller_width(2),
+            ))
+            .width(Length::Fill),
     )
     .padding([4, 6])
     .width(Length::Fill)

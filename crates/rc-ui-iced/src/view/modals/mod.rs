@@ -14,7 +14,7 @@ pub mod search;
 pub mod settings;
 
 use iced::mouse::Interaction;
-use iced::widget::{center, container, float, mouse_area, opaque, Id};
+use iced::widget::{center, container, float, mouse_area, opaque, scrollable, Id};
 use iced::{Element, Length, Vector};
 
 use crate::app::App;
@@ -35,6 +35,7 @@ pub fn search_name_input_id() -> Id {
 }
 
 pub fn view(app: &App) -> Option<Element<'_, Message>> {
+    let win_size = app.state.window_size;
     match &app.state.modal {
         ModalState::None => None,
         ModalState::ContextMenu {
@@ -44,7 +45,7 @@ pub fn view(app: &App) -> Option<Element<'_, Message>> {
         } => Some(wrap_menu(
             context_menu::context_menu(app, *pane, kind),
             *position,
-            app.state.window_size,
+            win_size,
         )),
         ModalState::RightDragMenu {
             sources,
@@ -53,7 +54,7 @@ pub fn view(app: &App) -> Option<Element<'_, Message>> {
         } => Some(wrap_menu(
             context_menu::right_drag_menu(app, sources.len(), target_dir),
             *position,
-            app.state.window_size,
+            win_size,
         )),
         ModalState::TabDropMenu {
             source_pane,
@@ -70,7 +71,7 @@ pub fn view(app: &App) -> Option<Element<'_, Message>> {
                 *target_index,
             ),
             *position,
-            app.state.window_size,
+            win_size,
         )),
         ModalState::SendToMenu {
             paths,
@@ -80,13 +81,13 @@ pub fn view(app: &App) -> Option<Element<'_, Message>> {
         } => Some(wrap_menu(
             context_menu::sendto_menu(app, paths, targets),
             *position,
-            app.state.window_size,
+            win_size,
         )),
         other => {
             let (card, max_w, dismiss_on_backdrop) = match other {
                 ModalState::Conflict {
                     info, apply_to_all, ..
-                } => (conflict::view(app, info, *apply_to_all), 560.0, false),
+                } => (conflict::view(app, info, *apply_to_all), 620.0, false),
                 ModalState::Search { .. } => (search::view(app), 760.0, true),
                 ModalState::QuickJump { .. } => (quick_jump::view(app), 680.0, true),
                 ModalState::Settings(draft) => (settings::view(app, draft), 640.0, true),
@@ -123,10 +124,10 @@ pub fn view(app: &App) -> Option<Element<'_, Message>> {
                 } => (confirm::delete(app, paths, *permanent), 460.0, true),
                 ModalState::ConfirmCloseLockedTab {
                     pane,
-                    tab_index,
+                    tab_id,
                     title,
                 } => (
-                    confirm::close_locked_tab(app, *pane, *tab_index, title),
+                    confirm::close_locked_tab(app, *pane, *tab_id, title),
                     440.0,
                     true,
                 ),
@@ -154,7 +155,7 @@ pub fn view(app: &App) -> Option<Element<'_, Message>> {
                 ),
                 _ => unreachable!(),
             };
-            Some(wrap_dialog(card, max_w, dismiss_on_backdrop))
+            Some(wrap_dialog(card, max_w, win_size, dismiss_on_backdrop))
         }
     }
 }
@@ -162,11 +163,14 @@ pub fn view(app: &App) -> Option<Element<'_, Message>> {
 fn wrap_dialog(
     inner: Element<'_, Message>,
     max_w: f32,
+    win_size: (f32, f32),
     dismiss_on_backdrop: bool,
 ) -> Element<'_, Message> {
-    let card = container(inner)
+    let max_h = (win_size.1 - 48.0).max(160.0);
+    let card = container(scrollable(inner).width(Length::Fill))
         .padding(18)
         .max_width(max_w)
+        .max_height(max_h)
         .width(Length::Fill)
         .style(theme::modal_card);
 
@@ -203,14 +207,17 @@ fn wrap_menu<'a>(
     pos: Point2,
     win_size: (f32, f32),
 ) -> Element<'a, Message> {
-    let menu_w = 240.0;
-    let menu_h_est = 320.0;
+    let menu_w = 248.0;
+    let max_menu_h = (win_size.1 - 16.0).max(120.0);
+    // Conservative estimate so tall item context menus open upward near the bottom edge.
+    let menu_h_est = 440.0f32.min(max_menu_h);
     let x = pos.x.clamp(8.0, (win_size.0 - menu_w - 8.0).max(8.0));
     let y = pos.y.clamp(8.0, (win_size.1 - menu_h_est - 8.0).max(8.0));
 
-    let card = container(inner)
+    let card = container(scrollable(inner).width(Length::Fill))
         .padding(6)
         .width(menu_w)
+        .max_height(max_menu_h)
         .style(theme::menu_card);
 
     let card = mouse_area(card)

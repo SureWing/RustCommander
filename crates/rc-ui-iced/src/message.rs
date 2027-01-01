@@ -29,6 +29,7 @@ pub enum ViewEvent {
     SystemInfo(Box<system::Information>),
     DriveTick,
     PollChannels,
+    FlushFileDrops,
 }
 
 impl From<UiAction> for Message {

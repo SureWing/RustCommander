@@ -1,5 +1,6 @@
 //! Transfer job executor backed by `rc_core::TransferEngine`.
-//! Throttles progress events to <= 10 Hz and always emits a terminal `Finished` event.
+//! Throttles progress events to <= 10 Hz, cancels promptly if output drops,
+//! and always emits a terminal `Finished` event.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -34,6 +35,7 @@ pub fn run_transfer(
 
     Task::run(
         stream::channel(32, async move |mut output| {
+            let ctrl_cancel = control.clone();
             let rx = TransferEngine::spawn_job(job, control);
             let mut last_emit = Instant::now() - PROGRESS_INTERVAL;
             let mut saw_finished = false;
@@ -42,23 +44,34 @@ pub fn run_transfer(
                 match ev {
                     TransferEvent::Progress(prog) => {
                         let now = Instant::now();
-                        if now.duration_since(last_emit) >= PROGRESS_INTERVAL {
+                        let is_final = prog.bytes_total > 0 && prog.bytes_done >= prog.bytes_total;
+                        if is_final || now.duration_since(last_emit) >= PROGRESS_INTERVAL {
                             last_emit = now;
-                            let _ = output
+                            if output
                                 .send(Message::Backend(BackendEvent::Transfer {
                                     job_id,
                                     event: TransferEventMsg::Progress(prog),
                                 }))
-                                .await;
+                                .await
+                                .is_err()
+                            {
+                                ctrl_cancel.cancel();
+                                return;
+                            }
                         }
                     }
                     TransferEvent::Conflict { info, respond } => {
-                        let _ = output
+                        if output
                             .send(Message::Backend(BackendEvent::Transfer {
                                 job_id,
                                 event: TransferEventMsg::Conflict { info, respond },
                             }))
-                            .await;
+                            .await
+                            .is_err()
+                        {
+                            ctrl_cancel.cancel();
+                            return;
+                        }
                     }
                     TransferEvent::Finished(prog) => {
                         saw_finished = true;
@@ -73,7 +86,6 @@ pub fn run_transfer(
                 }
             }
 
-            // Guarantee a terminal event even if the channel closed unexpectedly.
             if !saw_finished {
                 let _ = output
                     .send(Message::Backend(BackendEvent::Transfer {

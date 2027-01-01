@@ -34,6 +34,8 @@ pub enum ModalKey {
     Tab,
     ArrowUp,
     ArrowDown,
+    ArrowLeft,
+    ArrowRight,
     F2,
 }
 
@@ -151,9 +153,9 @@ pub enum UiAction {
         pane: PaneId,
         index: usize,
     },
-    ForceCloseTab {
+    ForceCloseTabById {
         pane: PaneId,
-        index: usize,
+        tab_id: rc_core::TabId,
     },
     CloseOtherTabs {
         pane: PaneId,
@@ -183,7 +185,7 @@ pub enum UiAction {
     },
     OpenTabAliasModal {
         pane: PaneId,
-        tab_index: usize,
+        tab_id: rc_core::TabId,
     },
     SetTabAliasText(String),
     SetTabAliasColor(TabColor),
@@ -287,7 +289,11 @@ pub enum UiAction {
         pane: PaneId,
         path: PathBuf,
     },
-    OpenNativeProperties(Vec<PathBuf>),
+    OpenPropertiesForCursor(PaneId),
+    OpenNativeProperties {
+        pane: PaneId,
+        paths: Vec<PathBuf>,
+    },
     OpenAbout {
         tab: usize,
     },
@@ -308,6 +314,7 @@ pub enum UiAction {
     SetSettingsDirsFirst(bool),
     SetSettingsShowSidebar(bool),
     SetSettingsConfirmTrashDelete(bool),
+    SetSettingsUseNativeIcons(bool),
     SetSettingsTabWidthMode(TabWidthMode),
     SetSettingsTabFixedWidth(f32),
     SetSettingsTabMultiRow(bool),
@@ -315,6 +322,8 @@ pub enum UiAction {
     SetSettingsEverythingInstance(String),
     SetSettingsCustomTerminal(String),
     ResetSettingsDefaults,
+    SettingsCancel,
+    SettingsSave,
     EnableDefaultFm,
     RestoreDefaultFm,
 
@@ -362,6 +371,7 @@ pub enum UiAction {
     },
     GestureStartSplitResize {
         origin_x: f32,
+        origin_y: f32,
     },
     GestureStartColumnResize {
         pane: PaneId,
@@ -385,6 +395,7 @@ pub enum UiAction {
     GestureHoverTab(Option<(PaneId, usize)>),
     GestureRelease {
         position: Point2,
+        button: DragButton,
         modifiers: DragModifiers,
     },
     GestureCancel,

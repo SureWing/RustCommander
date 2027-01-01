@@ -16,7 +16,7 @@ pub fn visible_range(total: usize, row_h: f32, offset_y: f32, viewport_h: f32) -
         return 0..0;
     }
     // Before the first on_scroll callback we don't know the viewport height yet.
-    let viewport_h = if viewport_h > 0.0 { viewport_h } else { 2000.0 };
+    let viewport_h = if viewport_h > 0.0 { viewport_h } else { 800.0 };
     let first = (offset_y.max(0.0) / row_h).floor() as usize;
     let count = (viewport_h / row_h).ceil() as usize + 1;
     let start = first.saturating_sub(OVERSCAN).min(total);

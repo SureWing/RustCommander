@@ -1,4 +1,7 @@
-//! Clickable breadcrumb path bar with collapsed segments, drives shortcut, and edit button.
+//! Clickable breadcrumb path bar with collapsed segments, Windows Prefix+RootDir
+//! merging, drives shortcut, and edit button.
+
+use std::path::Component;
 
 use iced::widget::{button, container, row, scrollable, space, text};
 use iced::{Alignment, Element, Length};
@@ -37,20 +40,57 @@ pub fn view(app: &App, pane: PaneId) -> Element<'_, Message> {
             );
         }
         VfsPath::VirtualList { title, .. } => {
-            bar_row = bar_row.push(text(format!("🔍 {title}")).size(12).color(pal.accent));
+            bar_row = bar_row.push(
+                text(format!("🔍 {title}"))
+                    .size(12)
+                    .color(pal.accent)
+                    .wrapping(text::Wrapping::None),
+            );
         }
         VfsPath::Local(path) => {
             let mut segments: Vec<(String, std::path::PathBuf)> = Vec::new();
             let mut acc = std::path::PathBuf::new();
-            for comp in path.components() {
-                acc.push(comp.as_os_str());
-                let label = comp.as_os_str().to_string_lossy().into_owned();
-                let label = if label.is_empty() { "/".into() } else { label };
-                segments.push((label, acc.clone()));
+            let mut comps = path.components().peekable();
+            while let Some(comp) = comps.next() {
+                match comp {
+                    // On Windows, merge `Prefix("C:")` + `RootDir("\\")` into a single `C:\` segment
+                    // so clicking the drive root never navigates to relative `C:`.
+                    Component::Prefix(p) => {
+                        acc.push(p.as_os_str());
+                        let mut label = p.as_os_str().to_string_lossy().into_owned();
+                        if let Some(Component::RootDir) = comps.peek() {
+                            if let Some(root) = comps.next() {
+                                acc.push(root.as_os_str());
+                                label.push_str(&root.as_os_str().to_string_lossy());
+                            }
+                        }
+                        segments.push((label, acc.clone()));
+                    }
+                    other => {
+                        acc.push(other.as_os_str());
+                        let label = other.as_os_str().to_string_lossy().into_owned();
+                        let label = if label.is_empty() { "/".into() } else { label };
+                        segments.push((label, acc.clone()));
+                    }
+                }
             }
+
             let (ellipsis_target, visible_segs) = collapse_breadcrumb_segments(&segments, 6);
-            let mut need_sep = false;
+            // Render root segment FIRST, then `…` (when collapsed), then remaining tail segments.
+            let mut seg_iter = visible_segs.into_iter();
+            if let Some((root_label, root_target)) = seg_iter.next() {
+                bar_row = bar_row.push(
+                    button(text(root_label).size(12).wrapping(text::Wrapping::None))
+                        .padding([2, 5])
+                        .style(theme::menu_item_button)
+                        .on_press(Message::Action(UiAction::NavigatePane {
+                            pane,
+                            path: VfsPath::Local(root_target),
+                        })),
+                );
+            }
             if let Some(parent_path) = ellipsis_target {
+                bar_row = bar_row.push(text("›").size(11).color(pal.text_muted));
                 bar_row = bar_row.push(
                     button(text("…").size(12).color(pal.text_muted))
                         .padding([2, 5])
@@ -60,13 +100,9 @@ pub fn view(app: &App, pane: PaneId) -> Element<'_, Message> {
                             path: VfsPath::Local(parent_path),
                         })),
                 );
-                need_sep = true;
             }
-            for (label, target) in visible_segs {
-                if need_sep {
-                    bar_row = bar_row.push(text("›").size(11).color(pal.text_muted));
-                }
-                need_sep = true;
+            for (label, target) in seg_iter {
+                bar_row = bar_row.push(text("›").size(11).color(pal.text_muted));
                 bar_row = bar_row.push(
                     button(text(label).size(12).wrapping(text::Wrapping::None))
                         .padding([2, 5])

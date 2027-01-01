@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 use flume::Sender;
 use rc_core::{
-    AppConfig, ArchiveFormat, ConflictDecision, HotlistConfig, KeymapConfig, PaneId, PersistedTabs,
-    PortablePaths, QuickJumpScope, SearchQuery, TabColor, TransferKind,
+    AppConfig, ArchiveFormat, ConflictDecision, HotlistConfig, KeymapConfig, Locale, PaneId,
+    PersistedTabs, PortablePaths, QuickJumpScope, SearchQuery, TabColor, TransferKind,
 };
 use rc_platform::{ClipboardOp, SendToTarget};
 use rc_vfs::VfsPath;
@@ -37,6 +37,7 @@ pub enum ModalFocusTarget {
 pub enum UiEffect {
     EnsureCursorVisible(PaneId),
     ScrollToTop(PaneId),
+    SwapViewports,
     Focus(ModalFocusTarget),
     SelectRange {
         target: ModalFocusTarget,
@@ -103,13 +104,14 @@ pub enum Effect {
     StartCompressZip {
         generation: u64,
         sources: Vec<PathBuf>,
-        output_zip: PathBuf,
         target_dir: PathBuf,
     },
     StartExtractArchive {
         generation: u64,
         archive_path: PathBuf,
-        dest_dir: PathBuf,
+        refresh_dir: PathBuf,
+        into_subfolder: bool,
+        locale: Locale,
         format: ArchiveFormat,
     },
 
@@ -159,7 +161,10 @@ pub enum Effect {
         bg_dir: Option<PathBuf>,
         extended_verbs: bool,
     },
-    NativeProperties(Vec<PathBuf>),
+    NativeProperties {
+        pane: PaneId,
+        paths: Vec<PathBuf>,
+    },
     StartExternalDrag(Vec<PathBuf>),
     BringWindowToFront,
 

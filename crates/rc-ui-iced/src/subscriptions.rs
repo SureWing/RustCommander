@@ -1,5 +1,5 @@
-//! Long-lived event sources: global keyboard, modal keyboard, window lifecycle,
-//! periodic drive refresh.
+//! Long-lived event sources: global keyboard, modal keyboard, live modifier & pointer
+//! tracking, window lifecycle, periodic drive refresh, and external-drop flush tick.
 
 use std::time::Duration;
 
@@ -12,14 +12,21 @@ use crate::state::UiAction;
 
 pub fn all(app: &App) -> Subscription<Message> {
     let gesture_active = !app.state.gesture.is_idle();
+    let has_pending_drop = app.has_pending_file_drops();
+
     let mut subs = vec![
         // Global shortcuts: only Status::Ignored events reach this stream.
         keyboard::listen().map(|event| Message::View(ViewEvent::Keyboard(event))),
-        // Track cursor position for accurate context menus, drag initiation, and marquee.
+        // Always track modifier changes and cursor position (dual-status so input focus
+        // never causes `current_modifiers` to drift).
         event::listen_with(|event, _status, _window| match event {
+            Event::Keyboard(k @ keyboard::Event::ModifiersChanged(_)) => {
+                Some(Message::View(ViewEvent::Keyboard(k)))
+            }
             Event::Mouse(m @ mouse::Event::CursorMoved { .. }) => {
                 Some(Message::View(ViewEvent::Mouse(m)))
             }
+            Event::Mouse(m @ mouse::Event::CursorLeft) => Some(Message::View(ViewEvent::Mouse(m))),
             _ => None,
         }),
         // Window lifecycle: geometry persistence, external file drop, focus loss recovery, close.
@@ -38,17 +45,34 @@ pub fn all(app: &App) -> Subscription<Message> {
     }
 
     if app.state.modal.is_open() {
-        // Dual-status channel so Esc/Enter/Tab/Arrows/F2 work even when a text_input has focus.
-        subs.push(event::listen_with(|event, _status, _window| {
+        // Only intercept modal keys when no `text_input` is already consuming them via
+        // IME or `on_submit` — except `Escape` / `Tab` / `F2` / `Arrows`.
+        subs.push(event::listen_with(|event, status, _window| {
             let Event::Keyboard(k_ev) = event else {
                 return None;
             };
-            keymap::map_modal_key(&k_ev).map(|mk| Message::Action(UiAction::ModalKey(mk)))
+            let mk = keymap::map_modal_key(&k_ev)?;
+            if matches!(
+                mk,
+                crate::state::ModalKey::Enter
+                    | crate::state::ModalKey::ArrowUp
+                    | crate::state::ModalKey::ArrowDown
+            ) && status == event::Status::Captured
+            {
+                return None;
+            }
+            Some(Message::Action(UiAction::ModalKey(mk)))
         }));
     }
 
-    // Long-lived watcher / single-instance IPC channels are polled via a lightweight tick
-    // only while a receiver is installed (zero extra thread overhead, clean lifecycle).
+    // Batch rapid `window::Event::FileDropped` events into a single transfer job.
+    if has_pending_drop {
+        subs.push(
+            time::every(Duration::from_millis(60))
+                .map(|_| Message::View(ViewEvent::FlushFileDrops)),
+        );
+    }
+
     if app.has_background_receivers() {
         subs.push(
             time::every(Duration::from_millis(80)).map(|_| Message::View(ViewEvent::PollChannels)),

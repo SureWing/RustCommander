@@ -51,19 +51,118 @@ fn quick_jump_hit_from_path(
 pub fn run_search(
     generation: u64,
     query: SearchQuery,
-    _everything_instance: Option<String>,
+    everything_instance: Option<String>,
     cancel: Arc<AtomicBool>,
 ) -> Task<Message> {
     Task::run(
         stream::channel(64, async move |mut output| {
-            let _ = output
+            // Try fast index search for filename-only queries when available.
+            if query.content_pattern.is_none() && query.include_subdirs {
+                let q_str = query.name_pattern.trim().to_string();
+                if !q_str.is_empty() {
+                    let root_bg = query.root.clone();
+                    let ev_bg = everything_instance.clone();
+                    let cancel_bg = Arc::clone(&cancel);
+                    let cs = query.case_sensitive;
+                    let rx_flag = query.use_regex;
+                    let max_r = query.max_results;
+                    let indexed = tokio::task::spawn_blocking(move || {
+                        rc_platform::search_index(
+                            &q_str,
+                            Some(&root_bg),
+                            cs,
+                            rx_flag,
+                            max_r,
+                            ev_bg.as_deref(),
+                            &cancel_bg,
+                        )
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if let Some((backend, hits)) = indexed {
+                        let _ = output
+                            .send(Message::Backend(BackendEvent::SearchEngineInfo {
+                                generation,
+                                engine: index_backend_to_engine(backend),
+                            }))
+                            .await;
+                        let matched = hits.len();
+                        for h in hits {
+                            if cancel.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            let name = h
+                                .path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            let (stem, extension) = rc_vfs::split_name_ext(&name, h.is_dir);
+                            let entry = rc_vfs::FileEntry {
+                                name,
+                                stem,
+                                extension,
+                                path: h.path,
+                                kind: if h.is_dir {
+                                    rc_vfs::EntryKind::Dir
+                                } else {
+                                    rc_vfs::EntryKind::File
+                                },
+                                size: 0,
+                                modified: None,
+                                created: None,
+                                accessed: None,
+                                unix_mode: None,
+                                flags: rc_vfs::FileFlags::empty(),
+                            };
+                            if output
+                                .send(Message::Backend(BackendEvent::Search {
+                                    generation,
+                                    event: SearchEvent::Hit(rc_core::SearchHit {
+                                        entry,
+                                        matched_line: None,
+                                        matched_preview: None,
+                                    }),
+                                }))
+                                .await
+                                .is_err()
+                            {
+                                cancel.store(true, Ordering::SeqCst);
+                                return;
+                            }
+                        }
+                        let _ = output
+                            .send(Message::Backend(BackendEvent::Search {
+                                generation,
+                                event: SearchEvent::Done {
+                                    scanned: matched,
+                                    matched,
+                                },
+                            }))
+                            .await;
+                        return;
+                    }
+                }
+            }
+
+            if output
                 .send(Message::Backend(BackendEvent::SearchEngineInfo {
                     generation,
                     engine: QuickJumpEngine::Builtin,
                 }))
-                .await;
+                .await
+                .is_err()
+            {
+                cancel.store(true, Ordering::SeqCst);
+                return;
+            }
 
-            let rx = BuiltinSearchEngine::spawn(query, cancel);
+            let cancel_w = Arc::clone(&cancel);
+            let rx = BuiltinSearchEngine::spawn(query, cancel_w);
             let mut saw_done = false;
             while let Ok(event) = rx.recv_async().await {
                 if matches!(event, SearchEvent::Done { .. } | SearchEvent::Error(_)) {
@@ -74,10 +173,11 @@ pub fn run_search(
                     .await
                     .is_err()
                 {
-                    break;
+                    cancel.store(true, Ordering::SeqCst);
+                    return;
                 }
             }
-            if !saw_done {
+            if !saw_done && !cancel.load(Ordering::Relaxed) {
                 let _ = output
                     .send(Message::Backend(BackendEvent::Search {
                         generation,
@@ -120,17 +220,32 @@ pub fn run_quick_jump(req: QuickJumpRequest, cancel: Arc<AtomicBool>) -> Task<Me
                 return;
             }
 
+            // Move hotlist/recent `is_dir()` stats off the async executor thread.
             let q_lower = q.to_lowercase();
-            let mut immediate_hits = Vec::new();
-            for p in req.hotlist_paths.iter().chain(req.recent_paths.iter()) {
-                let s = p.to_string_lossy().to_lowercase();
-                if s.contains(&q_lower) {
-                    immediate_hits.push(quick_jump_hit_from_path(
-                        p.clone(),
-                        p.is_dir(),
-                        req.current_dir.as_deref(),
-                    ));
+            let hot_recent: Vec<PathBuf> = req
+                .hotlist_paths
+                .into_iter()
+                .chain(req.recent_paths)
+                .filter(|p| p.to_string_lossy().to_lowercase().contains(&q_lower))
+                .collect();
+            let cur_for_imm = req.current_dir.clone();
+            let cancel_imm = Arc::clone(&cancel);
+            let immediate_hits = tokio::task::spawn_blocking(move || {
+                let mut out = Vec::new();
+                for p in hot_recent {
+                    if cancel_imm.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let is_dir = p.is_dir();
+                    out.push(quick_jump_hit_from_path(p, is_dir, cur_for_imm.as_deref()));
                 }
+                out
+            })
+            .await
+            .unwrap_or_default();
+
+            if cancel.load(Ordering::Relaxed) {
+                return;
             }
             if !immediate_hits.is_empty() {
                 let ranked = rank_and_dedup_quick_jump_hits(
@@ -139,23 +254,31 @@ pub fn run_quick_jump(req: QuickJumpRequest, cancel: Arc<AtomicBool>) -> Task<Me
                     &q,
                     120,
                 );
-                let _ = output
+                if output
                     .send(Message::Backend(BackendEvent::QuickJumpResults {
                         generation,
                         hits: ranked,
                         engine: QuickJumpEngine::Builtin,
                         done: false,
                     }))
-                    .await;
+                    .await
+                    .is_err()
+                {
+                    cancel.store(true, Ordering::SeqCst);
+                    return;
+                }
             }
 
             let scope_dir = match req.scope {
                 QuickJumpScope::AllDrives => None,
-                QuickJumpScope::CurrentDir => req.current_dir.clone(),
+                QuickJumpScope::CurrentDir => req.current_dir.clone().filter(|d| d.is_absolute()),
                 QuickJumpScope::CurrentDrive => req
                     .current_dir
                     .as_ref()
-                    .and_then(|d| d.ancestors().last().map(Path::to_path_buf)),
+                    .filter(|d| d.is_absolute())
+                    .and_then(|d| d.ancestors().last().map(Path::to_path_buf))
+                    // On POSIX, `/` as scope_dir defeats index-wide filtering.
+                    .filter(|root| cfg!(windows) || root != Path::new("/")),
             };
 
             let q_bg = q.clone();
@@ -181,7 +304,6 @@ pub fn run_quick_jump(req: QuickJumpRequest, cancel: Arc<AtomicBool>) -> Task<Me
                     return (index_backend_to_engine(backend), mapped);
                 }
 
-                // Fallback: builtin search scoped to current dir / home.
                 if cancel_bg.load(Ordering::Relaxed) {
                     return (QuickJumpEngine::Builtin, Vec::new());
                 }

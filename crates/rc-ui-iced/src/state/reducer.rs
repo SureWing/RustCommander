@@ -4,11 +4,11 @@
 use std::path::PathBuf;
 
 use rc_core::{
-    archive_stem, default_zip_output_path, detect_archive_format, generate_copy_name,
-    hits_to_virtual_entries, rename_stem_range, resolve_drop_intent, t, AppConfig,
-    ConflictDecision, DragButton, DragModifiers, DropIntent, DropTargetKind, FolderSizeStats,
-    Locale, PaneId, QuickJumpScope, SearchEvent, SearchQuery, SortDirection, SortField,
-    TabCloseResult, TabId, TextKey, ThemeMode, TransferKind, TransferStatus,
+    detect_archive_format, hits_to_virtual_entries, rename_stem_range, resolve_drop_intent, t,
+    AppConfig, ConflictChoice, ConflictDecision, DragButton, DragModifiers, DropIntent,
+    DropTargetKind, FolderSizeStats, Locale, PaneId, QuickJumpScope, SearchEvent, SearchQuery,
+    SortDirection, SortField, TabCloseResult, TabId, TextKey, ThemeMode, TransferKind,
+    TransferStatus,
 };
 use rc_platform::{ClipboardOp, DriveKind};
 use rc_vfs::{EntryKind, FileEntry, FileFlags, VfsPath};
@@ -71,7 +71,7 @@ pub fn reduce(state: &mut AppState, action: UiAction) -> Vec<Effect> {
                 &mut state.quick_filter_open.0,
                 &mut state.quick_filter_open.1,
             );
-            let mut effects = vec![];
+            let mut effects = vec![Effect::Ui(UiEffect::SwapViewports)];
             push_watch_and_persist(state, &mut effects);
             effects
         }
@@ -82,7 +82,10 @@ pub fn reduce(state: &mut AppState, action: UiAction) -> Vec<Effect> {
         UiAction::OpenDirInLeftFromRightCursor => {
             if let Some(entry) = state.pane(PaneId::Right).cursor_entry().cloned() {
                 if entry.is_dir() {
-                    return navigate_pane(state, PaneId::Left, VfsPath::Local(entry.path));
+                    let prev_active = state.model.active;
+                    let effects = navigate_pane(state, PaneId::Left, VfsPath::Local(entry.path));
+                    state.model.active = prev_active;
+                    return effects;
                 }
             }
             vec![]
@@ -90,7 +93,10 @@ pub fn reduce(state: &mut AppState, action: UiAction) -> Vec<Effect> {
         UiAction::OpenDirInRightFromLeftCursor => {
             if let Some(entry) = state.pane(PaneId::Left).cursor_entry().cloned() {
                 if entry.is_dir() {
-                    return navigate_pane(state, PaneId::Right, VfsPath::Local(entry.path));
+                    let prev_active = state.model.active;
+                    let effects = navigate_pane(state, PaneId::Right, VfsPath::Local(entry.path));
+                    state.model.active = prev_active;
+                    return effects;
                 }
             }
             vec![]
@@ -111,7 +117,12 @@ pub fn reduce(state: &mut AppState, action: UiAction) -> Vec<Effect> {
             state.model.active = pane;
             if state.pane_mut(pane).tabs.go_back().is_some() {
                 reset_pane_selection(state, pane);
-                let mut effects = vec![reload(state, pane)];
+                state.pane_mut(pane).cursor_index = 0;
+                state.pane_mut(pane).rebuild_visible_indices();
+                let has_qf = !state.pane(pane).quick_filter().is_empty();
+                state.set_quick_filter_open(pane, has_qf);
+                let mut effects =
+                    vec![reload(state, pane), Effect::Ui(UiEffect::ScrollToTop(pane))];
                 push_watch_and_persist(state, &mut effects);
                 effects
             } else {
@@ -122,7 +133,12 @@ pub fn reduce(state: &mut AppState, action: UiAction) -> Vec<Effect> {
             state.model.active = pane;
             if state.pane_mut(pane).tabs.go_forward().is_some() {
                 reset_pane_selection(state, pane);
-                let mut effects = vec![reload(state, pane)];
+                state.pane_mut(pane).cursor_index = 0;
+                state.pane_mut(pane).rebuild_visible_indices();
+                let has_qf = !state.pane(pane).quick_filter().is_empty();
+                state.set_quick_filter_open(pane, has_qf);
+                let mut effects =
+                    vec![reload(state, pane), Effect::Ui(UiEffect::ScrollToTop(pane))];
                 push_watch_and_persist(state, &mut effects);
                 effects
             } else {
@@ -189,8 +205,9 @@ pub fn reduce(state: &mut AppState, action: UiAction) -> Vec<Effect> {
             shift,
         } => {
             state.model.active = pane;
+            let on_drives = matches!(state.pane(pane).current_path(), VfsPath::Drives);
             let p = state.pane_mut(pane);
-            apply_row_click(p, index, ctrl, shift);
+            apply_row_click(p, index, ctrl && !on_drives, shift && !on_drives);
             vec![]
         }
         UiAction::RowDoubleClicked { pane, index } => {
@@ -241,6 +258,9 @@ pub fn reduce(state: &mut AppState, action: UiAction) -> Vec<Effect> {
             if q.pop().is_some() {
                 state.pane_mut(active).set_quick_filter(q);
                 vec![]
+            } else if state.is_quick_filter_visible(active) {
+                state.set_quick_filter_open(active, false);
+                vec![Effect::Ui(UiEffect::Focus(ModalFocusTarget::MainWindow))]
             } else {
                 reduce(state, UiAction::GoUp(active))
             }
@@ -257,6 +277,7 @@ pub fn reduce(state: &mut AppState, action: UiAction) -> Vec<Effect> {
             ))]
         }
         UiAction::SortBy { pane, field } => {
+            state.model.active = pane;
             let locale = state.config.locale;
             let dirs_first = state.config.dirs_first;
             let p = state.pane_mut(pane);
@@ -367,7 +388,7 @@ pub fn reduce(state: &mut AppState, action: UiAction) -> Vec<Effect> {
         }
         UiAction::SetSplitRatio(ratio) => {
             if ratio.is_finite() {
-                state.config.split_ratio = ratio.clamp(0.15, 0.85);
+                state.config.split_ratio = ratio.clamp(0.2, 0.8);
             }
             persist_only(state)
         }
@@ -393,6 +414,7 @@ pub fn reduce(state: &mut AppState, action: UiAction) -> Vec<Effect> {
 
         // ---- Tabs ------------------------------------------------------------------
         UiAction::NewTab(pane) => {
+            state.model.active = pane;
             let p = state.pane(pane).current_path().clone();
             open_tab_at(state, pane, p)
         }
@@ -401,7 +423,12 @@ pub fn reduce(state: &mut AppState, action: UiAction) -> Vec<Effect> {
             state.model.active = pane;
             if state.pane_mut(pane).tabs.click_tab_header(index) {
                 reset_pane_selection(state, pane);
-                let mut effects = vec![reload(state, pane)];
+                state.pane_mut(pane).cursor_index = 0;
+                state.pane_mut(pane).rebuild_visible_indices();
+                let has_qf = !state.pane(pane).quick_filter().is_empty();
+                state.set_quick_filter_open(pane, has_qf);
+                let mut effects =
+                    vec![reload(state, pane), Effect::Ui(UiEffect::ScrollToTop(pane))];
                 push_watch_and_persist(state, &mut effects);
                 effects
             } else {
@@ -411,7 +438,14 @@ pub fn reduce(state: &mut AppState, action: UiAction) -> Vec<Effect> {
         UiAction::CycleTab { delta } => {
             if state.pane_mut(active).tabs.cycle_tab(delta) {
                 reset_pane_selection(state, active);
-                let mut effects = vec![reload(state, active)];
+                state.pane_mut(active).cursor_index = 0;
+                state.pane_mut(active).rebuild_visible_indices();
+                let has_qf = !state.pane(active).quick_filter().is_empty();
+                state.set_quick_filter_open(active, has_qf);
+                let mut effects = vec![
+                    reload(state, active),
+                    Effect::Ui(UiEffect::ScrollToTop(active)),
+                ];
                 push_watch_and_persist(state, &mut effects);
                 effects
             } else {
@@ -419,56 +453,75 @@ pub fn reduce(state: &mut AppState, action: UiAction) -> Vec<Effect> {
             }
         }
         UiAction::RequestCloseTab { pane, index } => {
-            let is_locked = state
-                .pane(pane)
-                .tabs
-                .tabs()
-                .get(index)
-                .is_some_and(|t| t.lock_mode.is_locked());
+            let maybe_tab = state.pane(pane).tabs.tabs().get(index);
+            let is_locked = maybe_tab.is_some_and(|t| t.lock_mode.is_locked());
             if is_locked && state.pane(pane).tabs.tabs().len() > 1 {
-                let title = state
-                    .pane(pane)
-                    .tabs
-                    .tabs()
-                    .get(index)
-                    .map(|t| localized_tab_title(t, state.config.locale))
-                    .unwrap_or_default();
-                return open_modal(
-                    state,
-                    ModalState::ConfirmCloseLockedTab {
-                        pane,
-                        tab_index: index,
-                        title,
-                    },
-                );
+                if let Some(tab) = maybe_tab {
+                    let tab_id = tab.id;
+                    let title = localized_tab_title(tab, state.config.locale);
+                    return open_modal(
+                        state,
+                        ModalState::ConfirmCloseLockedTab {
+                            pane,
+                            tab_id,
+                            title,
+                        },
+                    );
+                }
             }
             match state.pane_mut(pane).tabs.close_tab(index) {
                 TabCloseResult::Closed(_) => {
+                    state.retain_live_virtual_lists();
                     reset_pane_selection(state, pane);
-                    let mut effects = vec![reload(state, pane)];
+                    state.pane_mut(pane).cursor_index = 0;
+                    state.pane_mut(pane).rebuild_visible_indices();
+                    let has_qf = !state.pane(pane).quick_filter().is_empty();
+                    state.set_quick_filter_open(pane, has_qf);
+                    let mut effects =
+                        vec![reload(state, pane), Effect::Ui(UiEffect::ScrollToTop(pane))];
                     push_watch_and_persist(state, &mut effects);
                     effects
                 }
                 _ => vec![],
             }
         }
-        UiAction::ForceCloseTab { pane, index } => {
+        UiAction::ForceCloseTabById { pane, tab_id } => {
             let mut effects = vec![];
-            if matches!(
-                state.pane_mut(pane).tabs.force_close_tab(index),
-                TabCloseResult::Closed(_)
-            ) {
-                reset_pane_selection(state, pane);
-                effects.push(reload(state, pane));
-                push_watch_and_persist(state, &mut effects);
+            if let Some(index) = state
+                .pane(pane)
+                .tabs
+                .tabs()
+                .iter()
+                .position(|t| t.id == tab_id)
+            {
+                if matches!(
+                    state.pane_mut(pane).tabs.force_close_tab(index),
+                    TabCloseResult::Closed(_)
+                ) {
+                    state.retain_live_virtual_lists();
+                    reset_pane_selection(state, pane);
+                    state.pane_mut(pane).cursor_index = 0;
+                    state.pane_mut(pane).rebuild_visible_indices();
+                    let has_qf = !state.pane(pane).quick_filter().is_empty();
+                    state.set_quick_filter_open(pane, has_qf);
+                    effects.push(reload(state, pane));
+                    effects.push(Effect::Ui(UiEffect::ScrollToTop(pane)));
+                    push_watch_and_persist(state, &mut effects);
+                }
             }
             effects.extend(close_modal(state));
             effects
         }
         UiAction::CloseOtherTabs { pane, keep_index } => {
             if state.pane_mut(pane).tabs.close_other_tabs(keep_index) > 0 {
+                state.retain_live_virtual_lists();
                 reset_pane_selection(state, pane);
-                let mut effects = vec![reload(state, pane)];
+                state.pane_mut(pane).cursor_index = 0;
+                state.pane_mut(pane).rebuild_visible_indices();
+                let has_qf = !state.pane(pane).quick_filter().is_empty();
+                state.set_quick_filter_open(pane, has_qf);
+                let mut effects =
+                    vec![reload(state, pane), Effect::Ui(UiEffect::ScrollToTop(pane))];
                 push_watch_and_persist(state, &mut effects);
                 effects
             } else {
@@ -477,8 +530,14 @@ pub fn reduce(state: &mut AppState, action: UiAction) -> Vec<Effect> {
         }
         UiAction::CloseTabsToRight { pane, from_index } => {
             if state.pane_mut(pane).tabs.close_tabs_to_right(from_index) > 0 {
+                state.retain_live_virtual_lists();
                 reset_pane_selection(state, pane);
-                let mut effects = vec![reload(state, pane)];
+                state.pane_mut(pane).cursor_index = 0;
+                state.pane_mut(pane).rebuild_visible_indices();
+                let has_qf = !state.pane(pane).quick_filter().is_empty();
+                state.set_quick_filter_open(pane, has_qf);
+                let mut effects =
+                    vec![reload(state, pane), Effect::Ui(UiEffect::ScrollToTop(pane))];
                 push_watch_and_persist(state, &mut effects);
                 effects
             } else {
@@ -517,11 +576,21 @@ pub fn reduce(state: &mut AppState, action: UiAction) -> Vec<Effect> {
             }
         }
         UiAction::SetTabLockMode { pane, index, mode } => {
-            if let Some(tab) = state.pane_mut(pane).tabs.tabs().get(index).map(|t| t.id) {
-                if let Some(t) = state.pane_mut(pane).tabs.tab_by_id_mut(tab) {
+            let is_active_tab = index == state.pane(pane).tabs.active_index();
+            let old_path = is_active_tab.then(|| state.pane(pane).current_path().clone());
+            if let Some(tab_id) = state.pane(pane).tabs.tabs().get(index).map(|t| t.id) {
+                if let Some(t) = state.pane_mut(pane).tabs.tab_by_id_mut(tab_id) {
                     t.set_lock_mode(mode);
                 }
-                let mut effects = vec![reload(state, pane)];
+                let mut effects = vec![];
+                if let Some(prev) = old_path {
+                    if *state.pane(pane).current_path() != prev {
+                        reset_pane_selection(state, pane);
+                        effects.push(reload(state, pane));
+                        push_watch_and_persist(state, &mut effects);
+                        return effects;
+                    }
+                }
                 push_persist(state, &mut effects);
                 return effects;
             }
@@ -541,8 +610,8 @@ pub fn reduce(state: &mut AppState, action: UiAction) -> Vec<Effect> {
             target_index,
             clone,
         ),
-        UiAction::OpenTabAliasModal { pane, tab_index } => {
-            let Some(tab) = state.pane(pane).tabs.tabs().get(tab_index) else {
+        UiAction::OpenTabAliasModal { pane, tab_id } => {
+            let Some(tab) = state.pane(pane).tabs.tab_by_id(tab_id) else {
                 return vec![];
             };
             let text = tab.alias.clone().unwrap_or_default();
@@ -551,7 +620,7 @@ pub fn reduce(state: &mut AppState, action: UiAction) -> Vec<Effect> {
                 state,
                 ModalState::TabAlias {
                     pane,
-                    tab_index,
+                    tab_id,
                     text,
                     color,
                 },
@@ -576,18 +645,15 @@ pub fn reduce(state: &mut AppState, action: UiAction) -> Vec<Effect> {
         UiAction::SubmitTabAlias => {
             if let ModalState::TabAlias {
                 pane,
-                tab_index,
+                tab_id,
                 text,
                 color,
             } = state.modal.clone()
             {
-                let id = state.pane(pane).tabs.tabs().get(tab_index).map(|t| t.id);
-                if let Some(id) = id {
-                    if let Some(tab) = state.pane_mut(pane).tabs.tab_by_id_mut(id) {
-                        let trimmed = text.trim();
-                        tab.alias = (!trimmed.is_empty()).then(|| trimmed.to_string());
-                        tab.color = color;
-                    }
+                if let Some(tab) = state.pane_mut(pane).tabs.tab_by_id_mut(tab_id) {
+                    let trimmed = text.trim();
+                    tab.alias = (!trimmed.is_empty()).then(|| trimmed.to_string());
+                    tab.color = color;
                 }
                 let mut effects = close_modal(state);
                 push_persist(state, &mut effects);
@@ -617,15 +683,22 @@ pub fn reduce(state: &mut AppState, action: UiAction) -> Vec<Effect> {
         }
         UiAction::ConflictChoose(choice) => {
             if let ModalState::Conflict {
+                info,
                 respond,
                 apply_to_all,
-                ..
             } = state.modal.clone()
             {
+                let job_id = info.job_id;
                 let decision = ConflictDecision {
                     choice,
                     apply_to_all,
                 };
+                if choice == ConflictChoice::Cancel {
+                    state
+                        .transfer
+                        .pending_conflicts
+                        .retain(|c| c.info.job_id != job_id);
+                }
                 let effects = vec![Effect::RespondConflict { respond, decision }];
                 if let Some(next) = state.transfer.pending_conflicts.pop_front() {
                     state.modal = ModalState::Conflict {
@@ -658,7 +731,12 @@ pub fn reduce(state: &mut AppState, action: UiAction) -> Vec<Effect> {
             pane,
             paths,
             permanent,
-        } => request_delete_paths(state, pane, paths, permanent),
+        } => {
+            if matches!(state.pane(pane).current_path(), VfsPath::Drives) {
+                return vec![];
+            }
+            request_delete_paths(state, pane, paths, permanent)
+        }
         UiAction::ConfirmDeleteExecute => {
             if let ModalState::ConfirmDelete {
                 pane,
@@ -685,11 +763,12 @@ pub fn reduce(state: &mut AppState, action: UiAction) -> Vec<Effect> {
             if paths.is_empty() {
                 return vec![];
             }
-            if op == ClipboardOp::Cut {
-                state.cut_paths = paths.iter().cloned().collect();
+            // Commit `cut_paths` only after `ClipboardWritten { result: Ok(()) }`.
+            state.pending_cut_paths = if op == ClipboardOp::Cut {
+                Some(paths.iter().cloned().collect())
             } else {
-                state.cut_paths.clear();
-            }
+                Some(std::collections::HashSet::new())
+            };
             vec![Effect::CopyToClipboard { paths, op }]
         }
         UiAction::ClipboardPaste => {
@@ -735,10 +814,19 @@ pub fn reduce(state: &mut AppState, action: UiAction) -> Vec<Effect> {
             effects
         }
         UiAction::CompressToZip { pane, target } => {
-            let mut sources = state.pane(pane).explicit_selection_in_order();
-            if sources.is_empty() {
-                sources.push(target.clone());
+            if state.transfer.active_archive.is_some() {
+                return show_toast(
+                    state,
+                    "Another archive operation is already running".into(),
+                    false,
+                );
             }
+            let sel = state.pane(pane).explicit_selection_in_order();
+            let sources = if sel.contains(&target) {
+                sel
+            } else {
+                vec![target.clone()]
+            };
             let target_dir = state
                 .pane(pane)
                 .current_path()
@@ -746,16 +834,13 @@ pub fn reduce(state: &mut AppState, action: UiAction) -> Vec<Effect> {
                 .map(PathBuf::from)
                 .or_else(|| target.parent().map(Path::to_path_buf))
                 .unwrap_or_else(super::default_start_dir);
-            let output_zip = default_zip_output_path(&sources, &target_dir);
+            let archive_name = drop_name(&target);
             let gen = state.generations.bump_archive();
             state.transfer.active_archive = Some(ActiveArchiveState {
                 generation: gen,
                 progress: rc_core::ArchiveProgress {
                     is_compress: true,
-                    archive_name: output_zip
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
+                    archive_name,
                     current_file: String::new(),
                     bytes_done: 0,
                     bytes_total: 0,
@@ -768,7 +853,6 @@ pub fn reduce(state: &mut AppState, action: UiAction) -> Vec<Effect> {
             vec![Effect::StartCompressZip {
                 generation: gen,
                 sources,
-                output_zip,
                 target_dir,
             }]
         }
@@ -776,33 +860,26 @@ pub fn reduce(state: &mut AppState, action: UiAction) -> Vec<Effect> {
             archive_path,
             into_subfolder,
         } => {
+            if state.transfer.active_archive.is_some() {
+                return show_toast(
+                    state,
+                    "Another archive operation is already running".into(),
+                    false,
+                );
+            }
             let Some(format) = detect_archive_format(&archive_path) else {
                 return show_toast(state, "Unsupported archive format".into(), true);
             };
-            let parent = archive_path
+            let refresh_dir = archive_path
                 .parent()
                 .map(Path::to_path_buf)
                 .unwrap_or_else(super::default_start_dir);
-            let dest_dir = if into_subfolder {
-                let stem = archive_stem(&archive_path);
-                let mut candidate = parent.join(&stem);
-                if candidate.exists() {
-                    let unique = generate_copy_name(&parent, &stem, true, state.config.locale);
-                    candidate = parent.join(unique);
-                }
-                candidate
-            } else {
-                parent.clone()
-            };
             let gen = state.generations.bump_archive();
             state.transfer.active_archive = Some(ActiveArchiveState {
                 generation: gen,
                 progress: rc_core::ArchiveProgress {
                     is_compress: false,
-                    archive_name: archive_path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
+                    archive_name: drop_name(&archive_path),
                     current_file: String::new(),
                     bytes_done: 0,
                     bytes_total: 0,
@@ -810,12 +887,14 @@ pub fn reduce(state: &mut AppState, action: UiAction) -> Vec<Effect> {
                     files_total: 0,
                     indeterminate: true,
                 },
-                target_dir: dest_dir.clone(),
+                target_dir: refresh_dir.clone(),
             });
             vec![Effect::StartExtractArchive {
                 generation: gen,
                 archive_path,
-                dest_dir,
+                refresh_dir,
+                into_subfolder,
+                locale: state.config.locale,
                 format,
             }]
         }
@@ -842,7 +921,12 @@ pub fn reduce(state: &mut AppState, action: UiAction) -> Vec<Effect> {
             pane,
             target,
             is_dir,
-        } => open_rename_modal(state, pane, target, is_dir),
+        } => {
+            if matches!(state.pane(pane).current_path(), VfsPath::Drives) {
+                return vec![];
+            }
+            open_rename_modal(state, pane, target, is_dir)
+        }
         UiAction::ToggleRenameStemSelection => {
             if let ModalState::Rename {
                 is_dir,
@@ -1106,7 +1190,11 @@ pub fn reduce(state: &mut AppState, action: UiAction) -> Vec<Effect> {
                 format!("Search: {}", name_query.trim())
             };
             let entries = hits_to_virtual_entries(hits);
-            let id = format!("search-{}", state.generations.search);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let id = format!("search-{}-{nanos}", state.generations.search);
             state.virtual_lists.insert(id.clone(), entries);
             let vfs_path = VfsPath::VirtualList { id, title };
             let mut effects = close_modal(state);
@@ -1330,7 +1418,24 @@ pub fn reduce(state: &mut AppState, action: UiAction) -> Vec<Effect> {
             }
             effects
         }
-        UiAction::OpenNativeProperties(paths) => vec![Effect::NativeProperties(paths)],
+        UiAction::OpenPropertiesForCursor(pane) => {
+            if matches!(state.pane(pane).current_path(), VfsPath::Drives) {
+                return vec![];
+            }
+            let Some(entry) = state.pane(pane).cursor_entry().cloned() else {
+                return vec![];
+            };
+            reduce(
+                state,
+                UiAction::OpenProperties {
+                    pane,
+                    path: entry.path,
+                },
+            )
+        }
+        UiAction::OpenNativeProperties { pane, paths } => {
+            vec![Effect::NativeProperties { pane, paths }]
+        }
         UiAction::OpenAbout { tab } => open_modal(state, ModalState::About { active_tab: tab }),
         UiAction::SetAboutTab(tab) => {
             if let ModalState::About { active_tab } = &mut state.modal {
@@ -1345,6 +1450,7 @@ pub fn reduce(state: &mut AppState, action: UiAction) -> Vec<Effect> {
                 list_font: state.config.list_font_family.clone(),
                 everything_instance: state.config.everything_instance.clone().unwrap_or_default(),
                 custom_terminal: state.config.custom_terminal.clone().unwrap_or_default(),
+                initial_config: Box::new(state.config.clone()),
             };
             open_modal(state, ModalState::Settings(draft))
         }
@@ -1358,14 +1464,12 @@ pub fn reduce(state: &mut AppState, action: UiAction) -> Vec<Effect> {
             if let ModalState::Settings(d) = &mut state.modal {
                 d.ui_font = v.clone();
             }
-            if !v.trim().is_empty() {
-                state.config.ui_font_family = v.trim().to_string();
-            }
+            state.config.ui_font_family = v.trim().to_string();
             vec![]
         }
         UiAction::SetSettingsUiFontSize(v) => {
             if v.is_finite() {
-                state.config.ui_font_size = v.clamp(10.0, 24.0);
+                state.config.ui_font_size = v.clamp(10.0, 20.0);
             }
             vec![]
         }
@@ -1373,9 +1477,7 @@ pub fn reduce(state: &mut AppState, action: UiAction) -> Vec<Effect> {
             if let ModalState::Settings(d) = &mut state.modal {
                 d.list_font = v.clone();
             }
-            if !v.trim().is_empty() {
-                state.config.list_font_family = v.trim().to_string();
-            }
+            state.config.list_font_family = v.trim().to_string();
             vec![]
         }
         UiAction::SetSettingsListFontSize(v) => {
@@ -1392,7 +1494,7 @@ pub fn reduce(state: &mut AppState, action: UiAction) -> Vec<Effect> {
         }
         UiAction::SetSettingsTheme(t_mode) => {
             state.config.theme = t_mode;
-            persist_only(state)
+            vec![]
         }
         UiAction::SetSettingsLocale(locale) => {
             state.config.locale = locale;
@@ -1400,28 +1502,26 @@ pub fn reduce(state: &mut AppState, action: UiAction) -> Vec<Effect> {
             let rspec = state.model.right.sort_spec;
             state.model.left.resort_with_locale(lspec, locale);
             state.model.right.resort_with_locale(rspec, locale);
-            persist_only(state)
+            vec![]
         }
         UiAction::SetSettingsSplitLayout(layout) => {
             state.config.split_layout = layout;
             state.model.split = layout;
-            persist_only(state)
+            vec![]
         }
         UiAction::SetSettingsHitTestMode(m) => {
             state.config.hit_test_mode = m;
-            persist_only(state)
+            vec![]
         }
         UiAction::SetSettingsExtMode(m) => {
             state.config.ext_column_mode = m;
-            persist_only(state)
+            vec![]
         }
         UiAction::SetSettingsShowHidden(v) => {
             state.config.show_hidden = v;
             state.model.left.show_hidden = v;
             state.model.right.show_hidden = v;
-            let mut effects = vec![reload(state, PaneId::Left), reload(state, PaneId::Right)];
-            push_persist(state, &mut effects);
-            effects
+            vec![reload(state, PaneId::Left), reload(state, PaneId::Right)]
         }
         UiAction::SetSettingsDirsFirst(v) => {
             state.config.dirs_first = v;
@@ -1432,33 +1532,37 @@ pub fn reduce(state: &mut AppState, action: UiAction) -> Vec<Effect> {
             let mut rspec = state.model.right.sort_spec;
             rspec.dirs_first = v;
             state.model.right.resort_with_locale(rspec, loc);
-            persist_only(state)
+            vec![]
         }
         UiAction::SetSettingsShowSidebar(v) => {
             state.config.show_sidebar = v;
-            persist_only(state)
+            vec![]
         }
         UiAction::SetSettingsConfirmTrashDelete(v) => {
             state.config.confirm_trash_delete = v;
-            persist_only(state)
+            vec![]
+        }
+        UiAction::SetSettingsUseNativeIcons(v) => {
+            state.config.use_native_icons = v;
+            vec![]
         }
         UiAction::SetSettingsTabWidthMode(m) => {
             state.config.tab_width_mode = m;
-            persist_only(state)
+            vec![]
         }
         UiAction::SetSettingsTabFixedWidth(v) => {
             if v.is_finite() {
-                state.config.tab_fixed_width = v.clamp(80.0, 320.0);
+                state.config.tab_fixed_width = v.clamp(90.0, 320.0);
             }
             vec![]
         }
         UiAction::SetSettingsTabMultiRow(v) => {
             state.config.tab_multi_row = v;
-            persist_only(state)
+            vec![]
         }
         UiAction::SetSettingsWindowStartMode(m) => {
             state.config.window_start_mode = m;
-            persist_only(state)
+            vec![]
         }
         UiAction::SetSettingsEverythingInstance(v) => {
             if let ModalState::Settings(d) = &mut state.modal {
@@ -1486,16 +1590,23 @@ pub fn reduce(state: &mut AppState, action: UiAction) -> Vec<Effect> {
             state.model.split = state.config.split_layout;
             state.model.left.show_hidden = state.config.show_hidden;
             state.model.right.show_hidden = state.config.show_hidden;
+            let loc = state.config.locale;
+            let mut lspec = state.model.left.sort_spec;
+            lspec.dirs_first = state.config.dirs_first;
+            state.model.left.resort_with_locale(lspec, loc);
+            let mut rspec = state.model.right.sort_spec;
+            rspec.dirs_first = state.config.dirs_first;
+            state.model.right.resort_with_locale(rspec, loc);
             if let ModalState::Settings(d) = &mut state.modal {
                 d.ui_font = state.config.ui_font_family.clone();
                 d.list_font = state.config.list_font_family.clone();
                 d.everything_instance.clear();
                 d.custom_terminal.clear();
             }
-            let mut effects = vec![reload(state, PaneId::Left), reload(state, PaneId::Right)];
-            push_persist(state, &mut effects);
-            effects
+            vec![reload(state, PaneId::Left), reload(state, PaneId::Right)]
         }
+        UiAction::SettingsCancel => close_modal_inner(state, false),
+        UiAction::SettingsSave => close_modal_inner(state, true),
         UiAction::EnableDefaultFm => vec![Effect::EnableDefaultFm],
         UiAction::RestoreDefaultFm => vec![Effect::RestoreDefaultFm],
 
@@ -1506,6 +1617,19 @@ pub fn reduce(state: &mut AppState, action: UiAction) -> Vec<Effect> {
             position,
         } => {
             state.model.active = pane;
+            // Right-clicking an unselected item must target ONLY that item (never old selection).
+            if let super::modal::ContextMenuKind::Item { target, .. } = &kind {
+                let p = state.pane_mut(pane);
+                if !p.selected_paths.contains(target) {
+                    p.selected_paths.clear();
+                    let found_idx = p.visible_entries().position(|e| &e.path == target);
+                    if let Some(idx) = found_idx {
+                        p.cursor_index = idx;
+                        p.selection_anchor = Some(idx);
+                    }
+                    p.selected_paths.insert(target.clone());
+                }
+            }
             open_modal(
                 state,
                 ModalState::ContextMenu {
@@ -1526,7 +1650,31 @@ pub fn reduce(state: &mut AppState, action: UiAction) -> Vec<Effect> {
         }],
         UiAction::InvokeSendTo { target, paths } => {
             let mut effects = close_modal(state);
-            effects.push(Effect::InvokeSendTo { target, paths });
+            match target.kind {
+                rc_platform::SendToKind::CompressedFolder => {
+                    if let Some(first) = paths.first().cloned() {
+                        effects.extend(reduce(
+                            state,
+                            UiAction::CompressToZip {
+                                pane: state.model.active,
+                                target: first,
+                            },
+                        ));
+                    }
+                }
+                rc_platform::SendToKind::DocumentsFolder => {
+                    if let Some(docs) = rc_platform::user_documents_dir() {
+                        effects.extend(start_transfer(state, TransferKind::Copy, paths, docs));
+                    } else {
+                        effects.extend(show_toast(
+                            state,
+                            "Documents folder unavailable".into(),
+                            true,
+                        ));
+                    }
+                }
+                _ => effects.push(Effect::InvokeSendTo { target, paths }),
+            }
             effects
         }
         UiAction::OpenSendToFolder => {
@@ -1588,6 +1736,15 @@ pub fn reduce(state: &mut AppState, action: UiAction) -> Vec<Effect> {
             // Auto-recover from any stuck gesture on a new press.
             state.gesture.reset();
             state.model.active = pane;
+            let on_drives = matches!(state.pane(pane).current_path(), VfsPath::Drives);
+            if on_drives {
+                let p_mut = state.pane_mut(pane);
+                if index < p_mut.visible_len() {
+                    p_mut.cursor_index = index;
+                    p_mut.selection_anchor = Some(index);
+                }
+                return vec![];
+            }
             let p = state.pane(pane);
             let Some(entry) = p.visible_entries().nth(index) else {
                 return vec![];
@@ -1623,6 +1780,9 @@ pub fn reduce(state: &mut AppState, action: UiAction) -> Vec<Effect> {
         } => {
             state.gesture.reset();
             state.model.active = pane;
+            if matches!(state.pane(pane).current_path(), VfsPath::Drives) {
+                return vec![];
+            }
             let base = state.pane(pane).selected_paths.clone();
             state.gesture = GestureState::PressingBlank {
                 pane,
@@ -1654,9 +1814,10 @@ pub fn reduce(state: &mut AppState, action: UiAction) -> Vec<Effect> {
             };
             vec![]
         }
-        UiAction::GestureStartSplitResize { origin_x } => {
+        UiAction::GestureStartSplitResize { origin_x, origin_y } => {
             state.gesture = GestureState::ResizingSplit {
                 origin_x,
+                origin_y,
                 initial_ratio: state.config.split_ratio,
             };
             vec![]
@@ -1745,8 +1906,9 @@ pub fn reduce(state: &mut AppState, action: UiAction) -> Vec<Effect> {
         }
         UiAction::GestureRelease {
             position,
+            button,
             modifiers,
-        } => handle_gesture_release(state, position, modifiers),
+        } => handle_gesture_release(state, position, button, modifiers),
         UiAction::GestureCancel => {
             state.gesture.reset();
             vec![]
@@ -1816,15 +1978,22 @@ pub fn reduce(state: &mut AppState, action: UiAction) -> Vec<Effect> {
             state.gesture.reset();
             vec![]
         }
-        UiAction::WindowCloseRequested => {
-            let mut effects = persist_only(state);
-            effects.push(Effect::Ui(UiEffect::Quit));
-            effects
-        }
-        UiAction::Quit => {
-            let mut effects = persist_only(state);
-            effects.push(Effect::Ui(UiEffect::Quit));
-            effects
+        UiAction::WindowCloseRequested | UiAction::Quit => {
+            if state.transfer.active.is_some()
+                || state.transfer.active_archive.is_some()
+                || matches!(state.modal, ModalState::Conflict { .. })
+            {
+                return show_toast(
+                    state,
+                    "Wait for or cancel active transfers before closing".into(),
+                    true,
+                );
+            }
+            if !state.persist_enabled {
+                return vec![Effect::Ui(UiEffect::Quit)];
+            }
+            state.closing = true;
+            persist_only(state)
         }
     }
 }
@@ -1932,14 +2101,40 @@ pub fn apply(state: &mut AppState, event: BackendEvent) -> Vec<Effect> {
                 if state.cut_paths.remove(&old_path) {
                     state.cut_paths.insert(new_path.clone());
                 }
-                if let Some(name) = new_path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                {
-                    state.pane_mut(pane).pending_cursor_name = Some(name);
+                state.virtual_lists.rename_in_memory(&old_path, &new_path);
+                for p_id in [PaneId::Left, PaneId::Right] {
+                    let p = state.pane_mut(p_id);
+                    p.selected_paths.remove(&old_path);
+                    if let Some(sz) = p.folder_sizes.remove(&old_path) {
+                        p.folder_sizes.insert(new_path.clone(), sz);
+                    }
                 }
-                let mut effects = vec![reload(state, pane)];
-                effects.extend(refresh_matching_other_pane(state, pane));
+                if let Some(parent) = new_path.parent() {
+                    if state
+                        .pane(pane)
+                        .current_path()
+                        .as_local()
+                        .is_some_and(|d| d == parent)
+                    {
+                        if let Some(name) = new_path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                        {
+                            state.pane_mut(pane).pending_cursor_name = Some(name);
+                        }
+                    }
+                }
+                let mut effects = vec![];
+                for p_id in [PaneId::Left, PaneId::Right] {
+                    let cur = state.pane(p_id).current_path();
+                    let affected = matches!(cur, VfsPath::VirtualList { .. })
+                        || cur.as_local().is_some_and(|d| {
+                            old_path.parent() == Some(d) || new_path.parent() == Some(d)
+                        });
+                    if affected {
+                        effects.push(reload(state, p_id));
+                    }
+                }
                 effects
             }
             Err(err) => show_toast(state, err, true),
@@ -1951,31 +2146,64 @@ pub fn apply(state: &mut AppState, event: BackendEvent) -> Vec<Effect> {
             ..
         } => match result {
             Ok(()) => {
-                if let Some(name) = created_path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                {
-                    state.pane_mut(pane).pending_cursor_name = Some(name);
+                if let Some(parent) = created_path.parent() {
+                    if state
+                        .pane(pane)
+                        .current_path()
+                        .as_local()
+                        .is_some_and(|d| d == parent)
+                    {
+                        if let Some(name) = created_path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                        {
+                            state.pane_mut(pane).pending_cursor_name = Some(name);
+                        }
+                    }
                 }
-                let mut effects = vec![reload(state, pane)];
-                effects.extend(refresh_matching_other_pane(state, pane));
+                let mut effects = vec![];
+                for p_id in [PaneId::Left, PaneId::Right] {
+                    if state
+                        .pane(p_id)
+                        .current_path()
+                        .as_local()
+                        .is_some_and(|d| created_path.parent() == Some(d))
+                    {
+                        effects.push(reload(state, p_id));
+                    }
+                }
                 effects
             }
             Err(err) => show_toast(state, err, true),
         },
         BackendEvent::DeleteFinished {
-            pane,
-            paths,
+            pane: _,
+            succeeded,
             message,
             is_error,
         } => {
-            for p in &paths {
-                state.cut_paths.remove(p);
-                state.pane_mut(pane).selected_paths.remove(p);
-                state.pane_mut(pane).folder_sizes.remove(p);
+            if !succeeded.is_empty() {
+                state.virtual_lists.remove_in_memory(&succeeded);
+                for p in &succeeded {
+                    state.cut_paths.remove(p);
+                    for p_id in [PaneId::Left, PaneId::Right] {
+                        let ps = state.pane_mut(p_id);
+                        ps.selected_paths.remove(p);
+                        ps.folder_sizes.remove(p);
+                    }
+                }
             }
-            let mut effects = vec![reload(state, pane)];
-            effects.extend(refresh_matching_other_pane(state, pane));
+            let mut effects = vec![];
+            for p_id in [PaneId::Left, PaneId::Right] {
+                let cur = state.pane(p_id).current_path();
+                let affected = matches!(cur, VfsPath::VirtualList { .. })
+                    || cur
+                        .as_local()
+                        .is_some_and(|d| succeeded.iter().any(|p| p.parent() == Some(d)));
+                if affected {
+                    effects.push(reload(state, p_id));
+                }
+            }
             if let Some(msg) = message {
                 effects.extend(show_toast(state, msg, is_error));
             }
@@ -1983,13 +2211,19 @@ pub fn apply(state: &mut AppState, event: BackendEvent) -> Vec<Effect> {
         }
         BackendEvent::ClipboardWritten { count, result } => match result {
             Ok(()) => {
+                if let Some(next_cut) = state.pending_cut_paths.take() {
+                    state.cut_paths = next_cut;
+                }
                 let msg = format!(
                     "{} ({count})",
                     t(state.config.locale, TextKey::StatusClipboardUpdated)
                 );
                 show_toast(state, msg, false)
             }
-            Err(err) => show_toast(state, err, true),
+            Err(err) => {
+                state.pending_cut_paths = None;
+                show_toast(state, err, true)
+            }
         },
         BackendEvent::ClipboardPasted { dst_dir, result } => match result {
             Ok(files) => {
@@ -2027,7 +2261,8 @@ pub fn apply(state: &mut AppState, event: BackendEvent) -> Vec<Effect> {
             is_error,
             cancelled,
         } => {
-            if generation == state.generations.archive {
+            let is_current = generation == state.generations.archive;
+            if is_current {
                 state.transfer.active_archive = None;
             }
             let mut effects = vec![];
@@ -2039,18 +2274,23 @@ pub fn apply(state: &mut AppState, event: BackendEvent) -> Vec<Effect> {
                         .as_local()
                         .is_some_and(|p| p == target_dir.as_path())
                     {
-                        if let Some(out) = &output_path {
-                            if let Some(name) =
-                                out.file_name().map(|n| n.to_string_lossy().into_owned())
-                            {
-                                state.pane_mut(pane).pending_cursor_name = Some(name);
+                        if is_current {
+                            if let Some(out) = &output_path {
+                                if let Some(name) =
+                                    out.file_name().map(|n| n.to_string_lossy().into_owned())
+                                {
+                                    state.pane_mut(pane).pending_cursor_name = Some(name);
+                                }
                             }
                         }
+                        state.pane_mut(pane).folder_sizes.clear();
                         effects.push(reload(state, pane));
                     }
                 }
             }
-            effects.extend(show_toast(state, message, is_error));
+            if is_current {
+                effects.extend(show_toast(state, message, is_error));
+            }
             effects
         }
         BackendEvent::Search { generation, event } => {
@@ -2181,9 +2421,12 @@ pub fn apply(state: &mut AppState, event: BackendEvent) -> Vec<Effect> {
             }
             vec![]
         }
-        BackendEvent::NativeIconReady { .. } => {
+        BackendEvent::NativeIconReady { .. } | BackendEvent::NativeIconFailed { .. } => {
             // Decoded & cached in App view-state so `image::Handle` is never recreated per frame.
             vec![]
+        }
+        BackendEvent::NativePropertiesFallback { pane, path } => {
+            reduce(state, UiAction::OpenProperties { pane, path })
         }
         BackendEvent::SendToTargetsLoaded {
             pane,
@@ -2205,35 +2448,74 @@ pub fn apply(state: &mut AppState, event: BackendEvent) -> Vec<Effect> {
             message,
             is_error,
         } => {
-            state.default_fm_active = active;
+            if let Some(a) = active {
+                state.default_fm_active = a;
+            }
             if let Some(msg) = message {
                 show_toast(state, msg, is_error)
             } else {
                 vec![]
             }
         }
-        BackendEvent::IncomingInstance(msg) => {
+        BackendEvent::IncomingInstanceResolved { items, new_tab } => {
             let mut effects = vec![Effect::BringWindowToFront];
-            if let Some(first) = msg.paths.first().cloned() {
-                let target_dir = if msg.select && first.is_file() {
-                    first
-                        .parent()
-                        .map(Path::to_path_buf)
-                        .unwrap_or(first.clone())
+            let pane = state.model.active;
+            let slot = pane_idx(pane);
+            for (i, (vfs_path, select_name, should_select)) in items.into_iter().enumerate() {
+                if i == 0 && !new_tab {
+                    effects.extend(navigate_pane(state, pane, vfs_path));
                 } else {
-                    first.clone()
-                };
-                if msg.select && first.is_file() {
-                    if let Some(name) = first.file_name().map(|n| n.to_string_lossy().into_owned())
-                    {
-                        state.pane_mut(state.model.active).pending_cursor_name = Some(name);
+                    effects.extend(open_tab_at(state, pane, vfs_path));
+                }
+                if let Some(name) = select_name {
+                    state.pane_mut(pane).pending_cursor_name = Some(name);
+                    if slot == 0 {
+                        state.pending_select_cursor.0 = should_select;
+                    } else {
+                        state.pending_select_cursor.1 = should_select;
                     }
                 }
-                let pane = state.model.active;
-                if msg.new_tab {
-                    effects.extend(open_tab_at(state, pane, VfsPath::Local(target_dir)));
+            }
+            effects
+        }
+        BackendEvent::IncomingInstance(msg) => {
+            let mut effects = vec![Effect::BringWindowToFront];
+            let pane = state.model.active;
+            let slot = pane_idx(pane);
+            for (i, raw) in msg.paths.into_iter().enumerate() {
+                let text = raw.to_string_lossy();
+                let (vfs_path, select_name, should_select) = if text.eq_ignore_ascii_case("drives:")
+                    || text.eq_ignore_ascii_case("this pc")
+                    || text == "此电脑"
+                {
+                    (VfsPath::Drives, None, false)
                 } else {
-                    effects.extend(navigate_pane(state, pane, VfsPath::Local(target_dir)));
+                    let target_dir = if msg.select {
+                        raw.parent()
+                            .map(Path::to_path_buf)
+                            .unwrap_or_else(|| raw.clone())
+                    } else {
+                        raw.clone()
+                    };
+                    let sel_name = if msg.select {
+                        raw.file_name().map(|n| n.to_string_lossy().into_owned())
+                    } else {
+                        None
+                    };
+                    (VfsPath::Local(target_dir), sel_name, msg.select)
+                };
+                if i == 0 && !msg.new_tab {
+                    effects.extend(navigate_pane(state, pane, vfs_path));
+                } else {
+                    effects.extend(open_tab_at(state, pane, vfs_path));
+                }
+                if let Some(name) = select_name {
+                    state.pane_mut(pane).pending_cursor_name = Some(name);
+                    if slot == 0 {
+                        state.pending_select_cursor.0 = should_select;
+                    } else {
+                        state.pending_select_cursor.1 = should_select;
+                    }
                 }
             }
             effects
@@ -2246,7 +2528,13 @@ pub fn apply(state: &mut AppState, event: BackendEvent) -> Vec<Effect> {
         }
         BackendEvent::PersistFinished(result) => {
             if let Err(err) = result {
-                state.status = Some(err);
+                state.status = Some(err.clone());
+                if !state.closing {
+                    return show_toast(state, err, true);
+                }
+            }
+            if state.closing {
+                return vec![Effect::Ui(UiEffect::Quit)];
             }
             vec![]
         }
@@ -2287,15 +2575,6 @@ fn reload(state: &mut AppState, pane: PaneId) -> Effect {
         generation,
         path: p.current_path().clone(),
         include_hidden: p.show_hidden,
-    }
-}
-
-fn refresh_matching_other_pane(state: &mut AppState, source_pane: PaneId) -> Vec<Effect> {
-    let other = source_pane.opposite();
-    if state.pane(other).current_path() == state.pane(source_pane).current_path() {
-        vec![reload(state, other)]
-    } else {
-        vec![]
     }
 }
 
@@ -2360,10 +2639,9 @@ fn persist_only(state: &AppState) -> Vec<Effect> {
 }
 
 fn push_watch_and_persist(state: &AppState, effects: &mut Vec<Effect>) {
-    let watched = state.watched_dirs();
-    if !watched.is_empty() {
-        effects.push(Effect::WatchDirs(watched));
-    }
+    // Always emit WatchDirs (even when empty) so the watcher clears stale directories
+    // after both panes leave local filesystems (e.g. Drives / VirtualList).
+    effects.push(Effect::WatchDirs(state.watched_dirs()));
     push_persist(state, effects);
 }
 
@@ -2411,14 +2689,60 @@ fn cancel_modal_workers(state: &mut AppState) -> Vec<Effect> {
 }
 
 fn open_modal(state: &mut AppState, next: ModalState) -> Vec<Effect> {
+    // Never overwrite an active Conflict modal: dropping its `flume::Sender` would
+    // silently cancel the running transfer job.
+    if matches!(state.modal, ModalState::Conflict { .. })
+        && !matches!(next, ModalState::Conflict { .. })
+    {
+        return show_toast(
+            state,
+            "Resolve the active file conflict first".into(),
+            false,
+        );
+    }
     let effects = cancel_modal_workers(state);
     state.modal = next;
     effects
 }
 
 fn close_modal(state: &mut AppState) -> Vec<Effect> {
-    let was_settings = matches!(state.modal, ModalState::Settings(_));
+    close_modal_inner(state, false)
+}
+
+fn close_modal_inner(state: &mut AppState, save_settings: bool) -> Vec<Effect> {
     let mut effects = cancel_modal_workers(state);
+    let mut persist_settings = false;
+    let settings_action = match &state.modal {
+        ModalState::Settings(draft) => Some((save_settings, draft.initial_config.clone())),
+        _ => None,
+    };
+    if let Some((save, initial_cfg)) = settings_action {
+        if save {
+            persist_settings = true;
+        } else {
+            let show_hidden_changed = state.config.show_hidden != initial_cfg.show_hidden;
+            let resort_needed = state.config.locale != initial_cfg.locale
+                || state.config.dirs_first != initial_cfg.dirs_first;
+            state.config = *initial_cfg;
+            state.model.split = state.config.split_layout;
+            state.model.left.show_hidden = state.config.show_hidden;
+            state.model.right.show_hidden = state.config.show_hidden;
+            if resort_needed {
+                let loc = state.config.locale;
+                let df = state.config.dirs_first;
+                let mut lspec = state.model.left.sort_spec;
+                lspec.dirs_first = df;
+                state.model.left.resort_with_locale(lspec, loc);
+                let mut rspec = state.model.right.sort_spec;
+                rspec.dirs_first = df;
+                state.model.right.resort_with_locale(rspec, loc);
+            }
+            if show_hidden_changed {
+                effects.push(reload(state, PaneId::Left));
+                effects.push(reload(state, PaneId::Right));
+            }
+        }
+    }
     if let Some(next_conflict) = state.transfer.pending_conflicts.pop_front() {
         state.modal = ModalState::Conflict {
             info: next_conflict.info,
@@ -2429,7 +2753,7 @@ fn close_modal(state: &mut AppState) -> Vec<Effect> {
         state.modal = ModalState::None;
         effects.push(Effect::Ui(UiEffect::Focus(ModalFocusTarget::MainWindow)));
     }
-    if was_settings {
+    if persist_settings {
         push_persist(state, &mut effects);
     }
     effects
@@ -2529,6 +2853,23 @@ fn apply_transfer_event(state: &mut AppState, job_id: u64, event: TransferEventM
             }
         }
         TransferEventMsg::Finished(prog) => {
+            // Drop any stale queued conflicts for the finished job.
+            state
+                .transfer
+                .pending_conflicts
+                .retain(|c| c.info.job_id != job_id);
+            if matches!(&state.modal, ModalState::Conflict { info, .. } if info.job_id == job_id) {
+                if let Some(next) = state.transfer.pending_conflicts.pop_front() {
+                    state.modal = ModalState::Conflict {
+                        info: next.info,
+                        respond: next.respond,
+                        apply_to_all: false,
+                    };
+                } else {
+                    state.modal = ModalState::None;
+                }
+            }
+
             let active_sources = if state
                 .transfer
                 .active
@@ -2544,8 +2885,13 @@ fn apply_transfer_event(state: &mut AppState, job_id: u64, event: TransferEventM
             } else {
                 Vec::new()
             };
+            state.model.left.folder_sizes.clear();
+            state.model.right.folder_sizes.clear();
             let mut effects = vec![reload(state, PaneId::Left), reload(state, PaneId::Right)];
-            if !active_sources.is_empty() {
+            if prog.kind == TransferKind::Move
+                && !active_sources.is_empty()
+                && !state.cut_paths.is_empty()
+            {
                 effects.push(Effect::PruneCutPaths(active_sources));
             }
             let locale = state.config.locale;
@@ -2707,15 +3053,9 @@ fn submit_modal(state: &mut AppState) -> Vec<Effect> {
         }
         ModalState::TabAlias { .. } => reduce(state, UiAction::SubmitTabAlias),
         ModalState::ConfirmDelete { .. } => reduce(state, UiAction::ConfirmDeleteExecute),
-        ModalState::ConfirmCloseLockedTab {
-            pane, tab_index, ..
-        } => reduce(
-            state,
-            UiAction::ForceCloseTab {
-                pane,
-                index: tab_index,
-            },
-        ),
+        ModalState::ConfirmCloseLockedTab { pane, tab_id, .. } => {
+            reduce(state, UiAction::ForceCloseTabById { pane, tab_id })
+        }
         ModalState::Search { .. } => start_search(state),
         ModalState::QuickJump {
             selected_idx,
@@ -2742,9 +3082,28 @@ fn submit_modal(state: &mut AppState) -> Vec<Effect> {
             };
             execute_quick_jump_action(state, selected_idx, action)
         }
-        ModalState::Settings(_) | ModalState::About { .. } | ModalState::Hotlist { .. } => {
-            close_modal(state)
+        ModalState::Hotlist { new_label } => {
+            if let Some(path) = state
+                .pane(state.model.active)
+                .current_path()
+                .as_local()
+                .map(PathBuf::from)
+            {
+                let mut effects = reduce(
+                    state,
+                    UiAction::AddHotlistItem {
+                        label: new_label,
+                        path,
+                    },
+                );
+                effects.extend(close_modal(state));
+                effects
+            } else {
+                close_modal(state)
+            }
         }
+        ModalState::Settings(_) => close_modal_inner(state, true),
+        ModalState::About { .. } => close_modal(state),
         _ => vec![],
     }
 }
@@ -2926,25 +3285,39 @@ fn transfer_tab_between_panes(
         }
         return vec![];
     }
-    let Some(src_tab) = state
-        .pane(source_pane)
-        .tabs
-        .tabs()
-        .get(source_index)
-        .cloned()
-    else {
-        return vec![];
-    };
-    state
-        .pane_mut(target_pane)
-        .tabs
-        .insert_cloned_tab(&src_tab, target_index, true);
     if !clone {
-        state
+        // Validate and remove from source FIRST so locked or last tabs are never duplicated.
+        let Some(removed) = state
             .pane_mut(source_pane)
             .tabs
-            .remove_tab_for_transfer(source_index, false);
+            .remove_tab_for_transfer(source_index, false)
+        else {
+            return show_toast(
+                state,
+                "Cannot move a locked tab or the last remaining tab".into(),
+                false,
+            );
+        };
+        state
+            .pane_mut(target_pane)
+            .tabs
+            .insert_cloned_tab_with_history(&removed, target_index, true, true);
+    } else {
+        let Some(src_tab) = state
+            .pane(source_pane)
+            .tabs
+            .tabs()
+            .get(source_index)
+            .cloned()
+        else {
+            return vec![];
+        };
+        state
+            .pane_mut(target_pane)
+            .tabs
+            .insert_cloned_tab(&src_tab, target_index, true);
     }
+    state.retain_live_virtual_lists();
     reset_pane_selection(state, source_pane);
     reset_pane_selection(state, target_pane);
     state.model.active = target_pane;
@@ -3124,11 +3497,42 @@ fn handle_gesture_move(
         }
         GestureState::ResizingSplit {
             origin_x,
+            origin_y,
             initial_ratio,
         } => {
-            let w = state.window_size.0.max(400.0);
-            let delta = (position.x - origin_x) / w;
-            state.config.split_ratio = (initial_ratio + delta).clamp(0.15, 0.85);
+            if initial_ratio.is_finite() {
+                match state.model.split {
+                    rc_core::SplitLayout::Horizontal => {
+                        if position.y.is_finite() && origin_y.is_finite() {
+                            let h = (state.window_size.1
+                                - super::layout::TOOLBAR_HEIGHT
+                                - super::layout::STATUS_BAR_HEIGHT)
+                                .max(300.0);
+                            let delta = (position.y - origin_y) / h;
+                            let next = initial_ratio + delta;
+                            if next.is_finite() {
+                                state.config.split_ratio = next.clamp(0.2, 0.8);
+                            }
+                        }
+                    }
+                    rc_core::SplitLayout::Vertical => {
+                        if position.x.is_finite() && origin_x.is_finite() {
+                            let sidebar_w = if state.config.show_sidebar {
+                                super::layout::SIDEBAR_WIDTH
+                            } else {
+                                0.0
+                            };
+                            let w = (state.window_size.0 - sidebar_w).max(400.0);
+                            let delta = (position.x - origin_x) / w;
+                            let next = initial_ratio + delta;
+                            if next.is_finite() {
+                                state.config.split_ratio = next.clamp(0.2, 0.8);
+                            }
+                        }
+                    }
+                    rc_core::SplitLayout::Single => {}
+                }
+            }
             vec![]
         }
         GestureState::ResizingColumn {
@@ -3137,7 +3541,7 @@ fn handle_gesture_move(
             origin_x,
             initial_width,
         } => {
-            let next_w = (initial_width + (position.x - origin_x)).clamp(48.0, 600.0);
+            let next_w = (initial_width + (position.x - origin_x)).clamp(44.0, 420.0);
             state.config.columns_mut(pane).set_column_width(col, next_w);
             vec![]
         }
@@ -3166,8 +3570,21 @@ fn handle_gesture_move(
 fn handle_gesture_release(
     state: &mut AppState,
     position: Point2,
+    button: DragButton,
     modifiers: DragModifiers,
 ) -> Vec<Effect> {
+    // Ignore releases from a different mouse button than the one that started the gesture.
+    let expected_button = match &state.gesture {
+        GestureState::PressingRow { button: b, .. } | GestureState::Dragging { button: b, .. } => {
+            *b
+        }
+        GestureState::Idle => return vec![],
+        _ => DragButton::Left,
+    };
+    if button != expected_button {
+        return vec![];
+    }
+
     let gesture = std::mem::take(&mut state.gesture);
     match gesture {
         GestureState::PressingRow {
@@ -3182,8 +3599,39 @@ fn handle_gesture_release(
             apply_row_click(state.pane_mut(pane), index, eff_ctrl, eff_shift);
             vec![]
         }
-        GestureState::PressingBlank { pane, .. } => {
+        GestureState::PressingRow {
+            pane,
+            index,
+            button: DragButton::Right,
+            ..
+        } => {
+            let target_info = state
+                .pane(pane)
+                .visible_entries()
+                .nth(index)
+                .map(|e| (e.path.clone(), e.is_dir()));
+            if let Some((target, is_dir)) = target_info {
+                reduce(
+                    state,
+                    UiAction::OpenContextMenu {
+                        pane,
+                        kind: super::modal::ContextMenuKind::Item { target, is_dir },
+                        position,
+                    },
+                )
+            } else {
+                vec![]
+            }
+        }
+        GestureState::PressingBlank {
+            pane,
+            modifiers: start_mods,
+            ..
+        } => {
             state.model.active = pane;
+            if !modifiers.ctrl && !modifiers.shift && !start_mods.ctrl && !start_mods.shift {
+                state.pane_mut(pane).clear_selection();
+            }
             vec![]
         }
         GestureState::Dragging {
@@ -3210,19 +3658,35 @@ fn handle_gesture_release(
         GestureState::DraggingTab {
             source_pane,
             source_index,
+            active: false,
+            ..
+        } => reduce(
+            state,
+            UiAction::SelectTab {
+                pane: source_pane,
+                index: source_index,
+            },
+        ),
+        GestureState::DraggingTab {
+            source_pane,
+            source_index,
             active: true,
             hover_tab: Some((target_pane, target_index)),
             ..
         } => {
             if source_pane == target_pane {
-                transfer_tab_between_panes(
-                    state,
-                    source_pane,
-                    source_index,
-                    target_pane,
-                    target_index,
-                    false,
-                )
+                if source_index == target_index {
+                    vec![]
+                } else {
+                    transfer_tab_between_panes(
+                        state,
+                        source_pane,
+                        source_index,
+                        target_pane,
+                        target_index,
+                        false,
+                    )
+                }
             } else {
                 open_modal(
                     state,
@@ -3257,14 +3721,11 @@ fn handle_modal_key(state: &mut AppState, key: ModalKey) -> Vec<Effect> {
     match key {
         ModalKey::Escape => reduce(state, UiAction::CloseModal),
         ModalKey::Enter => match &state.modal {
-            ModalState::ConfirmDelete { .. }
-            | ModalState::ConfirmCloseLockedTab { .. }
-            | ModalState::Rename { .. }
-            | ModalState::NewItem { .. }
-            | ModalState::AddressBar { .. }
-            | ModalState::TabAlias { .. }
-            | ModalState::Search { .. }
-            | ModalState::QuickJump { .. } => submit_modal(state),
+            // Only handle Enter for modals without a focused `text_input::on_submit`,
+            // preventing double-submit and IME candidate confirmation hijacking.
+            ModalState::ConfirmDelete { .. } | ModalState::ConfirmCloseLockedTab { .. } => {
+                submit_modal(state)
+            }
             _ => vec![],
         },
         ModalKey::F2 => reduce(state, UiAction::ToggleRenameStemSelection),
@@ -3319,7 +3780,8 @@ fn handle_modal_key(state: &mut AppState, key: ModalKey) -> Vec<Effect> {
                 if *action_menu_open {
                     *action_idx = (*action_idx + 1).min(6);
                 } else if !hits.is_empty() {
-                    *selected_idx = (*selected_idx + 1).min(hits.len().saturating_sub(1));
+                    let cap = hits.len().min(120).saturating_sub(1);
+                    *selected_idx = (*selected_idx + 1).min(cap);
                 }
                 vec![]
             }
@@ -3327,8 +3789,31 @@ fn handle_modal_key(state: &mut AppState, key: ModalKey) -> Vec<Effect> {
                 hits, selected_idx, ..
             } => {
                 if !hits.is_empty() {
-                    *selected_idx = (*selected_idx + 1).min(hits.len().saturating_sub(1));
+                    let cap = hits.len().min(500).saturating_sub(1);
+                    *selected_idx = (*selected_idx + 1).min(cap);
                 }
+                vec![]
+            }
+            _ => vec![],
+        },
+        ModalKey::ArrowLeft => match &mut state.modal {
+            ModalState::QuickJump {
+                action_menu_open,
+                action_idx,
+                ..
+            } if *action_menu_open => {
+                *action_idx = action_idx.saturating_sub(1);
+                vec![]
+            }
+            _ => vec![],
+        },
+        ModalKey::ArrowRight => match &mut state.modal {
+            ModalState::QuickJump {
+                action_menu_open,
+                action_idx,
+                ..
+            } if *action_menu_open => {
+                *action_idx = (*action_idx + 1).min(6);
                 vec![]
             }
             _ => vec![],
@@ -3641,12 +4126,13 @@ mod tests {
                 index: 1,
             },
         );
+        let tab_id = s.pane(PaneId::Left).tabs.tabs()[1].id;
         assert!(matches!(s.modal, ModalState::ConfirmCloseLockedTab { .. }));
         reduce(
             &mut s,
-            UiAction::ForceCloseTab {
+            UiAction::ForceCloseTabById {
                 pane: PaneId::Left,
-                index: 1,
+                tab_id,
             },
         );
         assert_eq!(s.pane(PaneId::Left).tabs.tabs().len(), 1);
@@ -3747,6 +4233,7 @@ mod tests {
             &mut s,
             UiAction::GestureRelease {
                 position: Point2::new(800.0, 200.0),
+                button: DragButton::Left,
                 modifiers: no_mods,
             },
         );
@@ -3792,6 +4279,7 @@ mod tests {
             &mut s,
             UiAction::GestureRelease {
                 position: Point2::new(800.0, 200.0),
+                button: DragButton::Left,
                 modifiers: shift_mods,
             },
         );
@@ -3855,6 +4343,7 @@ mod tests {
             &mut s,
             UiAction::GestureRelease {
                 position: Point2::new(20.0, 160.0),
+                button: DragButton::Left,
                 modifiers: no_mods,
             },
         );
@@ -3888,6 +4377,7 @@ mod tests {
             &mut s,
             UiAction::GestureRelease {
                 position: Point2::new(11.0, 41.0),
+                button: DragButton::Left,
                 modifiers: no_mods,
             },
         );

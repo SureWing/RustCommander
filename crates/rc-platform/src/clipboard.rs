@@ -188,6 +188,8 @@ fn write_clipboard_windows(files: &ClipboardFiles) -> Result<(), PlatformError> 
             }
         }
         if files.op == ClipboardOp::Cut && !wrote_effect {
+            // Roll back CF_HDROP so a failed Cut never leaves clipboard looking like a Copy.
+            let _ = EmptyClipboard();
             return Err(PlatformError::Clipboard(
                 "failed to set Preferred DropEffect for cut operation".into(),
             ));
@@ -221,9 +223,18 @@ fn read_clipboard_windows() -> Result<Option<ClipboardFiles>, PlatformError> {
         if OpenClipboard(ptr::null_mut()) == 0 {
             return Err(PlatformError::Clipboard("OpenClipboard failed".into()));
         }
+        struct ClipboardGuard;
+        impl Drop for ClipboardGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    CloseClipboard();
+                }
+            }
+        }
+        let _clip_guard = ClipboardGuard;
+
         let hdrop = GetClipboardData(CF_HDROP);
         if hdrop.is_null() {
-            CloseClipboard();
             return Ok(None);
         }
         let count = DragQueryFileW(hdrop as _, u32::MAX, ptr::null_mut(), 0).min(MAX_FILES);
@@ -265,7 +276,6 @@ fn read_clipboard_windows() -> Result<Option<ClipboardFiles>, PlatformError> {
                 }
             }
         }
-        CloseClipboard();
         if paths.is_empty() {
             Ok(None)
         } else {

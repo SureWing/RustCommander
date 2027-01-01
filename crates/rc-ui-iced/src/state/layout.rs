@@ -56,7 +56,11 @@ pub fn pane_rects(
     let y0 = TOOLBAR_HEIGHT;
     let total_w = (window_size.0 - x0).max(0.0);
     let total_h = (window_size.1 - TOOLBAR_HEIGHT - STATUS_BAR_HEIGHT).max(0.0);
-    let ratio = split_ratio.clamp(0.15, 0.85);
+    let ratio = if split_ratio.is_finite() {
+        split_ratio.clamp(0.2, 0.8)
+    } else {
+        0.5
+    };
 
     match split {
         SplitLayout::Vertical => {
@@ -68,7 +72,7 @@ pub fn pane_rects(
             )
         }
         SplitLayout::Horizontal => {
-            let lh = (total_h * 0.5).round();
+            let lh = (total_h * ratio).round();
             let rh = (total_h - lh - 1.0).max(0.0);
             (
                 Some(Rect2::new(x0, y0, total_w, lh)),
@@ -160,6 +164,51 @@ pub fn hit_test_drop_target(
             pane,
             target_dir: pane_dir,
         });
+    }
+    None
+}
+
+/// Hit-test which tab header lies beneath `pt` (for tab reorder & cross-pane drag).
+pub fn hit_test_tab(state: &AppState, pt: Point2) -> Option<(PaneId, usize)> {
+    let (left, right) = pane_rects(
+        state.window_size,
+        state.config.show_sidebar,
+        state.model.split,
+        state.config.split_ratio,
+        state.model.active,
+    );
+    let candidates = [(PaneId::Left, left), (PaneId::Right, right)];
+    let pad_x = 4.0;
+    let gap = 3.0;
+    let plus_w = 24.0;
+
+    for (pane, maybe_rect) in candidates {
+        let Some(rect) = maybe_rect else {
+            continue;
+        };
+        if pt.x < rect.x || pt.x > rect.x + rect.width {
+            continue;
+        }
+        if pt.y < rect.y || pt.y > rect.y + TAB_BAR_HEIGHT {
+            continue;
+        }
+        let tabs = state.pane(pane).tabs.tabs();
+        if tabs.is_empty() {
+            return None;
+        }
+        let avail_w = (rect.width - pad_x * 2.0 - plus_w).max(60.0);
+        let rel_x = (pt.x - rect.x - pad_x).max(0.0);
+        let idx = match state.config.tab_width_mode {
+            rc_core::TabWidthMode::Fixed => {
+                let step = state.config.tab_fixed_width.clamp(90.0, 320.0) + gap;
+                ((rel_x / step).floor() as usize).min(tabs.len().saturating_sub(1))
+            }
+            _ => {
+                let slot = (avail_w / tabs.len() as f32).max(48.0);
+                ((rel_x / slot).floor() as usize).min(tabs.len().saturating_sub(1))
+            }
+        };
+        return Some((pane, idx));
     }
     None
 }

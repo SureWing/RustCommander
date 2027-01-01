@@ -181,9 +181,13 @@ pub fn view(app: &App) -> Element<'_, Message> {
     )
     .push(
         row![
-            text(format!("Scanned: {scanned} · Matched: {matched}"))
-                .size(11)
-                .color(pal.text_muted),
+            text(if hits.len() > 500 {
+                format!("Scanned: {scanned} · Matched: {matched} (showing first 500)")
+            } else {
+                format!("Scanned: {scanned} · Matched: {matched}")
+            })
+            .size(11)
+            .color(pal.text_muted),
             space::horizontal(),
             button(text(t(locale, TextKey::FeedToListbox)).size(12))
                 .padding([5, 12])

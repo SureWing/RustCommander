@@ -39,11 +39,43 @@ pub fn view(app: &App, pane: PaneId) -> Element<'_, Message> {
     let pane_active = app.state.model.active == pane;
     let is_drives = matches!(state.current_path(), VfsPath::Drives);
     let row_h = app.state.config.row_height.max(18.0);
-    let list_fs = app.state.config.list_font_size.clamp(10.0, 22.0);
+    let list_fs = app.state.config.list_font_size.clamp(10.0, 24.0);
+    let list_font = app.list_font;
     let vp = app.viewports[pane_slot(pane)];
     let col_cfg = app.state.config.columns(pane);
     let ext_separate = app.state.config.ext_column_mode == ExtensionColumnMode::Separate;
     let hit_name_only = app.state.config.hit_test_mode == HitTestMode::NameOnly;
+
+    let other_cols_w: f32 = if is_drives {
+        110.0 + 96.0 + 96.0 + 3.0 * 4.0 + 12.0
+    } else {
+        let mut sum = 0.0;
+        let mut count = 0usize;
+        for &col in &col_cfg.visible_columns {
+            if col == ColumnKind::Extension && !ext_separate {
+                continue;
+            }
+            sum += col_cfg.column_width(col);
+            count += 1;
+        }
+        sum + count as f32 * 4.0 + 12.0
+    };
+    let min_name_w = 180.0;
+    let (left_rect, right_rect) = crate::state::layout::pane_rects(
+        app.state.window_size,
+        app.state.config.show_sidebar,
+        app.state.model.split,
+        app.state.config.split_ratio,
+        app.state.model.active,
+    );
+    let pane_inner_w = match pane {
+        PaneId::Left => left_rect,
+        PaneId::Right => right_rect,
+    }
+    .map(|r| (r.width - 6.0).max(160.0))
+    .unwrap_or(600.0);
+    let table_w = pane_inner_w.max(min_name_w + other_cols_w);
+    let name_col_w = (table_w - other_cols_w).max(min_name_w);
 
     // Sortable column header
     let arrow = |field: SortField| -> &'static str {
@@ -68,14 +100,14 @@ pub fn view(app: &App, pane: PaneId) -> Element<'_, Message> {
         .wrapping(text::Wrapping::None)
     )
     .padding([2, 4])
-    .width(Length::Fill)
+    .width(Length::Fixed(name_col_w))
     .style(theme::menu_item_button)
     .on_press(Message::Action(UiAction::SortBy {
         pane,
         field: SortField::Name,
     }))]
     .spacing(4)
-    .padding([2, 4])
+    .padding([2, 6])
     .align_y(Alignment::Center);
 
     if is_drives {
@@ -115,10 +147,13 @@ pub fn view(app: &App, pane: PaneId) -> Element<'_, Message> {
                 })),
             )
             .push(
-                text(t(locale, TextKey::ColDriveTotal))
-                    .size(11)
-                    .color(pal.text_secondary)
-                    .width(96.0),
+                container(
+                    text(t(locale, TextKey::ColDriveTotal))
+                        .size(11)
+                        .color(pal.text_secondary),
+                )
+                .padding([2, 4])
+                .width(96.0),
             );
     } else {
         for &col in &col_cfg.visible_columns {
@@ -143,7 +178,7 @@ pub fn view(app: &App, pane: PaneId) -> Element<'_, Message> {
 
     let header = mouse_area(
         container(header_row)
-            .width(Length::Fill)
+            .width(Length::Fixed(table_w))
             .style(move |th| theme::header_bar(th, pane_active)),
     )
     .on_right_press(Message::Action(UiAction::OpenContextMenu {
@@ -216,7 +251,7 @@ pub fn view(app: &App, pane: PaneId) -> Element<'_, Message> {
     let total = state.visible_len();
     let range = visible_range(total, row_h, vp.offset_y, vp.height);
     let top = range.start as f32 * row_h;
-    let bottom = (total - range.end) as f32 * row_h;
+    let bottom = total.saturating_sub(range.end) as f32 * row_h;
 
     let rows = state
         .visible_entries()
@@ -263,19 +298,16 @@ pub fn view(app: &App, pane: PaneId) -> Element<'_, Message> {
             };
             let prefix = if is_cut { "✂ " } else { "" };
             let name_txt = format!("{prefix}{display_name}");
-            let name_el = row![
-                icon_el,
-                text(name_txt).size(list_fs).wrapping(text::Wrapping::None),
-            ]
-            .spacing(5)
-            .align_y(Alignment::Center);
-
-            let target_path = entry.path.clone();
-            let is_dir = entry.is_dir();
-            let menu_pos = Point2::new(
-                240.0,
-                110.0 + ((index as f32 * row_h) - vp.offset_y).clamp(0.0, 500.0),
-            );
+            let name_txt_el = {
+                let mut el = text(name_txt).size(list_fs).wrapping(text::Wrapping::None);
+                if let Some(f) = list_font {
+                    el = el.font(f);
+                }
+                el
+            };
+            let name_el = row![icon_el, name_txt_el]
+                .spacing(5)
+                .align_y(Alignment::Center);
 
             let mut row_cells = row![].spacing(4).align_y(Alignment::Center);
             if hit_name_only {
@@ -291,17 +323,19 @@ pub fn view(app: &App, pane: PaneId) -> Element<'_, Message> {
                         },
                     }))
                     .on_double_click(Message::Action(UiAction::RowDoubleClicked { pane, index }))
-                    .on_right_press(Message::Action(UiAction::OpenContextMenu {
+                    .on_right_press(Message::Action(UiAction::GesturePressRow {
                         pane,
-                        kind: ContextMenuKind::Item {
-                            target: target_path.clone(),
-                            is_dir,
+                        index,
+                        origin: Point2::new(0.0, 0.0),
+                        button: rc_core::DragButton::Right,
+                        modifiers: rc_core::DragModifiers {
+                            shift: app.current_modifiers.shift(),
+                            ctrl: app.current_modifiers.command(),
                         },
-                        position: menu_pos,
                     }));
-                row_cells = row_cells.push(container(name_hit).width(Length::Fill));
+                row_cells = row_cells.push(container(name_hit).width(Length::Fixed(name_col_w)));
             } else {
-                row_cells = row_cells.push(container(name_el).width(Length::Fill));
+                row_cells = row_cells.push(container(name_el).width(Length::Fixed(name_col_w)));
             }
 
             if is_drives {
@@ -317,10 +351,17 @@ pub fn view(app: &App, pane: PaneId) -> Element<'_, Message> {
                     .and_then(|d| d.total_bytes)
                     .map(format_size)
                     .unwrap_or_else(|| "—".into());
+                let drive_cell = |s: String, w: f32| {
+                    let mut el = text(s).size((list_fs - 1.0).max(10.0)).width(w);
+                    if let Some(f) = list_font {
+                        el = el.font(f);
+                    }
+                    el
+                };
                 row_cells = row_cells
-                    .push(text(kind_str).size(list_fs - 1.0).width(110.0))
-                    .push(text(free_str).size(list_fs - 1.0).width(96.0))
-                    .push(text(total_str).size(list_fs - 1.0).width(96.0));
+                    .push(drive_cell(kind_str.to_string(), 110.0))
+                    .push(drive_cell(free_str, 96.0))
+                    .push(drive_cell(total_str, 96.0));
             } else {
                 for &col in &col_cfg.visible_columns {
                     if col == ColumnKind::Extension && !ext_separate {
@@ -333,12 +374,14 @@ pub fn view(app: &App, pane: PaneId) -> Element<'_, Message> {
                         state.folder_sizes.get(&entry.path).copied(),
                         locale,
                     );
-                    row_cells = row_cells.push(
-                        text(cell_txt)
-                            .size((list_fs - 1.0).max(10.0))
-                            .wrapping(text::Wrapping::None)
-                            .width(w),
-                    );
+                    let mut el = text(cell_txt)
+                        .size((list_fs - 1.0).max(10.0))
+                        .wrapping(text::Wrapping::None)
+                        .width(w);
+                    if let Some(f) = list_font {
+                        el = el.font(f);
+                    }
+                    row_cells = row_cells.push(el);
                 }
             }
 
@@ -346,9 +389,9 @@ pub fn view(app: &App, pane: PaneId) -> Element<'_, Message> {
             let row_box = container(row_cells)
                 .padding([0, 6])
                 .height(row_h)
-                .width(Length::Fill)
+                .width(Length::Fixed(table_w))
                 .align_y(Alignment::Center)
-                .style(move |th| theme::row(th, kind, pane_active, alt, drop_mode));
+                .style(move |th| theme::row_ex(th, kind, pane_active, alt, is_cut, drop_mode));
 
             if hit_name_only {
                 row_box.into()
@@ -365,13 +408,15 @@ pub fn view(app: &App, pane: PaneId) -> Element<'_, Message> {
                         },
                     }))
                     .on_double_click(Message::Action(UiAction::RowDoubleClicked { pane, index }))
-                    .on_right_press(Message::Action(UiAction::OpenContextMenu {
+                    .on_right_press(Message::Action(UiAction::GesturePressRow {
                         pane,
-                        kind: ContextMenuKind::Item {
-                            target: target_path,
-                            is_dir,
+                        index,
+                        origin: Point2::new(0.0, 0.0),
+                        button: rc_core::DragButton::Right,
+                        modifiers: rc_core::DragModifiers {
+                            shift: app.current_modifiers.shift(),
+                            ctrl: app.current_modifiers.command(),
                         },
-                        position: menu_pos,
                     }))
                     .into()
             }
@@ -380,12 +425,12 @@ pub fn view(app: &App, pane: PaneId) -> Element<'_, Message> {
     let list_body = column![space().height(top)]
         .extend(rows)
         .push(space().height(bottom))
-        .width(Length::Fill);
+        .width(Length::Fixed(table_w));
 
     let scroller = scrollable(list_body)
         .id(scroll_id(pane))
         .height(Length::Fill)
-        .width(Length::Fill)
+        .width(Length::Fixed(table_w))
         .on_scroll(move |viewport| {
             Message::View(ViewEvent::ListScrolled {
                 pane,
@@ -413,11 +458,22 @@ pub fn view(app: &App, pane: PaneId) -> Element<'_, Message> {
             position: Point2::new(260.0, 220.0),
         }));
 
-    let mut out = column![header];
+    let table = scrollable(
+        column![header, blank_area]
+            .width(Length::Fixed(table_w))
+            .height(Length::Fill),
+    )
+    .direction(scrollable::Direction::Horizontal(
+        scrollable::Scrollbar::new().width(4).scroller_width(4),
+    ))
+    .width(Length::Fill)
+    .height(Length::Fill);
+
+    let mut out = column![];
     if let Some(fb) = filter_bar {
         out = out.push(fb);
     }
-    out.push(blank_area)
+    out.push(table)
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
