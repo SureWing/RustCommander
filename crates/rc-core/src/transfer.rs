@@ -1713,7 +1713,7 @@ mod tests {
     fn canonical_or_normalized_missing_root_does_not_duplicate_tail() {
         let fake = Path::new("/__rc_nonexistent_root_987654__/a/b");
         let res = canonical_or_normalized(fake);
-        let s = res.to_string_lossy();
+        let s = res.to_string_lossy().replace('\\', "/");
         assert_eq!(s.matches("a/b").count(), 1, "unexpected path: {s}");
     }
 
