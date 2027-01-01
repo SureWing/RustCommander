@@ -165,7 +165,10 @@ pub enum Effect {
         pane: PaneId,
         paths: Vec<PathBuf>,
     },
-    StartExternalDrag(Vec<PathBuf>),
+    StartExternalDrag {
+        paths: Vec<PathBuf>,
+        allow_move: bool,
+    },
     BringWindowToFront,
 
     // ---- Persistence & timers ------------------------------------------------------

@@ -1913,6 +1913,25 @@ pub fn reduce(state: &mut AppState, action: UiAction) -> Vec<Effect> {
             state.gesture.reset();
             vec![]
         }
+        UiAction::GestureCursorLeftWindow(modifiers) => {
+            if cfg!(any(target_os = "macos", windows)) {
+                if let GestureState::Dragging {
+                    button: DragButton::Left,
+                    sources,
+                    ..
+                } = state.gesture.clone()
+                {
+                    if !sources.is_empty() {
+                        state.gesture.reset();
+                        return vec![Effect::StartExternalDrag {
+                            paths: sources,
+                            allow_move: modifiers.shift,
+                        }];
+                    }
+                }
+            }
+            vec![]
+        }
         UiAction::ExternalFilesDropped { paths, target_dir } => {
             if is_valid_paths_drop(&paths, &target_dir) {
                 start_transfer(state, TransferKind::Copy, paths, target_dir)
@@ -2537,6 +2556,32 @@ pub fn apply(state: &mut AppState, event: BackendEvent) -> Vec<Effect> {
                 return vec![Effect::Ui(UiEffect::Quit)];
             }
             vec![]
+        }
+        BackendEvent::ExternalDragFinished { result, paths } => {
+            if !matches!(result, rc_platform::ExternalDragResult::Moved) || paths.is_empty() {
+                return vec![];
+            }
+            state.virtual_lists.remove_in_memory(&paths);
+            for p in &paths {
+                state.cut_paths.remove(p);
+                for p_id in [PaneId::Left, PaneId::Right] {
+                    let ps = state.pane_mut(p_id);
+                    ps.selected_paths.remove(p);
+                    ps.folder_sizes.remove(p);
+                }
+            }
+            let mut effects = vec![];
+            for p_id in [PaneId::Left, PaneId::Right] {
+                let cur = state.pane(p_id).current_path();
+                let affected = matches!(cur, VfsPath::VirtualList { .. })
+                    || cur
+                        .as_local()
+                        .is_some_and(|d| paths.iter().any(|p| p.parent() == Some(d)));
+                if affected {
+                    effects.push(reload(state, p_id));
+                }
+            }
+            effects
         }
     }
 }

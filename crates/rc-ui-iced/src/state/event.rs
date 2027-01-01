@@ -137,4 +137,8 @@ pub enum BackendEvent {
         token: u64,
     },
     PersistFinished(Result<(), String>),
+    ExternalDragFinished {
+        result: rc_platform::ExternalDragResult,
+        paths: Vec<PathBuf>,
+    },
 }

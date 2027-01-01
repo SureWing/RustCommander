@@ -316,6 +316,18 @@ impl App {
                 }
                 Task::none()
             }
+            iced::mouse::Event::CursorLeft => {
+                if !self.state.gesture.is_idle() {
+                    let modifiers = rc_core::DragModifiers {
+                        shift: self.current_modifiers.shift(),
+                        ctrl: self.current_modifiers.command(),
+                    };
+                    return self.update(Message::Action(UiAction::GestureCursorLeftWindow(
+                        modifiers,
+                    )));
+                }
+                Task::none()
+            }
             iced::mouse::Event::ButtonReleased(
                 btn @ (iced::mouse::Button::Left | iced::mouse::Button::Right),
             ) => {
@@ -751,7 +763,9 @@ impl App {
                 Effect::NativeProperties { pane, paths } => {
                     platform::show_native_properties(pane, paths)
                 }
-                Effect::StartExternalDrag(paths) => platform::start_external_drag(paths),
+                Effect::StartExternalDrag { paths, allow_move } => {
+                    platform::start_external_drag(paths, allow_move)
+                }
                 Effect::BringWindowToFront => platform::bring_to_front(),
                 Effect::PersistState {
                     paths,

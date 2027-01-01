@@ -27,7 +27,7 @@ pub fn about<'a>(app: &App, active_tab: usize) -> Element<'a, Message> {
     };
 
     let body: Element<'a, Message> = if active_tab == 0 {
-        column![
+        let mut info_col = column![
             text(t(locale, TextKey::AboutDesc)).size(12),
             text(format!(
                 "{}: {} (iced 0.14)",
@@ -48,23 +48,27 @@ pub fn about<'a>(app: &App, active_tab: usize) -> Element<'a, Message> {
             ))
             .size(11)
             .color(pal.text_muted),
-            container(
-                column![
-                    text(t(locale, TextKey::AboutListaryTipTitle))
-                        .size(12)
-                        .color(pal.accent),
-                    text(t(locale, TextKey::AboutListaryTipBody))
-                        .size(11)
-                        .color(pal.text_secondary),
-                ]
-                .spacing(4),
-            )
-            .padding(10)
-            .width(Length::Fill)
-            .style(theme::panel_box),
         ]
-        .spacing(10)
-        .into()
+        .spacing(10);
+        if cfg!(windows) {
+            info_col = info_col.push(
+                container(
+                    column![
+                        text(t(locale, TextKey::AboutListaryTipTitle))
+                            .size(12)
+                            .color(pal.accent),
+                        text(t(locale, TextKey::AboutListaryTipBody))
+                            .size(11)
+                            .color(pal.text_secondary),
+                    ]
+                    .spacing(4),
+                )
+                .padding(10)
+                .width(Length::Fill)
+                .style(theme::panel_box),
+            );
+        }
+        info_col.into()
     } else {
         let rows = [
             ("F2", "Rename"),

@@ -399,6 +399,7 @@ pub enum UiAction {
         modifiers: DragModifiers,
     },
     GestureCancel,
+    GestureCursorLeftWindow(DragModifiers),
     ExternalFilesDropped {
         paths: Vec<PathBuf>,
         target_dir: PathBuf,

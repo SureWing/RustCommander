@@ -29,7 +29,7 @@ pub use system::{
 pub use win_shell::{
     bring_window_to_front, show_file_properties, show_native_context_menu,
     show_native_context_menu_ex, show_native_sendto_menu, show_window_startup_sync,
-    start_external_file_drag, ExternalDragResult,
+    start_external_file_drag, start_external_file_drag_in_window, ExternalDragResult,
 };
 
 /// Strip Windows extended-length path prefixes (`\\?\` / `\\?\UNC\`) for APIs that expect

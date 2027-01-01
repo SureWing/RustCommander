@@ -35,14 +35,18 @@ pub fn show_window_startup_sync(hwnd: isize, maximized: bool, focus: bool) {
     }
 }
 
-/// Restore (if minimized) and bring an existing window to the foreground on Windows without
-/// overwriting its saved `WINDOWPLACEMENT`. No-op on other platforms.
+/// Restore (if minimized) and bring an existing window to the foreground.
 pub fn bring_window_to_front(hwnd: isize) {
     #[cfg(windows)]
     {
         windows_impl::bring_window_to_front(hwnd);
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = hwnd;
+        macos_impl::bring_to_front();
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = hwnd;
     }
@@ -72,6 +76,40 @@ pub fn start_external_file_drag(paths: &[PathBuf], allow_move: bool) -> External
     {
         let _ = (paths, allow_move);
         ExternalDragResult::NotStarted
+    }
+}
+
+/// Start an OS-native outbound file drag session bound to a native window handle (`HWND` on
+/// Windows, `NSView*` on macOS).
+///
+/// - On **macOS**, MUST be called on the main thread (non-blocking). Starts an AppKit
+///   `NSDraggingSession` carrying `NSURL` file pasteboard writers with `Copy | Link | Delete`
+///   (plus `Move` when `allow_move` is true) so files can be dragged directly to the **Dock Trash**,
+///   Finder, Desktop, or other apps. Invokes `on_end` when the session completes.
+/// - On **Windows**, delegates to `DoDragDrop` (blocking) and invokes `on_end` on completion.
+/// - On other platforms, calls `on_end(ExternalDragResult::NotStarted)` and returns `false`.
+pub fn start_external_file_drag_in_window(
+    window_handle: isize,
+    paths: &[PathBuf],
+    allow_move: bool,
+    on_end: impl FnOnce(ExternalDragResult) + Send + 'static,
+) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos_impl::start_external_drag(window_handle, paths, allow_move, on_end)
+    }
+    #[cfg(windows)]
+    {
+        let _ = window_handle;
+        let result = windows_impl::start_external_drag(paths, allow_move);
+        on_end(result);
+        !matches!(result, ExternalDragResult::NotStarted)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = (window_handle, paths, allow_move);
+        on_end(ExternalDragResult::NotStarted);
+        false
     }
 }
 
@@ -132,6 +170,253 @@ pub fn show_native_sendto_menu(paths: &[PathBuf]) -> Result<(), PlatformError> {
         Err(PlatformError::Unsupported(
             "native Send To menu is Windows-only",
         ))
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_impl {
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+
+    use objc2::rc::Retained;
+    use objc2::runtime::ProtocolObject;
+    use objc2::{define_class, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly};
+    use objc2_app_kit::{
+        NSApplication, NSDragOperation, NSDraggingContext, NSDraggingFormation, NSDraggingItem,
+        NSDraggingSession, NSDraggingSource, NSEvent, NSEventType, NSPasteboardWriting, NSView,
+        NSWorkspace,
+    };
+    use objc2_foundation::{
+        NSArray, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURL,
+    };
+
+    use super::ExternalDragResult;
+
+    type DragEndCallback = Box<dyn FnOnce(ExternalDragResult) + Send + 'static>;
+
+    struct DragSourceIvars {
+        paths: Vec<PathBuf>,
+        allow_move: bool,
+        on_end: RefCell<Option<DragEndCallback>>,
+    }
+
+    thread_local! {
+        // Keep active dragging source alive for the entire AppKit session.
+        static ACTIVE_DRAG_SOURCES: RefCell<Vec<Retained<RcDragSource>>> =
+            const { RefCell::new(Vec::new()) };
+    }
+
+    define_class!(
+        // SAFETY: NSObject has no subclassing restrictions and RcDragSource has no Drop impl.
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[ivars = DragSourceIvars]
+        struct RcDragSource;
+
+        unsafe impl NSObjectProtocol for RcDragSource {}
+
+        unsafe impl NSDraggingSource for RcDragSource {
+            #[unsafe(method(draggingSession:sourceOperationMaskForDraggingContext:))]
+            fn dragging_session_source_operation_mask_for_dragging_context(
+                &self,
+                _session: &NSDraggingSession,
+                context: NSDraggingContext,
+            ) -> NSDragOperation {
+                let mut mask =
+                    NSDragOperation::Copy | NSDragOperation::Link | NSDragOperation::Delete;
+                if self.ivars().allow_move || context == NSDraggingContext::WithinApplication {
+                    mask |= NSDragOperation::Move;
+                }
+                mask
+            }
+
+            #[unsafe(method(draggingSession:endedAtPoint:operation:))]
+            fn dragging_session_ended_at_point_operation(
+                &self,
+                _session: &NSDraggingSession,
+                _screen_point: NSPoint,
+                operation: NSDragOperation,
+            ) {
+                let paths = self.ivars().paths.clone();
+                let cb = self.ivars().on_end.borrow_mut().take();
+
+                if operation.contains(NSDragOperation::Delete) {
+                    // Dock Trash drop returns NSDragOperationDelete; move any remaining files to Trash.
+                    let remaining: Vec<PathBuf> = paths
+                        .into_iter()
+                        .filter(|p| std::fs::symlink_metadata(p).is_ok())
+                        .collect();
+                    if let Some(cb) = cb {
+                        if !remaining.is_empty() {
+                            let _ = std::thread::Builder::new()
+                                .name("rc-mac-trash-drop".into())
+                                .spawn(move || {
+                                    if let Err(err) = crate::system::trash_paths(&remaining) {
+                                        eprintln!(
+                                            "RustCommander macOS drag-to-trash failed: {err}"
+                                        );
+                                    }
+                                    cb(ExternalDragResult::Moved);
+                                });
+                        } else {
+                            cb(ExternalDragResult::Moved);
+                        }
+                    } else if !remaining.is_empty() {
+                        let _ = crate::system::trash_paths(&remaining);
+                    }
+                } else if let Some(cb) = cb {
+                    let result = if operation.contains(NSDragOperation::Move) {
+                        ExternalDragResult::Moved
+                    } else if operation.contains(NSDragOperation::Copy) {
+                        ExternalDragResult::Copied
+                    } else if operation.contains(NSDragOperation::Link) {
+                        ExternalDragResult::Linked
+                    } else {
+                        ExternalDragResult::Cancelled
+                    };
+                    cb(result);
+                }
+
+                ACTIVE_DRAG_SOURCES.with(|cell| {
+                    cell.borrow_mut().retain(|s| !std::ptr::eq(&**s, self));
+                });
+            }
+        }
+    );
+
+    impl RcDragSource {
+        fn new(
+            mtm: MainThreadMarker,
+            paths: Vec<PathBuf>,
+            allow_move: bool,
+            on_end: DragEndCallback,
+        ) -> Retained<Self> {
+            let this = Self::alloc(mtm).set_ivars(DragSourceIvars {
+                paths,
+                allow_move,
+                on_end: RefCell::new(Some(on_end)),
+            });
+            unsafe { objc2::msg_send![super(this), init] }
+        }
+    }
+
+    pub fn bring_to_front() {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let app = NSApplication::sharedApplication(mtm);
+        #[allow(deprecated)]
+        app.activateIgnoringOtherApps(true);
+    }
+
+    pub fn start_external_drag(
+        ns_view_ptr: isize,
+        paths: &[PathBuf],
+        allow_move: bool,
+        on_end: impl FnOnce(ExternalDragResult) + Send + 'static,
+    ) -> bool {
+        if paths.is_empty() || ns_view_ptr == 0 {
+            on_end(ExternalDragResult::NotStarted);
+            return false;
+        }
+        let Some(mtm) = MainThreadMarker::new() else {
+            on_end(ExternalDragResult::NotStarted);
+            return false;
+        };
+        let view_ptr = ns_view_ptr as *mut NSView;
+        let view: &NSView = unsafe { &*view_ptr };
+        let Some(window) = view.window() else {
+            on_end(ExternalDragResult::NotStarted);
+            return false;
+        };
+        let app = NSApplication::sharedApplication(mtm);
+
+        let loc_in_win = window.mouseLocationOutsideOfEventStream();
+        let origin = view.convertPoint_fromView(loc_in_win, None);
+        let cur_event = app.currentEvent();
+        let drag_event: Option<Retained<NSEvent>> = match cur_event {
+            Some(ev)
+                if matches!(
+                    ev.r#type(),
+                    NSEventType::LeftMouseDown
+                        | NSEventType::LeftMouseDragged
+                        | NSEventType::RightMouseDown
+                        | NSEventType::RightMouseDragged
+                ) =>
+            {
+                Some(ev)
+            }
+            Some(ev) => NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+                NSEventType::LeftMouseDragged,
+                loc_in_win,
+                ev.modifierFlags(),
+                ev.timestamp(),
+                window.windowNumber(),
+                None,
+                0,
+                1,
+                1.0,
+            ),
+            None => NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+                NSEventType::LeftMouseDragged,
+                loc_in_win,
+                NSEvent::modifierFlags_class(),
+                0.0,
+                window.windowNumber(),
+                None,
+                0,
+                1,
+                1.0,
+            ),
+        };
+        let Some(drag_event) = drag_event else {
+            on_end(ExternalDragResult::NotStarted);
+            return false;
+        };
+
+        let workspace = NSWorkspace::sharedWorkspace();
+        let mut items: Vec<Retained<NSDraggingItem>> = Vec::with_capacity(paths.len());
+        let mut valid_paths: Vec<PathBuf> = Vec::with_capacity(paths.len());
+        for (i, path) in paths.iter().enumerate() {
+            if std::fs::symlink_metadata(path).is_err() {
+                continue;
+            }
+            let path_str = path.to_string_lossy();
+            let ns_path = NSString::from_str(&path_str);
+            let url = NSURL::fileURLWithPath(&ns_path);
+            let writer: &ProtocolObject<dyn NSPasteboardWriting> = ProtocolObject::from_ref(&*url);
+            let item = NSDraggingItem::initWithPasteboardWriter(NSDraggingItem::alloc(), writer);
+            let icon = workspace.iconForFile(&ns_path);
+            icon.setSize(NSSize::new(32.0, 32.0));
+            let offset = (i.min(8) as f64) * 3.0;
+            let frame = NSRect::new(
+                NSPoint::new(origin.x - 16.0 + offset, origin.y - 16.0 - offset),
+                NSSize::new(32.0, 32.0),
+            );
+            unsafe {
+                item.setDraggingFrame_contents(frame, Some(&*icon));
+            }
+            items.push(item);
+            valid_paths.push(path.clone());
+        }
+        if items.is_empty() {
+            on_end(ExternalDragResult::NotStarted);
+            return false;
+        }
+
+        let ns_items = NSArray::from_retained_slice(&items);
+        let source = RcDragSource::new(mtm, valid_paths, allow_move, Box::new(on_end));
+        let source_proto: &ProtocolObject<dyn NSDraggingSource> =
+            ProtocolObject::from_ref(&*source);
+        ACTIVE_DRAG_SOURCES.with(|cell| {
+            cell.borrow_mut().push(source.clone());
+        });
+
+        let session =
+            view.beginDraggingSessionWithItems_event_source(&ns_items, &drag_event, source_proto);
+        session.setAnimatesToStartingPositionsOnCancelOrFail(true);
+        session.setDraggingFormation(NSDraggingFormation::Pile);
+        true
     }
 }
 

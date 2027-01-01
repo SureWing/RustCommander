@@ -266,73 +266,99 @@ pub fn view<'a>(app: &App, draft: &SettingsDraft) -> Element<'a, Message> {
         ]
         .spacing(8)
         .into(),
-        _ => column![
-            row![
-                text(t(locale, TextKey::SettingsEverythingInstance))
-                    .size(12)
-                    .width(150),
-                text_input("default", &draft.everything_instance)
-                    .size(12)
-                    .padding([4, 8])
-                    .on_input(|s| Message::Action(UiAction::SetSettingsEverythingInstance(s))),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-            row![
-                text(t(locale, TextKey::SettingsCustomTerminal))
-                    .size(12)
-                    .width(150),
-                text_input("auto", &draft.custom_terminal)
-                    .size(12)
-                    .padding([4, 8])
-                    .on_input(|s| Message::Action(UiAction::SetSettingsCustomTerminal(s))),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-            rule::horizontal(1),
-            row![
-                text(format!(
-                    "{}: {}",
-                    t(locale, TextKey::SettingsDefaultFmTitle),
-                    if app.state.default_fm_active {
-                        t(locale, TextKey::SettingsDefaultFmActive)
+        _ => {
+            let mut tools = column![].spacing(10);
+            if cfg!(windows) {
+                tools = tools.push(
+                    row![
+                        text(t(locale, TextKey::SettingsEverythingInstance))
+                            .size(12)
+                            .width(150),
+                        text_input("default", &draft.everything_instance)
+                            .size(12)
+                            .padding([4, 8])
+                            .on_input(|s| {
+                                Message::Action(UiAction::SetSettingsEverythingInstance(s))
+                            }),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                );
+            } else {
+                let index_note = if cfg!(target_os = "macos") {
+                    if locale == Locale::ZhCn {
+                        "快速搜索索引：自动使用 macOS Spotlight (mdfind)，无需额外安装工具。"
                     } else {
-                        t(locale, TextKey::SettingsDefaultFmInactive)
+                        "Search index: uses native macOS Spotlight (mdfind) automatically."
                     }
-                ))
-                .size(12)
-                .color(pal.text_secondary),
-                space::horizontal(),
-                button(text(t(locale, TextKey::SettingsDefaultFmEnable)).size(12))
-                    .padding([4, 10])
-                    .style(theme::flat_button)
-                    .on_press(Message::Action(UiAction::EnableDefaultFm)),
-                button(text(t(locale, TextKey::SettingsDefaultFmRestore)).size(12))
-                    .padding([4, 10])
-                    .style(theme::flat_button)
-                    .on_press(Message::Action(UiAction::RestoreDefaultFm)),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-            text(format!(
-                "{}: {} ({})",
-                if locale == Locale::ZhCn {
-                    "渲染器"
+                } else if locale == Locale::ZhCn {
+                    "快速搜索索引：检测到 plocate / locate 时自动启用，否则回退内置多线程搜索。"
                 } else {
-                    "Renderer"
-                },
-                app.renderer_info.as_deref().unwrap_or("detecting..."),
-                if cfg!(debug_assertions) {
-                    "debug"
-                } else {
-                    "release"
-                }
-            ))
-            .size(11)
-            .color(pal.text_muted),
-        ]
-        .spacing(10)
-        .into(),
+                    "Search index: uses plocate / locate when available, else built-in scanner."
+                };
+                tools = tools.push(text(index_note).size(11).color(pal.text_secondary));
+            }
+            tools
+                .push(
+                    row![
+                        text(t(locale, TextKey::SettingsCustomTerminal))
+                            .size(12)
+                            .width(150),
+                        text_input("auto", &draft.custom_terminal)
+                            .size(12)
+                            .padding([4, 8])
+                            .on_input(|s| Message::Action(UiAction::SetSettingsCustomTerminal(s))),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .push(rule::horizontal(1))
+                .push(
+                    row![
+                        text(format!(
+                            "{}: {}",
+                            t(locale, TextKey::SettingsDefaultFmTitle),
+                            if app.state.default_fm_active {
+                                t(locale, TextKey::SettingsDefaultFmActive)
+                            } else {
+                                t(locale, TextKey::SettingsDefaultFmInactive)
+                            }
+                        ))
+                        .size(12)
+                        .color(pal.text_secondary),
+                        space::horizontal(),
+                        button(text(t(locale, TextKey::SettingsDefaultFmEnable)).size(12))
+                            .padding([4, 10])
+                            .style(theme::flat_button)
+                            .on_press(Message::Action(UiAction::EnableDefaultFm)),
+                        button(text(t(locale, TextKey::SettingsDefaultFmRestore)).size(12))
+                            .padding([4, 10])
+                            .style(theme::flat_button)
+                            .on_press(Message::Action(UiAction::RestoreDefaultFm)),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .push(
+                    text(format!(
+                        "{}: {} ({})",
+                        if locale == Locale::ZhCn {
+                            "渲染器"
+                        } else {
+                            "Renderer"
+                        },
+                        app.renderer_info.as_deref().unwrap_or("detecting..."),
+                        if cfg!(debug_assertions) {
+                            "debug"
+                        } else {
+                            "release"
+                        }
+                    ))
+                    .size(11)
+                    .color(pal.text_muted),
+                )
+                .into()
+        }
     };
 
     column![

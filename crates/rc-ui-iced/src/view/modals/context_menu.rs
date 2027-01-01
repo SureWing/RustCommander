@@ -158,25 +158,38 @@ pub fn context_menu<'a>(app: &App, pane: PaneId, kind: &ContextMenuKind) -> Elem
                 },
                 true,
             ));
-            col = col.push(item(
-                t(locale, TextKey::CtxSendTo).into(),
-                UiAction::OpenSendToMenu {
-                    pane,
-                    paths: app.state.pane(pane).effective_selection(),
-                    position: Point2::new(280.0, 200.0),
-                },
-                true,
-            ));
-            col = col.push(item(
-                t(locale, TextKey::BtnSystemMenu).into(),
-                UiAction::OpenNativeContextMenu {
-                    pane,
-                    target: Some(t_path),
-                    bg: false,
-                    extended_verbs: false,
-                },
-                true,
-            ));
+            if cfg!(windows) {
+                col = col.push(item(
+                    t(locale, TextKey::CtxSendTo).into(),
+                    UiAction::OpenSendToMenu {
+                        pane,
+                        paths: app.state.pane(pane).effective_selection(),
+                        position: Point2::new(280.0, 200.0),
+                    },
+                    true,
+                ));
+                col = col.push(item(
+                    t(locale, TextKey::BtnSystemMenu).into(),
+                    UiAction::OpenNativeContextMenu {
+                        pane,
+                        target: Some(t_path),
+                        bg: false,
+                        extended_verbs: false,
+                    },
+                    true,
+                ));
+            } else {
+                let reveal_key = if cfg!(target_os = "macos") {
+                    TextKey::CtxRevealInFinder
+                } else {
+                    TextKey::CtxOpenInFileManager
+                };
+                col = col.push(item(
+                    t(locale, reveal_key).into(),
+                    UiAction::RevealInSystem(t_path),
+                    true,
+                ));
+            }
         }
         ContextMenuKind::BlankArea => {
             col = col.push(item(
@@ -223,16 +236,29 @@ pub fn context_menu<'a>(app: &App, pane: PaneId, kind: &ContextMenuKind) -> Elem
                 UiAction::OpenTerminalAt(pane),
                 true,
             ));
-            col = col.push(item(
-                t(locale, TextKey::BtnSystemMenu).into(),
-                UiAction::OpenNativeContextMenu {
-                    pane,
-                    target: None,
-                    bg: true,
-                    extended_verbs: false,
-                },
-                true,
-            ));
+            if cfg!(windows) {
+                col = col.push(item(
+                    t(locale, TextKey::BtnSystemMenu).into(),
+                    UiAction::OpenNativeContextMenu {
+                        pane,
+                        target: None,
+                        bg: true,
+                        extended_verbs: false,
+                    },
+                    true,
+                ));
+            } else if let Some(dir) = app.state.pane(pane).current_path().as_local() {
+                let reveal_key = if cfg!(target_os = "macos") {
+                    TextKey::CtxRevealInFinder
+                } else {
+                    TextKey::CtxOpenInFileManager
+                };
+                col = col.push(item(
+                    t(locale, reveal_key).into(),
+                    UiAction::RevealInSystem(dir.to_path_buf()),
+                    true,
+                ));
+            }
         }
         ContextMenuKind::Tab { tab_index } => {
             let idx = *tab_index;

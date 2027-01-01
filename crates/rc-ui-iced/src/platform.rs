@@ -100,14 +100,67 @@ pub fn show_native_properties(pane: PaneId, paths: Vec<PathBuf>) -> Task<Message
     )
 }
 
-pub fn start_external_drag(paths: Vec<PathBuf>) -> Task<Message> {
-    Task::perform(
-        async move {
-            let _ = tokio::task::spawn_blocking(move || {
-                rc_platform::start_external_file_drag(&paths, true)
-            })
-            .await;
-        },
-        |_| Message::Action(UiAction::Noop),
-    )
+pub fn start_external_drag(paths: Vec<PathBuf>, allow_move: bool) -> Task<Message> {
+    if paths.is_empty() {
+        return Task::none();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let paths_for_drag = paths.clone();
+        native_window_handle().then(move |handle| {
+            let Some(h) = handle else {
+                return Task::none();
+            };
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let drag_paths = paths_for_drag.clone();
+            let started = rc_platform::start_external_file_drag_in_window(
+                h,
+                &drag_paths,
+                allow_move,
+                move |r| {
+                    let _ = tx.send(r);
+                },
+            );
+            if !started {
+                return Task::none();
+            }
+            let done_paths = paths_for_drag.clone();
+            Task::perform(
+                async move {
+                    rx.await
+                        .unwrap_or(rc_platform::ExternalDragResult::Cancelled)
+                },
+                move |result| {
+                    Message::Backend(BackendEvent::ExternalDragFinished {
+                        result,
+                        paths: done_paths.clone(),
+                    })
+                },
+            )
+        })
+    }
+    #[cfg(windows)]
+    {
+        let done_paths = paths.clone();
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    rc_platform::start_external_file_drag(&paths, allow_move)
+                })
+                .await
+                .unwrap_or(rc_platform::ExternalDragResult::Cancelled)
+            },
+            move |result| {
+                Message::Backend(BackendEvent::ExternalDragFinished {
+                    result,
+                    paths: done_paths.clone(),
+                })
+            },
+        )
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = (paths, allow_move);
+        Task::none()
+    }
 }
