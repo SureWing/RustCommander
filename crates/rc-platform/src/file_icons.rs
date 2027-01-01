@@ -66,8 +66,9 @@ pub fn extract_native_icon(path: &Path, is_dir: bool, extension: &str) -> Option
 mod windows_impl {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::ptr;
+    use std::sync::{mpsc, OnceLock};
 
     use windows_sys::Win32::Graphics::Gdi::{
         DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO,
@@ -85,45 +86,62 @@ mod windows_impl {
     use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO};
 
     use super::{is_per_file_icon_ext, NativeIconData};
+    use crate::strip_extended_path_prefix;
 
-    struct ComInitGuard(bool);
-    impl Drop for ComInitGuard {
-        fn drop(&mut self) {
-            if self.0 {
-                unsafe {
-                    CoUninitialize();
-                }
-            }
-        }
+    struct IconRequest {
+        path: PathBuf,
+        is_dir: bool,
+        extension: String,
+        reply: mpsc::SyncSender<Option<NativeIconData>>,
     }
 
-    thread_local! {
-        static COM_INIT: ComInitGuard = unsafe {
-            let hr = CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32);
-            // S_OK (0) or S_FALSE (1) require matching CoUninitialize on thread exit.
-            ComInitGuard(hr == 0 || hr == 1)
-        };
-    }
-
-    fn strip_long_prefix(raw: &str) -> String {
-        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
-            format!(r"\\{rest}")
-        } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-            rest.to_string()
-        } else {
-            raw.to_string()
-        }
+    // Use a dedicated persistent STA worker thread instead of TLS `CoUninitialize()` in Drop
+    // to avoid Windows loader-lock / FLS teardown deadlocks on thread exit.
+    fn icon_worker_tx() -> Option<&'static mpsc::Sender<IconRequest>> {
+        static WORKER_TX: OnceLock<Option<mpsc::Sender<IconRequest>>> = OnceLock::new();
+        WORKER_TX
+            .get_or_init(|| {
+                let (tx, rx) = mpsc::channel::<IconRequest>();
+                std::thread::Builder::new()
+                    .name("rc-win-icon".to_string())
+                    .spawn(move || unsafe {
+                        let hr = CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32);
+                        let com_init = hr == 0 || hr == 1;
+                        while let Ok(req) = rx.recv() {
+                            let res = extract_on_sta(&req.path, req.is_dir, &req.extension);
+                            let _ = req.reply.send(res);
+                        }
+                        if com_init {
+                            CoUninitialize();
+                        }
+                    })
+                    .ok()?;
+                Some(tx)
+            })
+            .as_ref()
     }
 
     pub fn extract(path: &Path, is_dir: bool, extension: &str) -> Option<NativeIconData> {
-        COM_INIT.with(|_| {});
+        let tx = icon_worker_tx()?;
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        tx.send(IconRequest {
+            path: path.to_path_buf(),
+            is_dir,
+            extension: extension.to_string(),
+            reply: reply_tx,
+        })
+        .ok()?;
+        reply_rx.recv().ok().flatten()
+    }
+
+    fn extract_on_sta(path: &Path, is_dir: bool, extension: &str) -> Option<NativeIconData> {
         let ext_lower = extension
             .trim()
             .trim_start_matches('.')
             .to_ascii_lowercase();
         let use_real_path = !is_dir && is_per_file_icon_ext(&ext_lower);
         let target_str = if use_real_path {
-            strip_long_prefix(&path.to_string_lossy())
+            strip_extended_path_prefix(&path.to_string_lossy())
         } else if is_dir {
             "folder".to_string()
         } else if ext_lower.is_empty() {
@@ -166,6 +184,25 @@ mod windows_impl {
         icon_data
     }
 
+    fn make_top_down_bmi(w: i32, h: i32) -> BITMAPINFO {
+        BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h, // top-down
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                biSizeImage: 0,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            },
+            bmiColors: [unsafe { std::mem::zeroed() }],
+        }
+    }
+
     unsafe fn hicon_to_rgba(
         hicon: windows_sys::Win32::UI::WindowsAndMessaging::HICON,
     ) -> Option<NativeIconData> {
@@ -193,25 +230,13 @@ mod windows_impl {
             if w <= 0 || h <= 0 || w > 128 || h > 128 {
                 return None;
             }
-            let mut bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w,
-                    biHeight: -h, // top-down
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB,
-                    biSizeImage: 0,
-                    biXPelsPerMeter: 0,
-                    biYPelsPerMeter: 0,
-                    biClrUsed: 0,
-                    biClrImportant: 0,
-                },
-                bmiColors: [std::mem::zeroed()],
-            };
+            let hdc = GetDC(ptr::null_mut());
+            if hdc.is_null() {
+                return None;
+            }
+            let mut bmi = make_top_down_bmi(w, h);
             let pixel_count = (w as usize) * (h as usize);
             let mut buf = vec![0u8; pixel_count * 4];
-            let hdc = GetDC(ptr::null_mut());
             let copied = GetDIBits(
                 hdc,
                 hbm_color,
@@ -232,20 +257,30 @@ mod windows_impl {
                 }
             }
             // Legacy icons without alpha channel store transparency in hbmMask.
-            if copied != 0 && !any_alpha && !hbm_mask.is_null() {
-                let mut mask_buf = vec![0u8; pixel_count * 4];
-                let mask_ok = GetDIBits(
-                    hdc,
-                    hbm_mask,
-                    0,
-                    h as u32,
-                    mask_buf.as_mut_ptr() as *mut _,
-                    &mut bmi,
-                    DIB_RGB_COLORS,
-                );
-                if mask_ok != 0 {
-                    for (px, mpx) in buf.chunks_exact_mut(4).zip(mask_buf.chunks_exact(4)) {
-                        px[3] = if mpx[0] == 0 { 255 } else { 0 };
+            if copied != 0 && !any_alpha {
+                let mut mask_applied = false;
+                if !hbm_mask.is_null() {
+                    let mut mask_bmi = make_top_down_bmi(w, h);
+                    let mut mask_buf = vec![0u8; pixel_count * 4];
+                    let mask_ok = GetDIBits(
+                        hdc,
+                        hbm_mask,
+                        0,
+                        h as u32,
+                        mask_buf.as_mut_ptr() as *mut _,
+                        &mut mask_bmi,
+                        DIB_RGB_COLORS,
+                    );
+                    if mask_ok != 0 {
+                        for (px, mpx) in buf.chunks_exact_mut(4).zip(mask_buf.chunks_exact(4)) {
+                            px[3] = if mpx[0] == 0 { 255 } else { 0 };
+                        }
+                        mask_applied = true;
+                    }
+                }
+                if !mask_applied {
+                    for px in buf.chunks_exact_mut(4) {
+                        px[3] = 255;
                     }
                 }
             }
@@ -273,7 +308,7 @@ mod windows_impl {
 mod macos_impl {
     use std::fs;
     use std::path::Path;
-    use std::process::Command;
+    use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{is_per_file_icon_ext, NativeIconData};
@@ -293,8 +328,6 @@ mod macos_impl {
             is_dir && ext_lower == "app" || (!is_dir && is_per_file_icon_ext(&ext_lower));
 
         let script = if use_real_path {
-            let p_str = path.to_string_lossy().into_owned();
-            let _ = p_str;
             "use framework \"AppKit\"\n\
              on run argv\n\
                set targetPath to item 1 of argv\n\
@@ -332,6 +365,9 @@ mod macos_impl {
 
         let status = Command::new("osascript")
             .args(["-e", script, "--", &arg1, &tmp_str])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .status()
             .ok()?;
         if !status.success() {
@@ -389,17 +425,39 @@ mod linux_impl {
         }
     }
 
+    fn icon_search_roots() -> Vec<PathBuf> {
+        let mut roots = Vec::new();
+        if let Some(xdg_home) = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from) {
+            if !xdg_home.as_os_str().is_empty() && xdg_home.is_absolute() {
+                roots.push(xdg_home.join("icons"));
+            }
+        } else if let Some(home) = std::env::var_os("HOME") {
+            roots.push(PathBuf::from(home).join(".local/share/icons"));
+        }
+        if let Some(xdg_dirs) = std::env::var_os("XDG_DATA_DIRS") {
+            for dir in std::env::split_paths(&xdg_dirs) {
+                if dir.is_absolute() {
+                    let candidate = dir.join("icons");
+                    if !roots.contains(&candidate) {
+                        roots.push(candidate);
+                    }
+                }
+            }
+        }
+        let usr_share = PathBuf::from("/usr/share/icons");
+        if !roots.contains(&usr_share) {
+            roots.push(usr_share);
+        }
+        roots
+    }
+
     pub fn extract(is_dir: bool, extension: &str) -> Option<NativeIconData> {
         let ext_lower = extension
             .trim()
             .trim_start_matches('.')
             .to_ascii_lowercase();
         let names = icon_names_for(is_dir, &ext_lower);
-        let mut roots = Vec::new();
-        if let Some(home) = std::env::var_os("HOME") {
-            roots.push(PathBuf::from(home).join(".local/share/icons"));
-        }
-        roots.push(PathBuf::from("/usr/share/icons"));
+        let roots = icon_search_roots();
         let themes = ["Yaru", "Papirus", "breeze", "Adwaita", "gnome", "hicolor"];
         let sizes = [
             "24x24/places",

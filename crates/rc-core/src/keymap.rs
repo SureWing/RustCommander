@@ -135,7 +135,7 @@ impl Default for KeymapConfig {
         );
         b.insert(
             Action::FocusQuickFilter,
-            KeyStroke::new("f", true, false, false),
+            KeyStroke::new("/", false, false, false),
         );
         b.insert(
             Action::ClearQuickFilter,
@@ -155,7 +155,7 @@ impl Default for KeymapConfig {
             Action::PasteClipboard,
             KeyStroke::new("v", true, false, false),
         );
-        b.insert(Action::Refresh, KeyStroke::new("f5", true, false, false));
+        b.insert(Action::Refresh, KeyStroke::new("r", true, false, false));
         b.insert(
             Action::CycleSplitLayout,
             KeyStroke::new("s", true, true, false),

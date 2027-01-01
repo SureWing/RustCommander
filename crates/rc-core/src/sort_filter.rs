@@ -49,13 +49,24 @@ impl Default for SortSpec {
     }
 }
 
-fn char_sort_key(c: char) -> String {
-    if c.is_ascii() {
-        c.to_ascii_lowercase().to_string()
-    } else if let Some(py) = c.to_pinyin() {
-        format!("~{}", py.plain())
-    } else {
-        c.to_lowercase().collect()
+/// Non-ASCII private-use sentinel placed before pinyin keys so Chinese entries sort
+/// consistently after ASCII filenames (including literal `~*`) without interleaving.
+const PINYIN_SORT_TAG: char = '\u{E000}';
+
+fn push_chunk_sort_key(s: &str, out: &mut String) {
+    out.clear();
+    out.reserve(s.len());
+    for c in s.chars() {
+        if c.is_ascii() {
+            out.push(c.to_ascii_lowercase());
+        } else if let Some(py) = c.to_pinyin() {
+            out.push(PINYIN_SORT_TAG);
+            out.push_str(py.plain());
+        } else {
+            for lc in c.to_lowercase() {
+                out.push(lc);
+            }
+        }
     }
 }
 
@@ -85,6 +96,8 @@ fn split_chunks(s: &str) -> Vec<(bool, &str)> {
 pub fn natural_pinyin_cmp(a: &str, b: &str) -> Ordering {
     let ca = split_chunks(a);
     let cb = split_chunks(b);
+    let mut ka = String::new();
+    let mut kb = String::new();
     for ((da, sa), (db, sb)) in ca.iter().zip(cb.iter()) {
         if *da && *db {
             let trimmed_a = sa.trim_start_matches('0');
@@ -98,8 +111,8 @@ pub fn natural_pinyin_cmp(a: &str, b: &str) -> Ordering {
                 return ord;
             }
         } else {
-            let ka: String = sa.chars().map(char_sort_key).collect();
-            let kb: String = sb.chars().map(char_sort_key).collect();
+            push_chunk_sort_key(sa, &mut ka);
+            push_chunk_sort_key(sb, &mut kb);
             let ord = ka.cmp(&kb);
             if ord != Ordering::Equal {
                 return ord;
@@ -361,6 +374,10 @@ mod tests {
             Ordering::Less
         );
         assert_eq!(natural_pinyin_cmp("北京", "上海"), Ordering::Less);
+        // Literal `~` filenames must stay grouped before pinyin entries without interleaving.
+        assert_eq!(natural_pinyin_cmp("~alpha", "北京"), Ordering::Less);
+        assert_eq!(natural_pinyin_cmp("~zeta", "北京"), Ordering::Less);
+        assert_eq!(natural_pinyin_cmp("~alpha", "~zeta"), Ordering::Less);
     }
 
     #[test]

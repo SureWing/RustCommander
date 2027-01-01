@@ -39,8 +39,9 @@ pub use tabs::{
     PaneTabManager, PersistedTabs, TabCloseResult, TabColor, TabId, TabLockMode, TabState,
 };
 pub use transfer::{
-    calculate_folder_size, calculate_items_size_with_progress, ConflictChoice, ConflictDecision,
-    ConflictInfo, FolderSizeStats, TransferControl, TransferEngine, TransferError, TransferEvent,
-    TransferJob, TransferKind, TransferProgress, TransferStatus,
+    calculate_folder_size, calculate_items_size_with_progress, folder_size_cancellable_sync,
+    ConflictChoice, ConflictDecision, ConflictInfo, FolderSizeStats, TransferControl,
+    TransferEngine, TransferError, TransferEvent, TransferJob, TransferKind, TransferProgress,
+    TransferStatus,
 };
 pub use watcher::{DirectoryWatcher, WatchEvent};

@@ -69,12 +69,33 @@ fn strip_known_ext(name: &str, suffix: &str) -> String {
     }
 }
 
-/// Returns `%APPDATA%\Microsoft\Windows\SendTo` on Windows.
+#[cfg(windows)]
+fn known_folder_path(folder_id: &windows::core::GUID) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+
+    unsafe {
+        let raw = SHGetKnownFolderPath(folder_id, KF_FLAG_DEFAULT, None).ok()?;
+        let mut len = 0usize;
+        while *raw.0.add(len) != 0 {
+            len += 1;
+        }
+        let path = PathBuf::from(OsString::from_wide(std::slice::from_raw_parts(raw.0, len)));
+        CoTaskMemFree(Some(raw.0 as *const _));
+        Some(path)
+    }
+}
+
+/// Returns the user's Windows SendTo folder via `SHGetKnownFolderPath` with env fallback.
 pub fn sendto_folder_path() -> Option<PathBuf> {
     #[cfg(windows)]
     {
-        let appdata = std::env::var_os("APPDATA")?;
-        Some(PathBuf::from(appdata).join(r"Microsoft\Windows\SendTo"))
+        use windows::Win32::UI::Shell::FOLDERID_SendTo;
+        known_folder_path(&FOLDERID_SendTo).or_else(|| {
+            std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join(r"Microsoft\Windows\SendTo"))
+        })
     }
     #[cfg(not(windows))]
     {
@@ -82,7 +103,7 @@ pub fn sendto_folder_path() -> Option<PathBuf> {
     }
 }
 
-/// Enumerate all user SendTo targets from `%APPDATA%\Microsoft\Windows\SendTo`.
+/// Enumerate all user SendTo targets from the SendTo folder.
 pub fn list_sendto_targets() -> Vec<SendToTarget> {
     let Some(dir) = sendto_folder_path() else {
         return Vec::new();
@@ -119,9 +140,27 @@ pub fn list_sendto_targets() -> Vec<SendToTarget> {
 fn windows_display_name(path: &Path) -> Option<String> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+    };
     use windows_sys::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_DISPLAYNAME};
 
-    let wide: Vec<u16> = OsStr::new(path)
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe {
+                    CoUninitialize();
+                }
+            }
+        }
+    }
+
+    let hr = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+    let _com_guard = ComGuard(hr == 0 || hr == 1);
+
+    let clean = crate::strip_extended_path_prefix(&path.to_string_lossy());
+    let wide: Vec<u16> = OsStr::new(&clean)
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
@@ -155,7 +194,9 @@ fn windows_display_name(_path: &Path) -> Option<String> {
 pub fn user_documents_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     {
-        std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("Documents"))
+        use windows::Win32::UI::Shell::FOLDERID_Documents;
+        known_folder_path(&FOLDERID_Documents)
+            .or_else(|| std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("Documents")))
     }
     #[cfg(not(windows))]
     {
@@ -167,56 +208,80 @@ pub fn user_documents_dir() -> Option<PathBuf> {
 pub fn create_desktop_shortcuts(paths: &[PathBuf]) -> Result<(), PlatformError> {
     #[cfg(windows)]
     {
-        use std::process::Command;
+        use std::io::Write;
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+
         if paths.is_empty() {
             return Ok(());
         }
-        // Escape ASCII and Unicode single-quote delimiters PowerShell accepts, and strip `\\?\`.
-        let esc = |s: &str| {
-            let clean = s
-                .strip_prefix(r"\\?\UNC\")
-                .map(|r| format!(r"\\{r}"))
-                .or_else(|| s.strip_prefix(r"\\?\").map(str::to_string))
-                .unwrap_or_else(|| s.to_string());
-            clean
-                .replace('\'', "''")
-                .replace('\u{2018}', "\u{2018}\u{2018}")
-                .replace('\u{2019}', "\u{2019}\u{2019}")
-                .replace('\u{201A}', "\u{201A}\u{201A}")
-                .replace('\u{201B}', "\u{201B}\u{201B}")
-        };
-        let mut script = String::from(
-            "$ws = New-Object -ComObject WScript.Shell; \
-             $desk = [Environment]::GetFolderPath('Desktop'); ",
-        );
+        // Pass targets over UTF-8 stdin to avoid the 32 KiB command-line limit and quote escaping bugs.
+        let script = "\
+$ErrorActionPreference = 'Stop'
+try {
+  [Console]::InputEncoding = [System.Text.Encoding]::UTF8
+  $ws = New-Object -ComObject WScript.Shell
+  $desk = [Environment]::GetFolderPath('Desktop')
+  while ($null -ne ($line = [Console]::ReadLine())) {
+    if ([string]::IsNullOrEmpty($line)) { continue }
+    $base = [System.IO.Path]::GetFileName($line)
+    if ([string]::IsNullOrEmpty($base)) {
+      $drive = $line.TrimEnd('\\', '/')
+      if ($drive.EndsWith(':')) { $base = $drive.TrimEnd(':') } else { $base = 'Shortcut' }
+    }
+    $dst = Join-Path $desk ($base + ' - Shortcut.lnk')
+    $i = 2
+    while (Test-Path -LiteralPath $dst) {
+      $dst = Join-Path $desk ($base + ' - Shortcut (' + $i + ').lnk')
+      $i++
+    }
+    $s = $ws.CreateShortcut($dst)
+    $s.TargetPath = $line
+    $s.Save()
+  }
+} catch {
+  [Console]::Error.WriteLine($_)
+  exit 1
+}";
+        let mut payload = String::new();
         for p in paths {
-            let p_str = p.to_string_lossy();
-            let base = p
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "Shortcut".into());
-            let lnk_name = format!("{base} - Shortcut.lnk");
-            script.push_str(&format!(
-                "$dst = Join-Path $desk '{}'; $i = 2; \
-                 while (Test-Path -LiteralPath $dst) {{ $dst = Join-Path $desk ('{} (' + $i + ').lnk'); $i++ }}; \
-                 $s = $ws.CreateShortcut($dst); \
-                 $s.TargetPath = '{}'; \
-                 $s.Save(); ",
-                esc(&lnk_name),
-                esc(&format!("{base} - Shortcut")),
-                esc(&p_str)
-            ));
+            let clean = crate::strip_extended_path_prefix(&p.to_string_lossy());
+            if !clean.is_empty() && !clean.contains(['\r', '\n']) {
+                payload.push_str(&clean);
+                payload.push('\n');
+            }
         }
-        use std::os::windows::process::CommandExt;
+        if payload.is_empty() {
+            return Ok(());
+        }
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let status = Command::new("powershell")
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+        let mut child = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                script,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
             .creation_flags(CREATE_NO_WINDOW)
-            .status()?;
-        if !status.success() {
-            return Err(PlatformError::Io(std::io::Error::other(
-                "failed to create desktop shortcut(s)",
-            )));
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(payload.as_bytes());
+        }
+        let output = child.wait_with_output()?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = stderr.trim();
+            let msg = if detail.is_empty() {
+                "failed to create desktop shortcut(s)".to_string()
+            } else {
+                format!("failed to create desktop shortcut(s): {detail}")
+            };
+            return Err(PlatformError::Io(std::io::Error::other(msg)));
         }
         Ok(())
     }
@@ -240,13 +305,14 @@ pub fn launch_sendto_target(target: &Path, paths: &[PathBuf]) -> Result<(), Plat
 
         let to_wide =
             |s: &OsStr| -> Vec<u16> { s.encode_wide().chain(std::iter::once(0)).collect() };
+        let target_clean = crate::strip_extended_path_prefix(&target.to_string_lossy());
         let params = paths
             .iter()
-            .map(|p| quote_win_arg(&p.to_string_lossy()))
+            .map(|p| quote_win_arg(&crate::strip_extended_path_prefix(&p.to_string_lossy())))
             .collect::<Vec<_>>()
             .join(" ");
         let verb = to_wide(OsStr::new("open"));
-        let file = to_wide(target.as_os_str());
+        let file = to_wide(OsStr::new(&target_clean));
         let args = to_wide(OsStr::new(&params));
         let res = unsafe {
             ShellExecuteW(
@@ -258,8 +324,9 @@ pub fn launch_sendto_target(target: &Path, paths: &[PathBuf]) -> Result<(), Plat
                 SW_SHOWNORMAL,
             )
         };
-        if (res as isize) <= 32 {
-            return Err(PlatformError::Io(std::io::Error::last_os_error()));
+        let code = res as isize;
+        if code <= 32 {
+            return Err(crate::system::shell_execute_error(code));
         }
         Ok(())
     }

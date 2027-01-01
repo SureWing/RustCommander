@@ -4977,13 +4977,14 @@ dependencies = [
 
 [[package]]
 name = "rc-app"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "embed-resource",
  "gpui",
  "gpui-component",
  "gpui-kit-assets",
  "gpui_platform",
+ "raw-window-handle",
  "rc-core",
  "rc-platform",
  "rc-ui",
@@ -4995,7 +4996,7 @@ dependencies = [
 
 [[package]]
 name = "rc-core"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "flume",
  "ignore",
@@ -5016,7 +5017,7 @@ dependencies = [
 
 [[package]]
 name = "rc-platform"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "interprocess",
  "libc",
@@ -5032,7 +5033,7 @@ dependencies = [
 
 [[package]]
 name = "rc-ui"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "flume",
  "gpui",
@@ -5050,13 +5051,14 @@ dependencies = [
 
 [[package]]
 name = "rc-vfs"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "bitflags 2.13.3",
  "serde",
  "tempfile",
  "thiserror 2.0.27",
  "tokio",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

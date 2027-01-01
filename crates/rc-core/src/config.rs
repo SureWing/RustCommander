@@ -379,6 +379,10 @@ impl AppConfig {
                 fallback
             }
         };
+        let dedup_cols = |cols: &mut Vec<ColumnKind>| {
+            let mut seen = std::collections::HashSet::with_capacity(cols.len());
+            cols.retain(|c| seen.insert(*c));
+        };
         self.ui_font_size = safe_clamp(self.ui_font_size, 10.0, 20.0, 12.0);
         self.list_font_size = safe_clamp(self.list_font_size, 10.0, 24.0, 13.0);
         self.row_height = safe_clamp(self.row_height, 18.0, 48.0, 26.0);
@@ -387,16 +391,42 @@ impl AppConfig {
         for w in self.column_widths.values_mut() {
             *w = safe_clamp(*w, 44.0, 420.0, 100.0);
         }
+        dedup_cols(&mut self.visible_columns);
+        dedup_cols(&mut self.left_columns.visible_columns);
+        dedup_cols(&mut self.right_columns.visible_columns);
         self.left_columns.clamp_widths();
         self.right_columns.clamp_widths();
-        if self.window_geometry.x.is_some_and(|x| !x.is_finite()) {
+        if self
+            .window_geometry
+            .x
+            .is_some_and(|x| !x.is_finite() || x <= -30000.0 || x.abs() > 32768.0)
+        {
             self.window_geometry.x = None;
         }
-        if self.window_geometry.y.is_some_and(|y| !y.is_finite()) {
+        if self
+            .window_geometry
+            .y
+            .is_some_and(|y| !y.is_finite() || y <= -30000.0 || y.abs() > 32768.0)
+        {
             self.window_geometry.y = None;
         }
         self.window_geometry.width = safe_clamp(self.window_geometry.width, 640.0, 7680.0, 1280.0);
         self.window_geometry.height = safe_clamp(self.window_geometry.height, 420.0, 4320.0, 800.0);
+        let mut seen_searches = std::collections::HashSet::new();
+        let mut normalized_searches = Vec::new();
+        for s in self.recent_searches.drain(..) {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if seen_searches.insert(trimmed.to_lowercase()) {
+                normalized_searches.push(trimmed.to_string());
+                if normalized_searches.len() >= 10 {
+                    break;
+                }
+            }
+        }
+        self.recent_searches = normalized_searches;
     }
 
     pub fn columns(&self, pane: PaneId) -> &PaneColumnConfig {
@@ -443,6 +473,8 @@ impl AppConfig {
         } else {
             self.visible_columns.retain(|c| *c != col);
         }
+        self.left_columns.set_column_visible(col, visible);
+        self.right_columns.set_column_visible(col, visible);
         if col == ColumnKind::Extension {
             self.ext_column_mode = if visible {
                 ExtensionColumnMode::Separate
@@ -489,7 +521,10 @@ impl PortablePaths {
         let base_dir = if let Some(override_dir) = cli_override {
             override_dir
         } else {
-            let exe_dir = exe_path.parent().unwrap_or_else(|| Path::new("."));
+            let exe_dir = exe_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
             // Detect macOS bundle layout: Foo.app/Contents/MacOS/exe
             let is_macos_bundle = exe_dir.file_name().is_some_and(|n| n == "MacOS")
                 && exe_dir
@@ -557,7 +592,11 @@ impl PortablePaths {
 
     pub fn ensure_writable_with_fallback(self, fallback_base: PathBuf) -> Self {
         if self.ensure_dirs().is_ok() {
-            let probe = self.config_dir.join(".rc_write_probe");
+            let probe = self.config_dir.join(format!(
+                ".rc_write_probe_{}_{}",
+                std::process::id(),
+                uuid::Uuid::new_v4().simple()
+            ));
             if fs::write(&probe, b"ok").is_ok() {
                 let _ = fs::remove_file(&probe);
                 return self;
@@ -596,7 +635,10 @@ fn platform_user_data_dir() -> PathBuf {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from) {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
+        {
             return xdg.join("rust-commander");
         }
         if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
@@ -617,11 +659,22 @@ fn sidecar_path(path: &Path, ext: &str) -> PathBuf {
 
 /// Atomically persist TOML via write `.tmp` -> `sync_all` -> backup existing to `.bak` -> rename.
 pub fn atomic_write_toml<T: Serialize>(path: &Path, value: &T) -> Result<(), ConfigError> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
             path: parent.to_path_buf(),
             source,
         })?;
+    }
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+            return Err(ConfigError::Io {
+                path: path.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::IsADirectory,
+                    "cannot write TOML over an existing directory",
+                ),
+            });
+        }
     }
     let serialized = toml::to_string_pretty(value)?;
     let tmp = sidecar_path(path, &format!(".tmp.{}", uuid::Uuid::new_v4().simple()));
@@ -651,12 +704,35 @@ pub fn atomic_write_toml<T: Serialize>(path: &Path, value: &T) -> Result<(), Con
     // Only back up existing file when it is non-empty and valid TOML (never overwrite `.bak` with corrupt data).
     if let Ok(existing) = fs::read_to_string(path) {
         if !existing.trim().is_empty() && toml::from_str::<toml::Value>(&existing).is_ok() {
-            let _ = fs::copy(path, &bak);
+            let bak_tmp =
+                sidecar_path(path, &format!(".bak.tmp.{}", uuid::Uuid::new_v4().simple()));
+            let bak_ok = (|| -> std::io::Result<()> {
+                let mut bf = File::create(&bak_tmp)?;
+                bf.write_all(existing.as_bytes())?;
+                bf.sync_all()?;
+                Ok(())
+            })()
+            .is_ok();
+            if bak_ok {
+                if fs::rename(&bak_tmp, &bak).is_err() {
+                    let _ = fs::remove_file(&bak_tmp);
+                    let _ = fs::copy(path, &bak);
+                }
+            } else {
+                let _ = fs::remove_file(&bak_tmp);
+            }
         }
     }
 
     if let Err(first_err) = fs::rename(&tmp, path) {
-        if path.exists() {
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+                let _ = fs::remove_file(&tmp);
+                return Err(ConfigError::Io {
+                    path: path.to_path_buf(),
+                    source: first_err,
+                });
+            }
             let swap_bak = sidecar_path(path, &format!(".swap.{}", uuid::Uuid::new_v4().simple()));
             if fs::rename(path, &swap_bak).is_err() {
                 let _ = fs::remove_file(&tmp);
@@ -992,5 +1068,58 @@ size = 150.0
                 .column_width(ColumnKind::Modified),
             250.0
         );
+    }
+
+    #[test]
+    fn clamp_metrics_rejects_minimized_coords_and_dedups_columns_and_searches() {
+        let mut cfg = AppConfig::default();
+        cfg.window_geometry.x = Some(-32000.0);
+        cfg.window_geometry.y = Some(40000.0);
+        cfg.left_columns.visible_columns = vec![
+            ColumnKind::Size,
+            ColumnKind::Modified,
+            ColumnKind::Size,
+            ColumnKind::Created,
+        ];
+        cfg.right_columns.visible_columns = vec![ColumnKind::Extension, ColumnKind::Extension];
+        cfg.recent_searches = (0..15).map(|i| format!(" q{i} ")).collect();
+        cfg.recent_searches.insert(2, "Q0".into());
+
+        cfg.clamp_metrics();
+        assert_eq!(cfg.window_geometry.x, None);
+        assert_eq!(cfg.window_geometry.y, None);
+        assert_eq!(
+            cfg.left_columns.visible_columns,
+            vec![ColumnKind::Size, ColumnKind::Modified, ColumnKind::Created]
+        );
+        assert_eq!(
+            cfg.right_columns.visible_columns,
+            vec![ColumnKind::Extension]
+        );
+        assert_eq!(cfg.recent_searches.len(), 10);
+        assert_eq!(cfg.recent_searches[0], "q0");
+    }
+
+    #[test]
+    fn atomic_write_toml_handles_bare_filename_and_refuses_directory() {
+        struct CwdGuard(PathBuf);
+        impl Drop for CwdGuard {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.0);
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = AppConfig::default();
+        {
+            let _guard = CwdGuard(std::env::current_dir().unwrap());
+            std::env::set_current_dir(dir.path()).unwrap();
+            let bare_res = atomic_write_toml(Path::new("bare.toml"), &cfg);
+            assert!(bare_res.is_ok());
+            assert!(dir.path().join("bare.toml").is_file());
+        }
+
+        let sub = dir.path().join("a_dir");
+        fs::create_dir(&sub).unwrap();
+        assert!(atomic_write_toml(&sub, &cfg).is_err());
     }
 }

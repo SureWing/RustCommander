@@ -35,10 +35,21 @@ pub const EVERYTHING_IPC_SORT_NAME_ASCENDING: u32 = 1;
 
 /// Build an Everything search expression scoped to `scope_dir` if provided.
 pub fn build_everything_query_string(query: &str, scope_dir: Option<&Path>) -> String {
+    build_everything_query_string_ex(query, scope_dir, false)
+}
+
+/// Build an Everything search expression scoped to `scope_dir`, keeping `OR` precedence
+/// and regex matching safely constrained within `scope_dir`.
+pub fn build_everything_query_string_ex(
+    query: &str,
+    scope_dir: Option<&Path>,
+    use_regex: bool,
+) -> String {
     let trimmed = query.trim();
     match scope_dir {
         Some(dir) => {
-            let mut dir_str = dir.to_string_lossy().replace('"', "");
+            let clean = crate::strip_extended_path_prefix(&dir.to_string_lossy());
+            let mut dir_str = clean.replace('"', "");
             if !dir_str.is_empty() && !dir_str.ends_with('\\') && !dir_str.ends_with('/') {
                 if dir_str.contains('\\') || (dir_str.len() >= 2 && dir_str.as_bytes()[1] == b':') {
                     dir_str.push('\\');
@@ -49,9 +60,15 @@ pub fn build_everything_query_string(query: &str, scope_dir: Option<&Path>) -> S
             if dir_str.is_empty() {
                 trimmed.to_string()
             } else if trimmed.is_empty() {
-                format!("\"{dir_str}\"")
+                if use_regex {
+                    format!("noregex:\"{dir_str}\"")
+                } else {
+                    format!("\"{dir_str}\"")
+                }
+            } else if use_regex {
+                format!("noregex:\"{dir_str}\" regex:{trimmed}")
             } else {
-                format!("\"{dir_str}\" {trimmed}")
+                format!("\"{dir_str}\" <{trimmed}>")
             }
         }
         None => trimmed.to_string(),
@@ -311,13 +328,13 @@ mod win_ipc {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-        GetWindowLongPtrW, KillTimer, PostQuitMessage, RegisterClassW, SendMessageTimeoutW,
-        SetTimer, SetWindowLongPtrW, TranslateMessage, GWLP_USERDATA, MSG, SMTO_ABORTIFHUNG,
-        WM_COPYDATA, WM_TIMER, WNDCLASSW,
+        GetWindowLongPtrW, KillTimer, RegisterClassW, SendMessageTimeoutW, SetTimer,
+        SetWindowLongPtrW, TranslateMessage, GWLP_USERDATA, MSG, SMTO_ABORTIFHUNG, WM_COPYDATA,
+        WM_TIMER, WNDCLASSW,
     };
 
     use super::{
-        build_everything_query_string, encode_query1_bytes, encode_query2_bytes,
+        build_everything_query_string_ex, encode_query1_bytes, encode_query2_bytes,
         find_everything_hwnd, parse_list1_bytes, parse_list2_bytes, EverythingQueryOptions,
         IndexedHit, EVERYTHING_IPC_COPYDATAQUERYW, EVERYTHING_IPC_COPYDATA_QUERY2W,
         EVERYTHING_IPC_MATCHCASE, EVERYTHING_IPC_REGEX,
@@ -331,6 +348,7 @@ mod win_ipc {
         expected_dw_data: usize,
         is_v2: bool,
         received: bool,
+        timed_out: bool,
         hits: Vec<IndexedHit>,
     }
 
@@ -362,7 +380,6 @@ mod win_ipc {
                             parse_list1_bytes(slice)
                         };
                         state.received = true;
-                        PostQuitMessage(0);
                         return 1;
                     }
                 }
@@ -370,7 +387,10 @@ mod win_ipc {
             }
             WM_TIMER => {
                 if wparam == TIMER_ID {
-                    PostQuitMessage(0);
+                    let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ReplyState;
+                    if !state_ptr.is_null() {
+                        (*state_ptr).timed_out = true;
+                    }
                     return 0;
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -404,7 +424,7 @@ mod win_ipc {
         if target_hwnd.is_null() {
             return None;
         }
-        let expr = build_everything_query_string(query, opts.scope_dir);
+        let expr = build_everything_query_string_ex(query, opts.scope_dir, opts.use_regex);
         if expr.is_empty() {
             return Some(Vec::new());
         }
@@ -413,7 +433,8 @@ mod win_ipc {
         if opts.case_sensitive {
             search_flags |= EVERYTHING_IPC_MATCHCASE;
         }
-        if opts.use_regex {
+        // When scoped with inline `noregex:"..." regex:...`, do not force global regex mode.
+        if opts.use_regex && opts.scope_dir.is_none() {
             search_flags |= EVERYTHING_IPC_REGEX;
         }
         let max_results = opts.max_results.clamp(1, 10_000) as u32;
@@ -444,11 +465,20 @@ mod win_ipc {
             expected_dw_data: REPLY_TAG as usize,
             is_v2: true,
             received: false,
+            timed_out: false,
             hits: Vec::new(),
         }));
-        unsafe {
+        let timer_id = unsafe {
             SetWindowLongPtrW(reply_hwnd, GWLP_USERDATA, state_ptr as isize);
-            SetTimer(reply_hwnd, TIMER_ID, 1500, None);
+            SetTimer(reply_hwnd, TIMER_ID, 1500, None)
+        };
+        if timer_id == 0 {
+            unsafe {
+                SetWindowLongPtrW(reply_hwnd, GWLP_USERDATA, 0);
+                DestroyWindow(reply_hwnd);
+                drop(Box::from_raw(state_ptr));
+            }
+            return None;
         }
 
         let reply_hwnd_u32 = reply_hwnd as usize as u32;
@@ -506,10 +536,14 @@ mod win_ipc {
             };
         }
 
-        if sent && !unsafe { (*state_ptr).received } {
+        if sent && !unsafe { (*state_ptr).received || (*state_ptr).timed_out } {
             let mut msg: MSG = unsafe { std::mem::zeroed() };
             unsafe {
-                while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                while !(*state_ptr).received && !(*state_ptr).timed_out {
+                    let ret = GetMessageW(&mut msg, reply_hwnd, 0, 0);
+                    if ret <= 0 {
+                        break;
+                    }
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
@@ -560,7 +594,19 @@ mod tests {
         );
         assert_eq!(
             build_everything_query_string("报告", Some(Path::new(r"D:\Projects"))),
-            "\"D:\\Projects\\\" 报告"
+            "\"D:\\Projects\\\" <报告>"
+        );
+        assert_eq!(
+            build_everything_query_string("a | b", Some(Path::new(r"\\?\D:\Projects"))),
+            "\"D:\\Projects\\\" <a | b>"
+        );
+        assert_eq!(
+            build_everything_query_string_ex(
+                "^foo.*bar$",
+                Some(Path::new(r"\\?\UNC\server\share")),
+                true
+            ),
+            "noregex:\"\\\\server\\share\\\" regex:^foo.*bar$"
         );
         assert_eq!(
             build_everything_query_string("", Some(Path::new("/Users/me/Docs/"))),

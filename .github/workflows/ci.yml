@@ -11,11 +11,33 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+permissions:
+  contents: read
+
 jobs:
   test-core:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Verify version consistency
+        run: |
+          CARGO_VER=$(grep -m1 '^version = ' Cargo.toml | sed -E 's/version = "([^"]+)"/\1/')
+          PLIST_SHORT=$(python3 -c "import plistlib; print(plistlib.load(open('crates/rc-app/resources/macos/Info.plist','rb'))['CFBundleShortVersionString'])")
+          PLIST_VER=$(python3 -c "import plistlib; print(plistlib.load(open('crates/rc-app/resources/macos/Info.plist','rb'))['CFBundleVersion'])")
+          echo "Cargo.toml=$CARGO_VER Info.plist short=$PLIST_SHORT build=$PLIST_VER"
+          if [ "$CARGO_VER" != "$PLIST_SHORT" ] || [ "$CARGO_VER" != "$PLIST_VER" ]; then
+            echo "Version mismatch between Cargo.toml and Info.plist"
+            exit 1
+          fi
+          case "${GITHUB_REF}" in
+            refs/tags/v*)
+              TAG_VER="${GITHUB_REF#refs/tags/v}"
+              if [ "$TAG_VER" != "$CARGO_VER" ]; then
+                echo "Tag version ($TAG_VER) does not match Cargo.toml ($CARGO_VER)"
+                exit 1
+              fi
+              ;;
+          esac
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -38,7 +60,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist/RustCommander/config | Out-Null
           Copy-Item target/release/rust-commander.exe dist/RustCommander/
           Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE dist/RustCommander/
-          Compress-Archive -Path dist/RustCommander -DestinationPath RustCommander-windows-x86_64-portable.zip
+          Compress-Archive -Force -Path dist/RustCommander -DestinationPath RustCommander-windows-x86_64-portable.zip
       - uses: actions/upload-artifact@v4
         with:
           name: RustCommander-windows-x86_64-portable
@@ -123,11 +145,17 @@ jobs:
           codesign --verify --verbose=2 dmg_stage/RustCommander.app
           rm -rf target/debug
           df -h || true
+          STAGE_MB=$(du -sm dmg_stage | awk '{print $1}')
+          DMG_MB=$((STAGE_MB + 40))
+          if [ "$DMG_MB" -lt 100 ]; then
+            DMG_MB=100
+          fi
+          echo "Sizing DMG to ${DMG_MB}m (stage=${STAGE_MB}m)"
           for attempt in 1 2 3 4 5; do
             hdiutil detach "/Volumes/RustCommander" -force >/dev/null 2>&1 || true
             rm -f RustCommander-macos-universal.dmg RustCommander-rw.dmg
             if hdiutil create \
-              -size 250m \
+              -size "${DMG_MB}m" \
               -fs HFS+ \
               -volname "RustCommander" \
               -ov \
@@ -174,8 +202,15 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "$GITHUB_REF_NAME" \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "RustCommander $GITHUB_REF_NAME" \
-            --generate-notes \
-            artifacts/*
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" \
+              --repo "$GITHUB_REPOSITORY" \
+              --clobber \
+              artifacts/*
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "RustCommander $GITHUB_REF_NAME" \
+              --generate-notes \
+              artifacts/*
+          fi

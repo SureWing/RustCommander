@@ -1,9 +1,12 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
 use interprocess::local_socket::{
     prelude::*, GenericFilePath, GenericNamespaced, ListenerOptions, Name, NameType, Stream,
@@ -11,6 +14,9 @@ use interprocess::local_socket::{
 use serde::{Deserialize, Serialize};
 
 use crate::PlatformError;
+
+const MAX_IPC_LINE_BYTES: u64 = 128 * 1024;
+const MAX_CONCURRENT_IPC_READERS: usize = 8;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstanceMessage {
@@ -22,26 +28,82 @@ pub struct InstanceMessage {
 }
 
 pub struct SingleInstanceGuard {
+    shutdown: Arc<AtomicBool>,
     _listener_thread: thread::JoinHandle<()>,
     pub incoming: Option<Receiver<InstanceMessage>>,
     socket_key: String,
+    socket_path: Option<PathBuf>,
+}
+
+fn normalized_config_key_input(config_dir: &Path) -> String {
+    let resolved = std::fs::canonicalize(config_dir).unwrap_or_else(|_| config_dir.to_path_buf());
+    let raw = resolved.to_string_lossy();
+    #[cfg(windows)]
+    {
+        crate::strip_extended_path_prefix(&raw).to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        raw.into_owned()
+    }
 }
 
 fn socket_key_for_config(config_dir: &Path) -> String {
     let mut hasher = DefaultHasher::new();
-    config_dir.to_string_lossy().hash(&mut hasher);
+    normalized_config_key_input(config_dir).hash(&mut hasher);
+    #[cfg(unix)]
+    {
+        let uid = unsafe { libc::geteuid() };
+        uid.hash(&mut hasher);
+    }
     format!("rustcommander-{:016x}.sock", hasher.finish())
 }
 
-fn make_name(key: &str) -> Result<Name<'_>, PlatformError> {
+fn socket_fs_path(key: &str) -> PathBuf {
+    #[cfg(unix)]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR") {
+            let dir = PathBuf::from(xdg);
+            if dir.is_absolute() && dir.is_dir() {
+                return dir.join(key);
+            }
+        }
+    }
+    std::env::temp_dir().join(key)
+}
+
+fn make_name<'a>(key: &'a str, socket_path: Option<&'a Path>) -> Result<Name<'a>, PlatformError> {
     if GenericNamespaced::is_supported() {
         key.to_ns_name::<GenericNamespaced>()
             .map_err(|e| PlatformError::Ipc(e.to_string()))
     } else {
-        let path = std::env::temp_dir().join(key);
+        let path = socket_path
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| socket_fs_path(key));
         path.to_fs_name::<GenericFilePath>()
             .map_err(|e| PlatformError::Ipc(e.to_string()))
     }
+}
+
+fn connect_with_retry(name: &Name<'_>) -> std::io::Result<Stream> {
+    let mut last_err = None;
+    for attempt in 0..4 {
+        match Stream::connect(name.clone()) {
+            Ok(s) => return Ok(s),
+            Err(e) => {
+                // Retry briefly on busy named pipe (ERROR_PIPE_BUSY = 231) or WouldBlock.
+                let retryable = e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut
+                    || e.raw_os_error() == Some(231);
+                last_err = Some(e);
+                if !retryable || attempt == 3 {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("IPC connect failed")))
 }
 
 impl SingleInstanceGuard {
@@ -59,17 +121,22 @@ impl SingleInstanceGuard {
         key: &str,
         msg: &InstanceMessage,
     ) -> Result<Option<Self>, PlatformError> {
-        let name = make_name(key)?;
-        if let Ok(mut stream) = Stream::connect(name.clone()) {
+        let socket_path = (!GenericNamespaced::is_supported()).then(|| socket_fs_path(key));
+        let name = make_name(key, socket_path.as_deref())?;
+        if let Ok(mut stream) = connect_with_retry(&name) {
             let line = serde_json_line(msg);
-            let _ = stream.write_all(line.as_bytes());
-            let _ = stream.flush();
+            stream
+                .write_all(line.as_bytes())
+                .map_err(|e| PlatformError::Ipc(format!("failed to forward IPC message: {e}")))?;
+            stream
+                .flush()
+                .map_err(|e| PlatformError::Ipc(format!("failed to flush IPC message: {e}")))?;
             return Ok(None);
         }
 
         // Remove stale Unix socket file if needed before binding.
-        if !GenericNamespaced::is_supported() {
-            let _ = std::fs::remove_file(std::env::temp_dir().join(key));
+        if let Some(ref sp) = socket_path {
+            let _ = std::fs::remove_file(sp);
         }
 
         let listener = ListenerOptions::new()
@@ -79,26 +146,45 @@ impl SingleInstanceGuard {
 
         let (tx, rx) = mpsc::channel();
         let socket_key = key.to_string();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_listener = Arc::clone(&shutdown);
+        let active_readers = Arc::new(AtomicUsize::new(0));
         let handle = thread::spawn(move || {
-            use std::io::Read;
-            const MAX_IPC_LINE_BYTES: u64 = 128 * 1024;
             for conn in listener.incoming().flatten() {
-                let mut reader = BufReader::new(conn).take(MAX_IPC_LINE_BYTES);
-                let mut line = String::new();
-                if reader.read_line(&mut line).is_ok() {
-                    if let Some(parsed) = parse_json_line(&line) {
-                        if tx.send(parsed).is_err() {
-                            break;
+                if shutdown_listener.load(Ordering::Acquire) {
+                    break;
+                }
+                if active_readers.load(Ordering::Relaxed) >= MAX_CONCURRENT_IPC_READERS {
+                    continue;
+                }
+                active_readers.fetch_add(1, Ordering::Relaxed);
+                let tx_c = tx.clone();
+                let active_c = Arc::clone(&active_readers);
+                let _ = thread::spawn(move || {
+                    struct ReaderGuard(Arc<AtomicUsize>);
+                    impl Drop for ReaderGuard {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::Relaxed);
                         }
                     }
-                }
+                    let _guard = ReaderGuard(active_c);
+                    let mut reader = BufReader::new(conn).take(MAX_IPC_LINE_BYTES);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_ok() {
+                        if let Some(parsed) = parse_json_line(&line) {
+                            let _ = tx_c.send(parsed);
+                        }
+                    }
+                });
             }
         });
 
         Ok(Some(Self {
+            shutdown,
             _listener_thread: handle,
             incoming: Some(rx),
             socket_key,
+            socket_path,
         }))
     }
 
@@ -113,10 +199,52 @@ impl SingleInstanceGuard {
 
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
-        if !GenericNamespaced::is_supported() {
-            let _ = std::fs::remove_file(std::env::temp_dir().join(&self.socket_key));
+        self.shutdown.store(true, Ordering::Release);
+        // Best-effort self-connect unblocks `listener.incoming()` promptly.
+        if let Ok(name) = make_name(&self.socket_key, self.socket_path.as_deref()) {
+            let _ = Stream::connect(name);
+        }
+        if let Some(ref sp) = self.socket_path {
+            let _ = std::fs::remove_file(sp);
         }
     }
+}
+
+fn encode_ipc_field(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn decode_ipc_field(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('\\') => out.push('\\'),
+                Some('t') => out.push('\t'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 // Lightweight line protocol avoids pulling serde_json just for one message struct.
@@ -126,12 +254,16 @@ fn serde_json_line(msg: &InstanceMessage) -> String {
     fields.push(if msg.select { "1" } else { "0" }.to_string());
     fields.push(if msg.new_tab { "1" } else { "0" }.to_string());
     for p in &msg.paths {
-        fields.push(p.to_string_lossy().replace(['\t', '\n'], " "));
+        fields.push(encode_ipc_field(&p.to_string_lossy()));
     }
     format!("{}\n", fields.join("\t"))
 }
 
 fn parse_json_line(line: &str) -> Option<InstanceMessage> {
+    // Reject truncated messages (e.g. exceeding MAX_IPC_LINE_BYTES without newline).
+    if !line.ends_with('\n') {
+        return None;
+    }
     let trimmed = line.trim_end_matches(['\r', '\n']);
     if trimmed.is_empty() {
         return Some(InstanceMessage::default());
@@ -143,7 +275,7 @@ fn parse_json_line(line: &str) -> Option<InstanceMessage> {
         let paths = parts[3..]
             .iter()
             .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
+            .map(|s| PathBuf::from(decode_ipc_field(s)))
             .collect();
         return Some(InstanceMessage {
             paths,
@@ -205,5 +337,30 @@ mod tests {
         );
         assert!(!msg.select);
         assert!(!msg.new_tab);
+    }
+
+    #[test]
+    fn ipc_v2_roundtrips_special_chars_and_rejects_truncation() {
+        let orig = InstanceMessage {
+            paths: vec![
+                PathBuf::from("/tmp/a\tb\nc\rd\\e"),
+                PathBuf::from("/tmp/plain"),
+            ],
+            select: true,
+            new_tab: false,
+        };
+        let encoded = serde_json_line(&orig);
+        assert_eq!(parse_json_line(&encoded), Some(orig));
+        assert_eq!(parse_json_line("v2\t1\t0\t/tmp/truncated"), None);
+    }
+
+    #[test]
+    fn socket_key_is_deterministic_for_same_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let k1 = socket_key_for_config(dir.path());
+        let k2 = socket_key_for_config(dir.path());
+        assert_eq!(k1, k2);
+        assert!(k1.starts_with("rustcommander-"));
+        assert!(k1.ends_with(".sock"));
     }
 }

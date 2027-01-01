@@ -27,9 +27,22 @@ pub use system::{
     trash_paths,
 };
 pub use win_shell::{
-    show_file_properties, show_native_context_menu, show_native_context_menu_ex,
-    show_native_sendto_menu, start_external_file_drag, ExternalDragResult,
+    bring_window_to_front, show_file_properties, show_native_context_menu,
+    show_native_context_menu_ex, show_native_sendto_menu, show_window_startup_sync,
+    start_external_file_drag, ExternalDragResult,
 };
+
+/// Strip Windows extended-length path prefixes (`\\?\` / `\\?\UNC\`) for APIs that expect
+/// classic Win32 paths.
+pub fn strip_extended_path_prefix(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.to_string()
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum PlatformError {

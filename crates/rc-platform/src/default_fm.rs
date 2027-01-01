@@ -75,6 +75,27 @@ pub fn restore_default_file_manager() -> Result<(), PlatformError> {
     }
 }
 
+/// Escape an executable path for a freedesktop `.desktop` `Exec="..."` field.
+/// Returns `None` if `exe_path` contains ASCII control characters.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn escape_desktop_exec_path(exe_path: &str) -> Option<String> {
+    if exe_path.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let mut out = String::with_capacity(exe_path.len() + 4);
+    for ch in exe_path.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '`' => out.push_str("\\`"),
+            '$' => out.push_str("\\$"),
+            '%' => out.push_str("%%"),
+            other => out.push(other),
+        }
+    }
+    Some(out)
+}
+
 #[cfg(windows)]
 mod windows_impl {
     use std::ffi::OsStr;
@@ -82,15 +103,16 @@ mod windows_impl {
     use std::path::Path;
     use std::ptr;
 
-    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW,
         RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE,
         REG_OPTION_NON_VOLATILE, REG_SZ,
     };
+    use windows_sys::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
 
     use super::WIN_VERB_NAME;
-    use crate::PlatformError;
+    use crate::{strip_extended_path_prefix, PlatformError};
 
     const DIR_SHELL: &str = r"Software\Classes\Directory\shell";
     const DRIVE_SHELL: &str = r"Software\Classes\Drive\shell";
@@ -102,13 +124,14 @@ mod windows_impl {
             .collect()
     }
 
-    fn strip_long_prefix(s: &str) -> String {
-        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-            format!(r"\\{rest}")
-        } else if let Some(rest) = s.strip_prefix(r"\\?\") {
-            rest.to_string()
-        } else {
-            s.to_string()
+    fn notify_assoc_changed() {
+        unsafe {
+            SHChangeNotify(
+                SHCNE_ASSOCCHANGED as i32,
+                SHCNF_IDLIST,
+                ptr::null(),
+                ptr::null(),
+            );
         }
     }
 
@@ -122,24 +145,35 @@ mod windows_impl {
                 return None;
             }
             let mut buf = vec![0u16; 260];
-            let mut byte_len = (buf.len() * 2) as u32;
             let mut val_type = 0u32;
-            let status = RegQueryValueExW(
-                hkey,
-                ptr::null(),
-                ptr::null_mut(),
-                &mut val_type,
-                buf.as_mut_ptr() as *mut u8,
-                &mut byte_len,
-            );
+            let result = loop {
+                let mut byte_len = (buf.len() * 2) as u32;
+                let status = RegQueryValueExW(
+                    hkey,
+                    ptr::null(),
+                    ptr::null_mut(),
+                    &mut val_type,
+                    buf.as_mut_ptr() as *mut u8,
+                    &mut byte_len,
+                );
+                if status == ERROR_MORE_DATA {
+                    let needed_u16 = (byte_len as usize).div_ceil(2);
+                    if needed_u16 <= buf.len() || needed_u16 > 65_536 {
+                        break None;
+                    }
+                    buf.resize(needed_u16, 0);
+                    continue;
+                }
+                if status != ERROR_SUCCESS || val_type != REG_SZ {
+                    break None;
+                }
+                let u16_len = (byte_len as usize / 2).min(buf.len());
+                let slice = &buf[..u16_len];
+                let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+                break Some(String::from_utf16_lossy(&slice[..end]));
+            };
             RegCloseKey(hkey);
-            if status != ERROR_SUCCESS || val_type != REG_SZ {
-                return None;
-            }
-            let u16_len = (byte_len as usize / 2).min(buf.len());
-            let slice = &buf[..u16_len];
-            let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
-            Some(String::from_utf16_lossy(&slice[..end]))
+            result
         }
     }
 
@@ -208,24 +242,31 @@ mod windows_impl {
     }
 
     pub fn is_default() -> bool {
-        query_default_value(DIR_SHELL).as_deref() == Some(WIN_VERB_NAME)
+        [DIR_SHELL, DRIVE_SHELL].iter().all(|root| {
+            query_default_value(root).as_deref() == Some(WIN_VERB_NAME)
+                && query_default_value(&format!(r"{root}\{WIN_VERB_NAME}\command"))
+                    .is_some_and(|cmd| !cmd.trim().is_empty())
+        })
     }
 
     pub fn set_default(exe_path: &Path) -> Result<(), PlatformError> {
-        let exe = strip_long_prefix(&exe_path.to_string_lossy());
+        let exe = strip_extended_path_prefix(&exe_path.to_string_lossy());
         // `%1\.` avoids `\"` escaping when Explorer passes a drive root like `C:\`.
         let cmd = format!("\"{exe}\" \"%1\\.\"");
         for root in [DIR_SHELL, DRIVE_SHELL] {
-            set_default_value(root, WIN_VERB_NAME)?;
+            // Write verb and command FIRST so the root default never points to a missing verb.
             set_default_value(&format!(r"{root}\{WIN_VERB_NAME}"), "Open in RustCommander")?;
             set_default_value(&format!(r"{root}\{WIN_VERB_NAME}\command"), &cmd)?;
+            set_default_value(root, WIN_VERB_NAME)?;
         }
+        notify_assoc_changed();
         Ok(())
     }
 
     pub fn restore_default() -> Result<(), PlatformError> {
         clear_default_if_ours(DIR_SHELL);
         clear_default_if_ours(DRIVE_SHELL);
+        notify_assoc_changed();
         Ok(())
     }
 }
@@ -260,9 +301,11 @@ mod macos_impl {
     }
 
     pub fn restore_default() -> Result<(), PlatformError> {
-        let _ = Command::new("defaults")
-            .args(["delete", "-g", "NSFileViewer"])
-            .status();
+        if is_default() {
+            let _ = Command::new("defaults")
+                .args(["delete", "-g", "NSFileViewer"])
+                .status();
+        }
         Ok(())
     }
 }
@@ -273,36 +316,67 @@ mod linux_impl {
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
-    use super::LINUX_DESKTOP_FILE;
+    use super::{escape_desktop_exec_path, LINUX_DESKTOP_FILE};
     use crate::PlatformError;
 
-    fn applications_dir() -> Option<PathBuf> {
-        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from) {
-            return Some(xdg.join("applications"));
+    fn data_home() -> Option<PathBuf> {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+            let p = PathBuf::from(xdg);
+            if !p.as_os_str().is_empty() && p.is_absolute() {
+                return Some(p);
+            }
         }
-        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share/applications"))
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share"))
+    }
+
+    fn applications_dir() -> Option<PathBuf> {
+        Some(data_home()?.join("applications"))
     }
 
     fn desktop_path() -> Option<PathBuf> {
         Some(applications_dir()?.join(LINUX_DESKTOP_FILE))
     }
 
-    pub fn is_default() -> bool {
-        let Ok(out) = Command::new("xdg-mime")
+    fn saved_default_path() -> Option<PathBuf> {
+        Some(data_home()?.join("rust-commander-prev-fm"))
+    }
+
+    fn query_current_default() -> Option<String> {
+        let out = Command::new("xdg-mime")
             .args(["query", "default", "inode/directory"])
             .output()
-        else {
-            return false;
-        };
-        out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == LINUX_DESKTOP_FILE
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let val = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        (!val.is_empty()).then_some(val)
+    }
+
+    pub fn is_default() -> bool {
+        query_current_default().as_deref() == Some(LINUX_DESKTOP_FILE)
     }
 
     pub fn set_default(exe_path: &Path) -> Result<(), PlatformError> {
         let apps_dir = applications_dir()
             .ok_or_else(|| PlatformError::Io(std::io::Error::other("HOME not set")))?;
+        let exe_raw = exe_path.to_string_lossy();
+        let exe = escape_desktop_exec_path(&exe_raw).ok_or_else(|| {
+            PlatformError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "executable path contains control characters",
+            ))
+        })?;
+        // Remember the user's previous default file manager so restore_default can put it back.
+        if let Some(prev_file) = saved_default_path() {
+            if let Some(current) = query_current_default() {
+                if current != LINUX_DESKTOP_FILE {
+                    let _ = fs::write(prev_file, current);
+                }
+            }
+        }
         fs::create_dir_all(&apps_dir)?;
         let path = apps_dir.join(LINUX_DESKTOP_FILE);
-        let exe = exe_path.to_string_lossy();
         let desktop_entry = format!(
             "[Desktop Entry]\n\
 Type=Application\n\
@@ -314,6 +388,9 @@ Categories=System;FileManager;\n\
 MimeType=inode/directory;\n"
         );
         fs::write(&path, desktop_entry)?;
+        let _ = Command::new("update-desktop-database")
+            .arg(&apps_dir)
+            .status();
         let status = Command::new("xdg-mime")
             .args(["default", LINUX_DESKTOP_FILE, "inode/directory"])
             .status()?;
@@ -329,26 +406,59 @@ MimeType=inode/directory;\n"
         if let Some(path) = desktop_path() {
             let _ = fs::remove_file(path);
         }
-        for candidate in [
-            "org.gnome.Nautilus.desktop",
-            "org.kde.dolphin.desktop",
-            "thunar.desktop",
-            "nemo.desktop",
-            "pcmanfm.desktop",
-        ] {
-            let exists = Path::new("/usr/share/applications")
-                .join(candidate)
-                .exists();
-            if exists {
-                let _ = Command::new("xdg-mime")
-                    .args(["default", candidate, "inode/directory"])
-                    .status();
-                break;
+        let mut restored = false;
+        if let Some(prev_file) = saved_default_path() {
+            if let Ok(prev) = fs::read_to_string(&prev_file) {
+                let candidate = prev.trim();
+                if !candidate.is_empty()
+                    && candidate != LINUX_DESKTOP_FILE
+                    && Command::new("xdg-mime")
+                        .args(["default", candidate, "inode/directory"])
+                        .status()
+                        .is_ok_and(|s| s.success())
+                {
+                    restored = true;
+                }
+            }
+            let _ = fs::remove_file(prev_file);
+        }
+        if !restored {
+            for candidate in [
+                "org.gnome.Nautilus.desktop",
+                "org.kde.dolphin.desktop",
+                "thunar.desktop",
+                "nemo.desktop",
+                "pcmanfm.desktop",
+            ] {
+                let exists = Path::new("/usr/share/applications")
+                    .join(candidate)
+                    .exists();
+                if exists {
+                    let _ = Command::new("xdg-mime")
+                        .args(["default", candidate, "inode/directory"])
+                        .status();
+                    break;
+                }
             }
         }
-        let _ = Command::new("update-desktop-database")
-            .arg(applications_dir().unwrap_or_default())
-            .status();
+        if let Some(dir) = applications_dir() {
+            let _ = Command::new("update-desktop-database").arg(dir).status();
+        }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::escape_desktop_exec_path;
+
+    #[test]
+    fn desktop_exec_escape_handles_special_chars_and_rejects_control() {
+        assert_eq!(
+            escape_desktop_exec_path(r#"/opt/a"b$c`d\e%f"#).as_deref(),
+            Some(r#"/opt/a\"b\$c\`d\\e%%f"#)
+        );
+        assert_eq!(escape_desktop_exec_path("/opt/bad\nname"), None);
+        assert_eq!(escape_desktop_exec_path("/opt/bad\0name"), None);
     }
 }

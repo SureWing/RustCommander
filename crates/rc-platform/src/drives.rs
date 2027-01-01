@@ -158,9 +158,22 @@ fn list_drives_linux() -> Vec<DriveInfo> {
                     .unwrap_or_else(|| mnt.clone());
                 let is_network = matches!(
                     fstype,
-                    "nfs" | "nfs4" | "cifs" | "smbfs" | "sshfs" | "afpfs" | "webdav"
+                    "nfs"
+                        | "nfs4"
+                        | "cifs"
+                        | "smbfs"
+                        | "sshfs"
+                        | "afpfs"
+                        | "webdav"
+                        | "autofs"
+                        | "fuse.sshfs"
+                        | "fuse.rclone"
+                        | "fuse.gvfsd-fuse"
+                        | "fuse.s3fs"
+                        | "9p"
+                        | "davfs"
                 );
-                // Avoid blocking on unreachable network mounts.
+                // Avoid blocking on unreachable network/autofs/remote-FUSE mounts.
                 let (free_bytes, total_bytes) = if is_network {
                     (None, None)
                 } else {
@@ -183,26 +196,40 @@ fn list_drives_linux() -> Vec<DriveInfo> {
     out
 }
 
-#[cfg(target_os = "linux")]
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 fn unescape_proc_mount(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
     let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'\\' && i + 3 < bytes.len() {
             if let Ok(oct) = std::str::from_utf8(&bytes[i + 1..i + 4]) {
                 if let Ok(val) = u8::from_str_radix(oct, 8) {
-                    out.push(val as char);
+                    out.push(val);
                     i += 4;
                     continue;
                 }
             }
         }
-        let ch = raw[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
+        out.push(bytes[i]);
+        i += 1;
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(target_os = "macos")]
+fn macos_is_local_mount(path: &std::path::Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(cstr) = CString::new(path.as_os_str().as_bytes()) else {
+        return true;
+    };
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statfs(cstr.as_ptr(), &mut st) };
+    if rc != 0 {
+        return true;
+    }
+    (st.f_flags & (libc::MNT_LOCAL as u32)) != 0
 }
 
 #[cfg(target_os = "macos")]
@@ -228,15 +255,31 @@ fn list_drives_macos() -> Vec<DriveInfo> {
     }
     if let Ok(rd) = std::fs::read_dir("/Volumes") {
         for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
             let p = entry.path();
+            if !p.is_dir() {
+                continue;
+            }
             if std::fs::canonicalize(&p).is_ok_and(|c| c == root_path) {
                 continue; // Skip symlink to `/` (e.g. Macintosh HD).
             }
-            let (free_bytes, total_bytes) = unix_disk_space(&p);
+            let is_local = macos_is_local_mount(&p);
+            let (free_bytes, total_bytes) = if is_local {
+                unix_disk_space(&p)
+            } else {
+                (None, None)
+            };
             out.push(DriveInfo {
-                label: entry.file_name().to_string_lossy().into_owned(),
+                label: name,
                 path: p,
-                kind: DriveKind::Fixed,
+                kind: if is_local {
+                    DriveKind::Fixed
+                } else {
+                    DriveKind::Network
+                },
                 free_bytes,
                 total_bytes,
             });
@@ -253,5 +296,19 @@ mod tests {
     fn list_drives_returns_at_least_one_root() {
         let drives = list_drives();
         assert!(!drives.is_empty());
+    }
+
+    #[test]
+    fn unescape_proc_mount_decodes_spaces_and_utf8() {
+        // "我的 U盘" in UTF-8 octal escapes + space (\040)
+        assert_eq!(
+            unescape_proc_mount(r"/media/user/My\040Drive"),
+            "/media/user/My Drive"
+        );
+        // "中" = E4 B8 AD = \344\270\255
+        assert_eq!(
+            unescape_proc_mount(r"/media/user/\344\270\255\040disk"),
+            "/media/user/中 disk"
+        );
     }
 }

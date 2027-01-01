@@ -2,19 +2,6 @@ use std::path::{Path, PathBuf};
 
 use crate::PlatformError;
 
-/// Strip Windows extended-length path prefixes (`\\?\` / `\\?\UNC\`) for shell APIs that expect
-/// classic Win32 paths.
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
-fn strip_extended_path_prefix(raw: &str) -> String {
-    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{rest}")
-    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        rest.to_string()
-    } else {
-        raw.to_string()
-    }
-}
-
 /// Show native OS file/folder Properties window when supported.
 ///
 /// Returns `Ok(true)` when a native OS dialog was launched, or `Ok(false)` when the caller
@@ -35,6 +22,32 @@ pub fn show_file_properties(path: &Path) -> Result<bool, PlatformError> {
     }
 }
 
+/// Show a newly created window synchronously in its target placement (`maximized` / `focus`)
+/// on Windows, avoiding GPUI's initial restore-size flash. No-op on other platforms.
+pub fn show_window_startup_sync(hwnd: isize, maximized: bool, focus: bool) {
+    #[cfg(windows)]
+    {
+        windows_impl::show_window_startup_sync(hwnd, maximized, focus);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd, maximized, focus);
+    }
+}
+
+/// Restore (if minimized) and bring an existing window to the foreground on Windows without
+/// overwriting its saved `WINDOWPLACEMENT`. No-op on other platforms.
+pub fn bring_window_to_front(hwnd: isize) {
+    #[cfg(windows)]
+    {
+        windows_impl::bring_window_to_front(hwnd);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+    }
+}
+
 /// Outcome of an OS-native outbound file drag session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExternalDragResult {
@@ -42,6 +55,7 @@ pub enum ExternalDragResult {
     Cancelled,
     Copied,
     Moved,
+    Linked,
 }
 
 /// Start an OS-native outbound file drag session (Windows OLE `DoDragDrop`).
@@ -158,9 +172,7 @@ mod windows_impl {
 
     use windows::core::{Interface, GUID, PCSTR, PCWSTR};
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-    use windows::Win32::System::Com::{
-        CoCreateInstance, CoTaskMemFree, IDataObject, CLSCTX_INPROC_SERVER,
-    };
+    use windows::Win32::System::Com::{CoCreateInstance, IDataObject, CLSCTX_INPROC_SERVER};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Ole::OleInitialize;
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
@@ -172,19 +184,48 @@ mod windows_impl {
     use windows::Win32::UI::WindowsAndMessaging::{
         CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
         GetCursorPos, GetMessageW, GetSubMenu, PostMessageW, RegisterClassW, SetForegroundWindow,
-        TrackPopupMenuEx, TranslateMessage, HWND_MESSAGE, MSG, SW_SHOWNORMAL, TPM_LEFTALIGN,
-        TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM,
-        WM_MENUCHAR, WNDCLASSW,
+        TrackPopupMenuEx, TranslateMessage, MSG, SW_SHOWNORMAL, TPM_LEFTALIGN, TPM_RETURNCMD,
+        TPM_RIGHTBUTTON, WM_APP, WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR,
+        WM_NULL, WNDCLASSW, WS_POPUP,
     };
 
-    use super::strip_extended_path_prefix;
-    use crate::PlatformError;
+    use crate::{strip_extended_path_prefix, PlatformError};
 
     const WM_SHELL_TASK: u32 = WM_APP + 1;
     const CMIC_MASK_UNICODE: u32 = 0x0000_4000;
     const CLASS_NAME: &str = "RustCommanderShellHelper";
     /// Windows Shell `CLSID_SendToMenu` = `{7BA4C740-9E81-11CF-99D3-00AA004AE837}`
     const CLSID_SEND_TO_MENU: GUID = GUID::from_u128(0x7ba4c740_9e81_11cf_99d3_00aa004ae837);
+
+    struct PidlList(Vec<*mut ITEMIDLIST>);
+
+    impl PidlList {
+        fn new() -> Self {
+            Self(Vec::new())
+        }
+
+        fn with_capacity(cap: usize) -> Self {
+            Self(Vec::with_capacity(cap))
+        }
+
+        fn push(&mut self, pidl: *mut ITEMIDLIST) {
+            self.0.push(pidl);
+        }
+
+        fn is_empty(&self) -> bool {
+            self.0.is_empty()
+        }
+    }
+
+    impl Drop for PidlList {
+        fn drop(&mut self) {
+            for pidl in self.0.drain(..) {
+                unsafe {
+                    ILFree(Some(pidl));
+                }
+            }
+        }
+    }
 
     enum ShellTask {
         Properties(PathBuf),
@@ -217,6 +258,16 @@ mod windows_impl {
             .collect()
     }
 
+    fn pop_next_task() -> Option<ShellTask> {
+        TASK_QUEUE
+            .get()
+            .and_then(|q| q.lock().ok().and_then(|mut g| g.pop_front()))
+    }
+
+    fn parents_match(expected: &Option<String>, current: &Option<String>) -> bool {
+        matches!((expected, current), (Some(a), Some(b)) if a == b)
+    }
+
     unsafe extern "system" fn helper_wnd_proc(
         hwnd: HWND,
         msg: u32,
@@ -229,16 +280,20 @@ mod windows_impl {
             }
             if msg == WM_SHELL_TASK {
                 // Prevent re-entrant modal menu loops from corrupting ACTIVE_CM2/ACTIVE_CM3.
+                // Do not re-post WM_SHELL_TASK here (that causes a 100% CPU tight spin loop);
+                // the outer `while` loop drains any newly queued tasks when the current one exits.
                 if IN_TASK.with(|f| f.get()) {
-                    let _ = PostMessageW(Some(hwnd), WM_SHELL_TASK, WPARAM(0), LPARAM(0));
                     return LRESULT(0);
                 }
+                struct InTaskGuard;
+                impl Drop for InTaskGuard {
+                    fn drop(&mut self) {
+                        IN_TASK.with(|f| f.set(false));
+                    }
+                }
                 IN_TASK.with(|f| f.set(true));
-                let pending = TASK_QUEUE
-                    .get()
-                    .and_then(|q| q.lock().ok().map(|mut g| g.drain(..).collect::<Vec<_>>()))
-                    .unwrap_or_default();
-                for task in pending {
+                let _guard = InTaskGuard;
+                while let Some(task) = pop_next_task() {
                     match task {
                         ShellTask::Properties(p) => run_properties(p),
                         ShellTask::ContextMenu {
@@ -249,7 +304,6 @@ mod windows_impl {
                         ShellTask::SendToMenu { paths } => run_sendto_menu(hwnd, &paths),
                     }
                 }
-                IN_TASK.with(|f| f.set(false));
                 return LRESULT(0);
             }
 
@@ -264,7 +318,7 @@ mod windows_impl {
                         .HandleMenuMsg2(msg, wparam, lparam, Some(&mut res))
                         .is_ok()
                     {
-                        if msg == WM_MENUCHAR {
+                        if matches!(msg, WM_MENUCHAR | WM_DRAWITEM | WM_MEASUREITEM) {
                             return res;
                         }
                         return LRESULT(0);
@@ -295,7 +349,7 @@ mod windows_impl {
         bg_dir: Option<&Path>,
         extended_verbs: bool,
     ) {
-        let mut owned_pidls: Vec<*mut ITEMIDLIST> = Vec::new();
+        let mut owned_pidls = PidlList::new();
         let cm_res: Option<IContextMenu> = if !paths.is_empty() {
             // Bind to parent folder using the first item and only include siblings sharing the same parent.
             let mut parent_folder: Option<IShellFolder> = None;
@@ -307,7 +361,7 @@ mod windows_impl {
                     .parent()
                     .map(|pr| pr.to_string_lossy().to_lowercase());
                 if let Some(ref exp) = expected_parent {
-                    if &cur_parent != exp {
+                    if !parents_match(exp, &cur_parent) {
                         continue;
                     }
                 }
@@ -345,7 +399,6 @@ mod windows_impl {
             let pidl = ILCreateFromPathW(PCWSTR(wide.as_ptr()));
             if !pidl.is_null() {
                 owned_pidls.push(pidl);
-                let mut _child: *mut ITEMIDLIST = ptr::null_mut();
                 if let Ok(desktop) = windows::Win32::UI::Shell::SHGetDesktopFolder() {
                     let folder: Option<IShellFolder> = desktop.BindToObject(pidl, None).ok();
                     folder.and_then(|f| f.CreateViewObject::<IContextMenu>(hwnd).ok())
@@ -380,6 +433,7 @@ mod windows_impl {
                         hwnd,
                         None,
                     );
+                    let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
                     ACTIVE_CM3.with(|c| *c.borrow_mut() = None);
                     ACTIVE_CM2.with(|c| *c.borrow_mut() = None);
                     if cmd.0 > 0 {
@@ -407,19 +461,13 @@ mod windows_impl {
                 let _ = DestroyMenu(hmenu);
             }
         }
-
-        for pidl in owned_pidls {
-            ILFree(Some(pidl));
-        }
-        // Satisfy unused import guard on some feature combinations.
-        let _ = CoTaskMemFree;
     }
 
     unsafe fn run_sendto_menu(hwnd: HWND, paths: &[PathBuf]) {
         if paths.is_empty() {
             return;
         }
-        let mut owned_pidls: Vec<*mut ITEMIDLIST> = Vec::new();
+        let mut owned_pidls = PidlList::new();
         let mut parent_folder: Option<IShellFolder> = None;
         let mut expected_parent: Option<Option<String>> = None;
         let mut child_ptrs: Vec<*const ITEMIDLIST> = Vec::with_capacity(paths.len());
@@ -429,7 +477,7 @@ mod windows_impl {
                 .parent()
                 .map(|pr| pr.to_string_lossy().to_lowercase());
             if let Some(ref exp) = expected_parent {
-                if &cur_parent != exp {
+                if !parents_match(exp, &cur_parent) {
                     continue;
                 }
             }
@@ -499,6 +547,9 @@ mod windows_impl {
                                     hwnd,
                                     None,
                                 );
+                                let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+                                ACTIVE_CM3.with(|c| *c.borrow_mut() = None);
+                                ACTIVE_CM2.with(|c| *c.borrow_mut() = None);
                                 if cmd.0 > 0 {
                                     let verb_id = (cmd.0 - 1) as usize;
                                     let ici = CMINVOKECOMMANDINFOEX {
@@ -520,19 +571,12 @@ mod windows_impl {
                                     };
                                     let _ = cm.InvokeCommand(&ici as *const _ as *const _);
                                 }
-
-                                ACTIVE_CM3.with(|c| *c.borrow_mut() = None);
-                                ACTIVE_CM2.with(|c| *c.borrow_mut() = None);
                             }
                             let _ = DestroyMenu(hmenu);
                         }
                     }
                 }
             }
-        }
-
-        for pidl in owned_pidls {
-            ILFree(Some(pidl));
         }
     }
 
@@ -552,16 +596,18 @@ mod windows_impl {
                         ..Default::default()
                     };
                     let _ = RegisterClassW(&wc);
+                    // Hidden top-level WS_POPUP owner window (not HWND_MESSAGE) allows
+                    // SetForegroundWindow + TrackPopupMenuEx to dismiss cleanly on outside click.
                     let hwnd = CreateWindowExW(
                         Default::default(),
                         PCWSTR(class_w.as_ptr()),
                         PCWSTR::null(),
-                        Default::default(),
+                        WS_POPUP,
                         0,
                         0,
                         0,
                         0,
-                        Some(HWND_MESSAGE),
+                        None,
                         None,
                         Some(hinstance.into()),
                         None,
@@ -592,7 +638,9 @@ mod windows_impl {
             guard.push_back(task);
         }
         unsafe {
-            let _ = PostMessageW(Some(hwnd), WM_SHELL_TASK, WPARAM(0), LPARAM(0));
+            PostMessageW(Some(hwnd), WM_SHELL_TASK, WPARAM(0), LPARAM(0)).map_err(|e| {
+                PlatformError::Io(std::io::Error::other(format!("PostMessageW failed: {e}")))
+            })?;
         }
         Ok(true)
     }
@@ -621,16 +669,65 @@ mod windows_impl {
         Ok(())
     }
 
+    pub fn show_window_startup_sync(hwnd_raw: isize, maximized: bool, focus: bool) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowPlacement, SetForegroundWindow, SetWindowPlacement, ShowWindow,
+            SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WINDOWPLACEMENT,
+        };
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = HWND(hwnd_raw as *mut _);
+        let cmd = if maximized {
+            SW_SHOWMAXIMIZED
+        } else if focus {
+            SW_SHOWNORMAL
+        } else {
+            SW_SHOWNOACTIVATE
+        };
+        unsafe {
+            let mut wp = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            if GetWindowPlacement(hwnd, &mut wp).is_ok() {
+                wp.showCmd = cmd.0 as u32;
+                let _ = SetWindowPlacement(hwnd, &wp);
+            } else {
+                let _ = ShowWindow(hwnd, cmd);
+            }
+            if focus {
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
+    }
+
+    pub fn bring_window_to_front(hwnd_raw: isize) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE,
+        };
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = HWND(hwnd_raw as *mut _);
+        unsafe {
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+
     pub fn start_external_drag(paths: &[PathBuf], allow_move: bool) -> super::ExternalDragResult {
         use super::ExternalDragResult;
         use windows::core::{implement, BOOL, HRESULT};
         use windows::Win32::Foundation::{
-            DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, S_FALSE, S_OK,
+            DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, S_OK,
         };
         use windows::Win32::System::Com::IBindCtx;
         use windows::Win32::System::Ole::{
             DoDragDrop, IDropSource, IDropSource_Impl, OleUninitialize, DROPEFFECT,
-            DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE,
+            DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE,
         };
         use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
         use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
@@ -682,7 +779,7 @@ mod windows_impl {
             }
             let _ole_guard = OleGuard(true);
 
-            let mut owned_pidls: Vec<*mut ITEMIDLIST> = Vec::with_capacity(paths.len());
+            let mut owned_pidls = PidlList::with_capacity(paths.len());
             let mut const_pidls: Vec<*const ITEMIDLIST> = Vec::with_capacity(paths.len());
             let mut parent_folder: Option<IShellFolder> = None;
             let mut expected_parent: Option<Option<String>> = None;
@@ -701,7 +798,7 @@ mod windows_impl {
                 }
                 if all_same_parent {
                     if let Some(ref exp) = expected_parent {
-                        if &cur_parent != exp {
+                        if !parents_match(exp, &cur_parent) {
                             all_same_parent = false;
                         }
                     }
@@ -749,7 +846,7 @@ mod windows_impl {
                     })
             });
 
-            let result = if let Some(data_obj) = data_obj {
+            if let Some(data_obj) = data_obj {
                 let _ = ReleaseCapture();
                 let drop_source: IDropSource = ShellDropSource.into();
                 let allowed = if allow_move {
@@ -762,6 +859,8 @@ mod windows_impl {
                 if hr == DRAGDROP_S_DROP && final_effect != DROPEFFECT_NONE {
                     if (final_effect.0 & DROPEFFECT_MOVE.0) != 0 {
                         ExternalDragResult::Moved
+                    } else if (final_effect.0 & DROPEFFECT_LINK.0) != 0 {
+                        ExternalDragResult::Linked
                     } else {
                         ExternalDragResult::Copied
                     }
@@ -770,19 +869,14 @@ mod windows_impl {
                 }
             } else {
                 ExternalDragResult::NotStarted
-            };
-
-            for pidl in owned_pidls {
-                ILFree(Some(pidl));
             }
-            result
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::strip_extended_path_prefix;
+    use crate::strip_extended_path_prefix;
 
     #[test]
     fn strip_extended_path_prefix_handles_classic_and_unc() {

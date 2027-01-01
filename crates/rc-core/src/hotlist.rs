@@ -14,13 +14,22 @@ pub struct HotlistConfig {
 }
 
 impl HotlistConfig {
+    #[cfg(any(windows, test))]
+    fn normalized_windows_key(raw: &str) -> String {
+        let stripped = rc_vfs::strip_extended_path_prefix(raw).replace('/', "\\");
+        let trimmed = stripped.trim_end_matches('\\');
+        if trimmed.is_empty() {
+            "\\".to_string()
+        } else {
+            trimmed.to_lowercase()
+        }
+    }
+
     fn normalized_key(path: &std::path::Path) -> String {
         let s = path.to_string_lossy();
         #[cfg(windows)]
         {
-            s.replace('/', "\\")
-                .trim_end_matches('\\')
-                .to_ascii_lowercase()
+            Self::normalized_windows_key(&s)
         }
         #[cfg(not(windows))]
         {
@@ -54,5 +63,24 @@ impl HotlistConfig {
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_hotlist_key_strips_prefix_preserves_root_and_unicode_folds() {
+        assert_eq!(HotlistConfig::normalized_windows_key(r"\"), r"\");
+        assert_eq!(HotlistConfig::normalized_windows_key(r"\\?\"), r"\");
+        assert_eq!(
+            HotlistConfig::normalized_windows_key(r"\\?\C:\Übung\"),
+            r"c:\übung"
+        );
+        assert_eq!(
+            HotlistConfig::normalized_windows_key(r"\\?\UNC\Srv\Sh\Dir\"),
+            r"\\srv\sh\dir"
+        );
     }
 }

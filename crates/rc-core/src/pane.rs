@@ -102,7 +102,8 @@ pub fn generate_copy_name(dir: &Path, original_name: &str, is_dir: bool, locale:
 
     for n in 1..=10_000 {
         let candidate = fmt_candidate(n);
-        if !dir.join(&candidate).exists() {
+        let full = dir.join(&candidate);
+        if std::fs::symlink_metadata(rc_vfs::normalize_long_path(&full)).is_err() {
             return candidate;
         }
     }
@@ -153,6 +154,7 @@ impl PaneState {
     }
 
     pub fn set_entries_with_locale(&mut self, mut entries: Vec<FileEntry>, locale: Locale) {
+        let current_path = self.cursor_entry().map(|e| e.path.clone());
         let current_name = self.cursor_entry().map(|e| e.name.clone());
         sort_entries_with_sizes(&mut entries, &self.sort_spec, &self.folder_sizes, locale);
         self.entries = entries;
@@ -166,8 +168,27 @@ impl PaneState {
         self.selection_anchor = None;
         self.rebuild_visible_indices();
 
-        let restore_name = self.pending_cursor_name.take().or(current_name);
-        if let Some(target_name) = restore_name {
+        if let Some(target_name) = self.pending_cursor_name.take() {
+            if let Some(pos) = self
+                .visible_indices
+                .iter()
+                .position(|&idx| self.entries[idx].name == target_name)
+            {
+                self.cursor_index = pos;
+                return;
+            }
+        }
+        if let Some(target_path) = current_path {
+            if let Some(pos) = self
+                .visible_indices
+                .iter()
+                .position(|&idx| self.entries[idx].path == target_path)
+            {
+                self.cursor_index = pos;
+                return;
+            }
+        }
+        if let Some(target_name) = current_name {
             if let Some(pos) = self
                 .visible_indices
                 .iter()
@@ -197,6 +218,8 @@ impl PaneState {
 
     pub fn clear_quick_filter(&mut self) {
         self.tabs.active_tab_mut().quick_filter.clear();
+        self.selection_anchor = None;
+        self.rebuild_visible_indices();
     }
 
     pub fn resort(&mut self, sort_spec: SortSpec) {
@@ -205,6 +228,7 @@ impl PaneState {
 
     pub fn resort_with_locale(&mut self, sort_spec: SortSpec, locale: Locale) {
         self.sort_spec = sort_spec;
+        let current_path = self.cursor_entry().map(|e| e.path.clone());
         let current_name = self.cursor_entry().map(|e| e.name.clone());
         sort_entries_with_sizes(
             &mut self.entries,
@@ -214,6 +238,16 @@ impl PaneState {
         );
         self.selection_anchor = None;
         self.rebuild_visible_indices();
+        if let Some(target_path) = current_path {
+            if let Some(pos) = self
+                .visible_indices
+                .iter()
+                .position(|&idx| self.entries[idx].path == target_path)
+            {
+                self.cursor_index = pos;
+                return;
+            }
+        }
         if let Some(name) = current_name {
             if let Some(pos) = self
                 .visible_indices
@@ -257,7 +291,9 @@ impl PaneState {
             return;
         }
         let max = (self.visible_indices.len() - 1) as isize;
-        self.cursor_index = (self.cursor_index as isize + delta).clamp(0, max) as usize;
+        self.cursor_index = (self.cursor_index as isize)
+            .saturating_add(delta)
+            .clamp(0, max) as usize;
     }
 
     /// Spacebar behavior: toggle selection on cursor item and advance cursor (returns toggled dir if size needed).
@@ -313,21 +349,24 @@ impl PaneState {
             self.selection_anchor = Some(self.cursor_index);
         }
         let max = (self.visible_indices.len() - 1) as isize;
-        let target = (self.cursor_index as isize + delta).clamp(0, max) as usize;
+        let target = (self.cursor_index as isize)
+            .saturating_add(delta)
+            .clamp(0, max) as usize;
         self.select_range_to(target, false);
     }
 
     pub fn selected_stats(&self) -> (usize, u64) {
         let mut count = 0usize;
         let mut total_bytes = 0u64;
-        for entry in &self.entries {
+        for entry in self.visible_entries() {
             if self.selected_paths.contains(&entry.path) {
                 count += 1;
-                total_bytes += if entry.is_dir() {
+                let item_bytes = if entry.is_dir() {
                     self.folder_sizes.get(&entry.path).copied().unwrap_or(0)
                 } else {
                     entry.size
                 };
+                total_bytes = total_bytes.saturating_add(item_bytes);
             }
         }
         (count, total_bytes)
@@ -701,5 +740,54 @@ mod tests {
         assert_eq!(pane.quick_filter(), "中国 排名");
         pane.rebuild_visible_indices();
         assert_eq!(pane.visible_len(), 1);
+    }
+
+    #[test]
+    fn selected_stats_matches_quick_filter_and_clear_rebuilds() {
+        let mut pane = PaneState::new(
+            PaneTabManager::new(VfsPath::Local("/root".into())),
+            SortSpec::default(),
+            false,
+        );
+        pane.set_entries(vec![entry("alpha.txt", false), entry("beta.txt", false)]);
+        pane.select_all();
+        assert_eq!(pane.selected_stats(), (2, 20));
+
+        pane.set_quick_filter("alpha".into());
+        assert_eq!(pane.selected_stats(), (1, 10));
+
+        pane.clear_quick_filter();
+        assert_eq!(pane.visible_len(), 2);
+        assert!(pane.selection_anchor.is_none());
+        assert_eq!(pane.selected_stats(), (2, 20));
+    }
+
+    #[test]
+    fn resort_restores_cursor_by_path_for_duplicate_names() {
+        let mut e1 = entry("same.txt", false);
+        e1.path = PathBuf::from("/dir_a/same.txt");
+        e1.size = 10;
+        let mut e2 = entry("same.txt", false);
+        e2.path = PathBuf::from("/dir_b/same.txt");
+        e2.size = 200;
+
+        let mut pane = PaneState::new(
+            PaneTabManager::new(VfsPath::VirtualList {
+                id: "v".into(),
+                title: "v".into(),
+            }),
+            SortSpec::default(),
+            false,
+        );
+        pane.set_entries(vec![e1, e2.clone()]);
+        pane.cursor_index = 1;
+        assert_eq!(pane.cursor_entry().unwrap().path, e2.path);
+
+        pane.resort(SortSpec {
+            field: crate::sort_filter::SortField::Size,
+            direction: crate::sort_filter::SortDirection::Desc,
+            dirs_first: true,
+        });
+        assert_eq!(pane.cursor_entry().unwrap().path, e2.path);
     }
 }

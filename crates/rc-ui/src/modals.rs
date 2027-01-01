@@ -9,13 +9,13 @@ use gpui_kit_assets::IconName;
 use rc_core::{
     archive_stem, detect_archive_format, format_entry_attributes, format_entry_type, t, AppConfig,
     ColumnKind, ConflictChoice, ConflictDecision, HitTestMode, Locale, PaneId, QuickJumpEngine,
-    QuickJumpScope, SortDirection, SortField, SplitLayout, TabColor, TabLockMode, TabWidthMode,
-    TextKey, ThemeMode, TransferKind, WindowStartMode,
+    QuickJumpScope, SortDirection, SortField, SplitLayout, TabCloseResult, TabColor, TabLockMode,
+    TabState, TabWidthMode, TextKey, ThemeMode, TransferKind, WindowStartMode,
 };
 use rc_platform::{
     open_default, open_terminal_at, open_url, reveal_in_system_explorer, ClipboardOp,
 };
-use rc_vfs::{LocalFs, VfsPath};
+use rc_vfs::VfsPath;
 
 use crate::pane_view::{entry_icon_name, format_modified, format_size};
 use crate::theme::{sync_component_theme, tab_color_hsla, Palette};
@@ -33,6 +33,34 @@ fn permanent_delete_shortcut() -> SharedString {
     {
         SharedString::from("Shift+Del")
     }
+}
+
+fn clamped_card_w(window: &Window, default_w: f32) -> f32 {
+    let vp_w = f32::from(window.viewport_size().width);
+    (vp_w - 24.0).max(320.0).min(default_w)
+}
+
+fn tab_display_title(tab: &TabState, locale: Locale) -> String {
+    if let Some(alias) = tab.alias.as_deref().filter(|s| !s.is_empty()) {
+        return alias.to_string();
+    }
+    let name_of = |p: &VfsPath| -> String {
+        if matches!(p, VfsPath::Drives) {
+            t(locale, TextKey::ThisPc).to_string()
+        } else {
+            p.display_name()
+        }
+    };
+    if tab.lock_mode.is_locked() {
+        if let Some(root) = &tab.locked_root {
+            let root_name = name_of(root);
+            if tab.lock_mode == TabLockMode::LockedAllowDirChange && tab.current_path != *root {
+                return format!("{} ({})", root_name, name_of(&tab.current_path));
+            }
+            return root_name;
+        }
+    }
+    name_of(&tab.current_path)
 }
 
 fn modal_card_origin(
@@ -80,6 +108,88 @@ fn pill_btn(
             cx.stop_propagation();
             handler(ev, window, cx);
         })
+}
+
+fn pill_btn_disabled(
+    id: SharedString,
+    label: impl Into<SharedString>,
+    ui_fs: f32,
+    pal: Palette,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .px(px(10.0))
+        .py(px(4.0))
+        .rounded(px(4.0))
+        .bg(pal.bg_button)
+        .opacity(0.5)
+        .text_size(px(ui_fs))
+        .text_color(pal.text_muted)
+        .child(label.into())
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+}
+
+fn ctx_menu_item_disabled(
+    id: &'static str,
+    icon: Option<IconName>,
+    label: impl Into<SharedString>,
+    shortcut: Option<SharedString>,
+    ui_fs: f32,
+    pal: Palette,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .px(px(8.0))
+        .py(px(5.0))
+        .rounded(px(4.0))
+        .opacity(0.55)
+        .text_size(px(ui_fs))
+        .text_color(pal.text_muted)
+        .child(
+            div()
+                .w(px(14.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .when_some(icon, |d, ic| {
+                    d.child(
+                        Icon::new(ic)
+                            .size(px((ui_fs + 1.0).max(12.0)))
+                            .text_color(pal.text_muted),
+                    )
+                }),
+        )
+        .child(div().flex_1().child(label.into()))
+        .when_some(shortcut, |d, sc| {
+            d.child(
+                div()
+                    .pl(px(12.0))
+                    .text_size(px((ui_fs - 1.5).max(10.0)))
+                    .text_color(pal.text_muted)
+                    .child(sc),
+            )
+        })
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+}
+
+#[derive(Clone)]
+enum QuickJumpEmptyRow {
+    Header(&'static str),
+    Hotlist {
+        sel_idx: usize,
+        title: String,
+        path: std::path::PathBuf,
+    },
+    Recent {
+        sel_idx: usize,
+        query: String,
+    },
 }
 
 impl RustCommanderWorkspace {
@@ -153,6 +263,9 @@ impl RustCommanderWorkspace {
                             MouseButton::Left,
                             cx.listener(|this, _ev, window, cx| {
                                 cx.stop_propagation();
+                                if matches!(this.modal, ActiveModal::Settings { .. }) {
+                                    this.persist_state();
+                                }
                                 this.stop_search();
                                 this.close_modal(window, cx);
                                 cx.notify();
@@ -200,6 +313,7 @@ impl RustCommanderWorkspace {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _ev, window, cx| {
+                                    cx.stop_propagation();
                                     let _ = r.send(ConflictDecision {
                                         choice,
                                         apply_to_all,
@@ -208,9 +322,12 @@ impl RustCommanderWorkspace {
                                     cx.notify();
                                 }),
                             )
+                            .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
                     };
-                let card_w = 520.0_f32;
-                let (card_x, card_y) = modal_card_origin(window, card_w, 210.0, self.modal_pos);
+                let card_w = clamped_card_w(window, 560.0);
+                let (card_x, card_y) = modal_card_origin(window, card_w, 240.0, self.modal_pos);
                 let drag_bar = self.modal_drag_bar(
                     "cf-dragbar",
                     div()
@@ -230,6 +347,12 @@ impl RustCommanderWorkspace {
                         .absolute()
                         .inset_0()
                         .bg(gpui::hsla(0.0, 0.0, 0.0, 0.5))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
                         .child(
                             div()
                                 .absolute()
@@ -244,6 +367,12 @@ impl RustCommanderWorkspace {
                                 .overflow_hidden()
                                 .flex()
                                 .flex_col()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
                                 .child(drag_bar)
                                 .child(
                                     div()
@@ -253,6 +382,10 @@ impl RustCommanderWorkspace {
                                         .gap(px(10.0))
                                         .child(
                                             div()
+                                                .id("cf-paths-scroll")
+                                                .max_h(px(160.0))
+                                                .overflow_y_scroll()
+                                                .min_w(px(0.0))
                                                 .text_size(px(ui_fs))
                                                 .text_color(pal.text_secondary)
                                                 .child(SharedString::from(format!(
@@ -280,6 +413,7 @@ impl RustCommanderWorkspace {
                                                 .on_mouse_down(
                                                     MouseButton::Left,
                                                     cx.listener(|this, _ev, _w, cx| {
+                                                        cx.stop_propagation();
                                                         if let ActiveModal::Conflict {
                                                             apply_to_all,
                                                             ..
@@ -289,12 +423,16 @@ impl RustCommanderWorkspace {
                                                         }
                                                         cx.notify();
                                                     }),
-                                                ),
+                                                )
+                                                .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                }),
                                         )
                                         .child(
                                             div()
                                                 .flex()
                                                 .flex_row()
+                                                .flex_wrap()
                                                 .gap(px(6.0))
                                                 .child(make_btn(
                                                     t(locale, TextKey::Overwrite),
@@ -336,7 +474,7 @@ impl RustCommanderWorkspace {
                     _ => TextKey::AddressBarTitle,
                 };
                 let input = self.modal_text_input.clone();
-                let card_w = 460.0_f32;
+                let card_w = clamped_card_w(window, 460.0);
                 let (card_x, card_y) = modal_card_origin(window, card_w, 160.0, self.modal_pos);
                 let drag_bar = self.modal_drag_bar(
                     "mdl-dragbar",
@@ -364,6 +502,9 @@ impl RustCommanderWorkspace {
                                 cx.notify();
                             }),
                         )
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
                         .child(
                             div()
                                 .absolute()
@@ -379,6 +520,9 @@ impl RustCommanderWorkspace {
                                 .flex()
                                 .flex_col()
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_mouse_down(MouseButton::Right, |_, _, cx| {
                                     cx.stop_propagation();
                                 })
                                 .child(drag_bar)
@@ -431,7 +575,7 @@ impl RustCommanderWorkspace {
                     TabColor::Teal,
                 ];
                 let input = self.modal_text_input.clone();
-                let card_w = 410.0_f32;
+                let card_w = clamped_card_w(window, 410.0);
                 let (card_x, card_y) = modal_card_origin(window, card_w, 200.0, self.modal_pos);
                 let drag_bar = self.modal_drag_bar(
                     "ta-dragbar",
@@ -459,6 +603,9 @@ impl RustCommanderWorkspace {
                                 cx.notify();
                             }),
                         )
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
                         .child(
                             div()
                                 .absolute()
@@ -474,6 +621,9 @@ impl RustCommanderWorkspace {
                                 .flex()
                                 .flex_col()
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_mouse_down(MouseButton::Right, |_, _, cx| {
                                     cx.stop_propagation();
                                 })
                                 .child(drag_bar)
@@ -717,7 +867,7 @@ impl RustCommanderWorkspace {
                                         .text_color(pal.text_secondary)
                                         .child(t(locale, TextKey::SettingsUiFont)),
                                 )
-                                .child(div().flex().flex_row().gap(px(4.0)).children(
+                                .child(div().flex().flex_row().flex_wrap().gap(px(4.0)).children(
                                     ui_presets.into_iter().enumerate().map(|(i, f)| {
                                         pill_btn(
                                             SharedString::from(format!("st-uif-{i}")),
@@ -795,7 +945,7 @@ impl RustCommanderWorkspace {
                                         .text_color(pal.text_secondary)
                                         .child(t(locale, TextKey::SettingsListFont)),
                                 )
-                                .child(div().flex().flex_row().gap(px(4.0)).children(
+                                .child(div().flex().flex_row().flex_wrap().gap(px(4.0)).children(
                                     list_presets.into_iter().enumerate().map(|(i, f)| {
                                         pill_btn(
                                             SharedString::from(format!("st-lf-{i}")),
@@ -819,6 +969,7 @@ impl RustCommanderWorkspace {
                             div()
                                 .flex()
                                 .flex_row()
+                                .flex_wrap()
                                 .items_center()
                                 .gap(px(8.0))
                                 .child(
@@ -1110,6 +1261,7 @@ impl RustCommanderWorkspace {
                             div()
                                 .flex()
                                 .flex_row()
+                                .flex_wrap()
                                 .gap(px(8.0))
                                 .child(pill_btn(
                                     "st-hid".into(),
@@ -1445,8 +1597,15 @@ impl RustCommanderWorkspace {
                                                 default_fm_active,
                                                 ui_fs - 0.5,
                                                 pal,
-                                                cx.listener(|this, _ev, _w, cx| {
+                                                cx.listener(move |this, _ev, _w, cx| {
                                                     this.open_default_fm_enable();
+                                                    let note = this.status_note.clone();
+                                                    let is_err = note
+                                                        != t(
+                                                            locale,
+                                                            TextKey::SettingsDefaultFmEnabledNote,
+                                                        );
+                                                    this.show_toast(note, is_err);
                                                     cx.notify();
                                                 }),
                                             ))
@@ -1456,8 +1615,15 @@ impl RustCommanderWorkspace {
                                                 false,
                                                 ui_fs - 0.5,
                                                 pal,
-                                                cx.listener(|this, _ev, _w, cx| {
+                                                cx.listener(move |this, _ev, _w, cx| {
                                                     this.open_default_fm_restore();
+                                                    let note = this.status_note.clone();
+                                                    let is_err = note
+                                                        != t(
+                                                            locale,
+                                                            TextKey::SettingsDefaultFmRestoredNote,
+                                                        );
+                                                    this.show_toast(note, is_err);
                                                     cx.notify();
                                                 }),
                                             )),
@@ -1509,10 +1675,14 @@ impl RustCommanderWorkspace {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _ev, window, cx| {
+                                this.persist_state();
                                 this.close_modal(window, cx);
                                 cx.notify();
                             }),
                         )
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
                         .child(
                             div()
                                 .absolute()
@@ -1528,6 +1698,9 @@ impl RustCommanderWorkspace {
                                 .flex()
                                 .flex_col()
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_mouse_down(MouseButton::Right, |_, _, cx| {
                                     cx.stop_propagation();
                                 })
                                 .child(drag_bar)
@@ -1698,16 +1871,24 @@ impl RustCommanderWorkspace {
                 let item_h = (ui_fs * 1.55 + 12.0).max(28.0);
                 let est_h = match &kind {
                     ContextMenuKind::Item { target, is_dir } => {
-                        let base = if *is_dir { 16.0 } else { 13.0 };
+                        let base = if *is_dir { 17.0 } else { 14.0 };
                         let extra = if !*is_dir && detect_archive_format(target).is_some() {
                             2.0
                         } else {
                             0.0
                         };
                         let win_extra = if cfg!(windows) { 2.0 } else { 0.0 };
-                        (base + extra + win_extra) * item_h + 6.0 * 7.0 + 18.0
+                        let dividers = if cfg!(windows) { 6.0 } else { 5.0 };
+                        (base + extra + win_extra) * item_h + dividers * 7.0 + 18.0
                     }
-                    ContextMenuKind::BlankArea => 11.0 * item_h + 4.0 * 7.0 + 24.0,
+                    ContextMenuKind::BlankArea => {
+                        if self.model.pane(pane).current_path().as_local().is_some() {
+                            let win_extra = if cfg!(windows) { 1.0 } else { 0.0 };
+                            (10.0 + win_extra) * item_h + 2.0 * 7.0 + 24.0
+                        } else {
+                            3.0 * item_h + 24.0
+                        }
+                    }
                     ContextMenuKind::Tab { .. } => 9.0 * item_h + 2.0 * 7.0 + 18.0,
                     ContextMenuKind::ColumnHeader => 9.0 * item_h + 7.0 + 44.0,
                 };
@@ -1757,12 +1938,22 @@ impl RustCommanderWorkspace {
 
                 let menu_body = match kind {
                     ContextMenuKind::Tab { tab_index: t_idx } => {
-                        let tab_opt = self.model.pane(pane).tabs.tabs().get(t_idx);
+                        let tabs = self.model.pane(pane).tabs.tabs();
+                        let tab_opt = tabs.get(t_idx);
                         let cur_alias = tab_opt.and_then(|t| t.alias.clone()).unwrap_or_default();
                         let cur_color = tab_opt.map(|t| t.color).unwrap_or(TabColor::None);
                         let cur_lock = tab_opt
                             .map(|t| t.lock_mode)
                             .unwrap_or(TabLockMode::Unlocked);
+                        let can_close_tab = tabs.len() > 1;
+                        let can_close_others = tabs
+                            .iter()
+                            .enumerate()
+                            .any(|(i, t)| i != t_idx && !t.lock_mode.is_locked());
+                        let can_close_right = tabs
+                            .iter()
+                            .enumerate()
+                            .any(|(i, t)| i > t_idx && !t.lock_mode.is_locked());
                         menu_body
                             .child(ctx_menu_item(
                                 "ctx-lock",
@@ -1867,9 +2058,20 @@ impl RustCommanderWorkspace {
                                 ui_fs,
                                 pal,
                                 cx.listener(move |this, _ev, window, cx| {
-                                    let p = this.model.pane(pane).current_path().clone();
+                                    let p = this
+                                        .model
+                                        .pane(pane)
+                                        .tabs
+                                        .tabs()
+                                        .get(t_idx)
+                                        .map(|t| t.current_path.clone())
+                                        .unwrap_or_else(|| {
+                                            this.model.pane(pane).current_path().clone()
+                                        });
                                     this.model.pane_mut(pane).tabs.open_tab(p, true);
+                                    this.model.pane_mut(pane).clear_selection();
                                     this.pending_sync_filter = true;
+                                    this.reload_pane(pane);
                                     this.sync_watched_dirs();
                                     this.persist_state();
                                     this.close_modal(window, cx);
@@ -1885,69 +2087,121 @@ impl RustCommanderWorkspace {
                                 ui_fs,
                                 pal,
                                 cx.listener(move |this, _ev, window, cx| {
-                                    this.model.pane_mut(pane).tabs.duplicate_tab(t_idx);
-                                    this.pending_sync_filter = true;
-                                    this.reload_pane(pane);
-                                    this.sync_watched_dirs();
-                                    this.persist_state();
+                                    if this
+                                        .model
+                                        .pane_mut(pane)
+                                        .tabs
+                                        .duplicate_tab(t_idx)
+                                        .is_some()
+                                    {
+                                        this.model.pane_mut(pane).clear_selection();
+                                        this.pending_sync_filter = true;
+                                        this.reload_pane(pane);
+                                        this.sync_watched_dirs();
+                                        this.persist_state();
+                                    }
                                     this.close_modal(window, cx);
                                     cx.notify();
                                 }),
                             ))
                             .child(ctx_divider(pal))
-                            .child(ctx_menu_item(
-                                "ctx-close-tab",
-                                Some(IconName::X),
-                                t(locale, TextKey::BtnCloseTab),
-                                Some(primary_shortcut("W")),
-                                false,
-                                ui_fs,
-                                pal,
-                                cx.listener(move |this, _ev, window, cx| {
-                                    this.close_modal(window, cx);
-                                    this.request_close_tab(pane, t_idx);
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(ctx_menu_item(
-                                "ctx-close-other-tabs",
-                                None,
-                                t(locale, TextKey::CtxCloseOtherTabs),
-                                None,
-                                false,
-                                ui_fs,
-                                pal,
-                                cx.listener(move |this, _ev, window, cx| {
-                                    if this.model.pane_mut(pane).tabs.close_other_tabs(t_idx) > 0 {
-                                        this.pending_sync_filter = true;
-                                        this.reload_pane(pane);
-                                        this.sync_watched_dirs();
-                                        this.persist_state();
-                                    }
-                                    this.close_modal(window, cx);
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(ctx_menu_item(
-                                "ctx-close-right-tabs",
-                                None,
-                                t(locale, TextKey::CtxCloseTabsRight),
-                                None,
-                                false,
-                                ui_fs,
-                                pal,
-                                cx.listener(move |this, _ev, window, cx| {
-                                    if this.model.pane_mut(pane).tabs.close_tabs_to_right(t_idx) > 0
-                                    {
-                                        this.pending_sync_filter = true;
-                                        this.reload_pane(pane);
-                                        this.sync_watched_dirs();
-                                        this.persist_state();
-                                    }
-                                    this.close_modal(window, cx);
-                                    cx.notify();
-                                }),
-                            ))
+                            .child(if can_close_tab {
+                                ctx_menu_item(
+                                    "ctx-close-tab",
+                                    Some(IconName::X),
+                                    t(locale, TextKey::BtnCloseTab),
+                                    Some(primary_shortcut("W")),
+                                    false,
+                                    ui_fs,
+                                    pal,
+                                    cx.listener(move |this, _ev, window, cx| {
+                                        this.close_modal(window, cx);
+                                        this.request_close_tab(pane, t_idx);
+                                        cx.notify();
+                                    }),
+                                )
+                                .into_any_element()
+                            } else {
+                                ctx_menu_item_disabled(
+                                    "ctx-close-tab",
+                                    Some(IconName::X),
+                                    t(locale, TextKey::BtnCloseTab),
+                                    Some(primary_shortcut("W")),
+                                    ui_fs,
+                                    pal,
+                                )
+                                .into_any_element()
+                            })
+                            .child(if can_close_others {
+                                ctx_menu_item(
+                                    "ctx-close-other-tabs",
+                                    None,
+                                    t(locale, TextKey::CtxCloseOtherTabs),
+                                    None,
+                                    false,
+                                    ui_fs,
+                                    pal,
+                                    cx.listener(move |this, _ev, window, cx| {
+                                        if this.model.pane_mut(pane).tabs.close_other_tabs(t_idx)
+                                            > 0
+                                        {
+                                            this.model.pane_mut(pane).clear_selection();
+                                            this.pending_sync_filter = true;
+                                            this.reload_pane(pane);
+                                            this.sync_watched_dirs();
+                                            this.persist_state();
+                                        }
+                                        this.close_modal(window, cx);
+                                        cx.notify();
+                                    }),
+                                )
+                                .into_any_element()
+                            } else {
+                                ctx_menu_item_disabled(
+                                    "ctx-close-other-tabs",
+                                    None,
+                                    t(locale, TextKey::CtxCloseOtherTabs),
+                                    None,
+                                    ui_fs,
+                                    pal,
+                                )
+                                .into_any_element()
+                            })
+                            .child(if can_close_right {
+                                ctx_menu_item(
+                                    "ctx-close-right-tabs",
+                                    None,
+                                    t(locale, TextKey::CtxCloseTabsRight),
+                                    None,
+                                    false,
+                                    ui_fs,
+                                    pal,
+                                    cx.listener(move |this, _ev, window, cx| {
+                                        if this.model.pane_mut(pane).tabs.close_tabs_to_right(t_idx)
+                                            > 0
+                                        {
+                                            this.model.pane_mut(pane).clear_selection();
+                                            this.pending_sync_filter = true;
+                                            this.reload_pane(pane);
+                                            this.sync_watched_dirs();
+                                            this.persist_state();
+                                        }
+                                        this.close_modal(window, cx);
+                                        cx.notify();
+                                    }),
+                                )
+                                .into_any_element()
+                            } else {
+                                ctx_menu_item_disabled(
+                                    "ctx-close-right-tabs",
+                                    None,
+                                    t(locale, TextKey::CtxCloseTabsRight),
+                                    None,
+                                    ui_fs,
+                                    pal,
+                                )
+                                .into_any_element()
+                            })
                     }
                     ContextMenuKind::Item {
                         target: path,
@@ -1977,6 +2231,14 @@ impl RustCommanderWorkspace {
                         let p_send = path.clone();
                         let p_more = path.clone();
                         let p_props = path;
+                        let is_local_cur =
+                            self.model.pane(pane).current_path().as_local().is_some();
+                        let is_local_opp = self
+                            .model
+                            .pane(pane.opposite())
+                            .current_path()
+                            .as_local()
+                            .is_some();
 
                         menu_body
                             .child(ctx_menu_item(
@@ -1994,8 +2256,10 @@ impl RustCommanderWorkspace {
                                 cx.listener(move |this, _ev, window, cx| {
                                     if is_dir {
                                         this.navigate_pane(pane, VfsPath::Local(p_open.clone()));
-                                    } else {
-                                        let _ = open_default(&p_open);
+                                    } else if let Err(e) = open_default(&p_open) {
+                                        let msg = e.to_string();
+                                        this.status_note = msg.clone();
+                                        this.show_toast(msg, true);
                                     }
                                     this.close_modal(window, cx);
                                     cx.notify();
@@ -2042,52 +2306,78 @@ impl RustCommanderWorkspace {
                                 ))
                             })
                             .child(ctx_divider(pal))
-                            .child(ctx_menu_item(
-                                "ctx-f5-copy",
-                                Some(IconName::Copy),
-                                t(locale, TextKey::CtxCopyToOpposite),
-                                Some(SharedString::from("F5")),
-                                false,
-                                ui_fs,
-                                pal,
-                                cx.listener(move |this, _ev, window, cx| {
-                                    let srcs = this.model.pane(pane).effective_selection();
-                                    if let Some(dst) = this
-                                        .model
-                                        .pane(pane.opposite())
-                                        .current_path()
-                                        .as_local()
-                                        .map(std::path::PathBuf::from)
-                                    {
-                                        this.start_transfer(TransferKind::Copy, srcs, dst);
-                                    }
-                                    this.close_modal(window, cx);
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(ctx_menu_item(
-                                "ctx-f6-move",
-                                Some(IconName::ArrowRight),
-                                t(locale, TextKey::CtxMoveToOpposite),
-                                Some(SharedString::from("F6")),
-                                false,
-                                ui_fs,
-                                pal,
-                                cx.listener(move |this, _ev, window, cx| {
-                                    let srcs = this.model.pane(pane).effective_selection();
-                                    if let Some(dst) = this
-                                        .model
-                                        .pane(pane.opposite())
-                                        .current_path()
-                                        .as_local()
-                                        .map(std::path::PathBuf::from)
-                                    {
-                                        this.start_transfer(TransferKind::Move, srcs, dst);
-                                    }
-                                    this.close_modal(window, cx);
-                                    cx.notify();
-                                }),
-                            ))
+                            .child(if is_local_opp {
+                                ctx_menu_item(
+                                    "ctx-f5-copy",
+                                    Some(IconName::Copy),
+                                    t(locale, TextKey::CtxCopyToOpposite),
+                                    Some(SharedString::from("F5")),
+                                    false,
+                                    ui_fs,
+                                    pal,
+                                    cx.listener(move |this, _ev, window, cx| {
+                                        let srcs = this.model.pane(pane).effective_selection();
+                                        if let Some(dst) = this
+                                            .model
+                                            .pane(pane.opposite())
+                                            .current_path()
+                                            .as_local()
+                                            .map(std::path::PathBuf::from)
+                                        {
+                                            this.start_transfer(TransferKind::Copy, srcs, dst);
+                                        }
+                                        this.close_modal(window, cx);
+                                        cx.notify();
+                                    }),
+                                )
+                                .into_any_element()
+                            } else {
+                                ctx_menu_item_disabled(
+                                    "ctx-f5-copy",
+                                    Some(IconName::Copy),
+                                    t(locale, TextKey::CtxCopyToOpposite),
+                                    Some(SharedString::from("F5")),
+                                    ui_fs,
+                                    pal,
+                                )
+                                .into_any_element()
+                            })
+                            .child(if is_local_opp {
+                                ctx_menu_item(
+                                    "ctx-f6-move",
+                                    Some(IconName::ArrowRight),
+                                    t(locale, TextKey::CtxMoveToOpposite),
+                                    Some(SharedString::from("F6")),
+                                    false,
+                                    ui_fs,
+                                    pal,
+                                    cx.listener(move |this, _ev, window, cx| {
+                                        let srcs = this.model.pane(pane).effective_selection();
+                                        if let Some(dst) = this
+                                            .model
+                                            .pane(pane.opposite())
+                                            .current_path()
+                                            .as_local()
+                                            .map(std::path::PathBuf::from)
+                                        {
+                                            this.start_transfer(TransferKind::Move, srcs, dst);
+                                        }
+                                        this.close_modal(window, cx);
+                                        cx.notify();
+                                    }),
+                                )
+                                .into_any_element()
+                            } else {
+                                ctx_menu_item_disabled(
+                                    "ctx-f6-move",
+                                    Some(IconName::ArrowRight),
+                                    t(locale, TextKey::CtxMoveToOpposite),
+                                    Some(SharedString::from("F6")),
+                                    ui_fs,
+                                    pal,
+                                )
+                                .into_any_element()
+                            })
                             .child(ctx_divider(pal))
                             .child(ctx_menu_item(
                                 "ctx-clip-copy",
@@ -2117,20 +2407,33 @@ impl RustCommanderWorkspace {
                                     cx.notify();
                                 }),
                             ))
-                            .child(ctx_menu_item(
-                                "ctx-clip-paste",
-                                Some(IconName::ClipboardPaste),
-                                t(locale, TextKey::CtxClipPaste),
-                                Some(primary_shortcut("V")),
-                                false,
-                                ui_fs,
-                                pal,
-                                cx.listener(|this, _ev, window, cx| {
-                                    this.paste_clipboard();
-                                    this.close_modal(window, cx);
-                                    cx.notify();
-                                }),
-                            ))
+                            .child(if is_local_cur {
+                                ctx_menu_item(
+                                    "ctx-clip-paste",
+                                    Some(IconName::ClipboardPaste),
+                                    t(locale, TextKey::CtxClipPaste),
+                                    Some(primary_shortcut("V")),
+                                    false,
+                                    ui_fs,
+                                    pal,
+                                    cx.listener(|this, _ev, window, cx| {
+                                        this.paste_clipboard();
+                                        this.close_modal(window, cx);
+                                        cx.notify();
+                                    }),
+                                )
+                                .into_any_element()
+                            } else {
+                                ctx_menu_item_disabled(
+                                    "ctx-clip-paste",
+                                    Some(IconName::ClipboardPaste),
+                                    t(locale, TextKey::CtxClipPaste),
+                                    Some(primary_shortcut("V")),
+                                    ui_fs,
+                                    pal,
+                                )
+                                .into_any_element()
+                            })
                             .child(ctx_divider(pal))
                             .child(ctx_menu_item(
                                 "ctx-ren",
@@ -2141,7 +2444,14 @@ impl RustCommanderWorkspace {
                                 ui_fs,
                                 pal,
                                 cx.listener(move |this, _ev, window, cx| {
-                                    if let Ok(entry) = LocalFs::stat_sync(&p_ren) {
+                                    if let Some(entry) = this
+                                        .model
+                                        .pane(pane)
+                                        .entries
+                                        .iter()
+                                        .find(|e| e.path == p_ren)
+                                        .cloned()
+                                    {
                                         this.open_rename_modal(pane, &entry, window, cx);
                                     } else {
                                         this.close_modal(window, cx);
@@ -2217,10 +2527,14 @@ impl RustCommanderWorkspace {
                                     } else {
                                         p_term.parent().unwrap_or(&p_term)
                                     };
-                                    let _ = open_terminal_at(
+                                    if let Err(e) = open_terminal_at(
                                         dir,
                                         this.config.custom_terminal.as_deref(),
-                                    );
+                                    ) {
+                                        let msg = e.to_string();
+                                        this.status_note = msg.clone();
+                                        this.show_toast(msg, true);
+                                    }
                                     this.close_modal(window, cx);
                                     cx.notify();
                                 }),
@@ -2234,7 +2548,11 @@ impl RustCommanderWorkspace {
                                 ui_fs,
                                 pal,
                                 cx.listener(move |this, _ev, window, cx| {
-                                    let _ = reveal_in_system_explorer(&p_rev);
+                                    if let Err(e) = reveal_in_system_explorer(&p_rev) {
+                                        let msg = e.to_string();
+                                        this.status_note = msg.clone();
+                                        this.show_toast(msg, true);
+                                    }
                                     this.close_modal(window, cx);
                                     cx.notify();
                                 }),
@@ -2277,21 +2595,34 @@ impl RustCommanderWorkspace {
                                 }),
                             ))
                             .child(ctx_divider(pal))
-                            .child(ctx_menu_item(
-                                "ctx-compress-zip",
-                                Some(IconName::FileArchive),
-                                t(locale, TextKey::CtxCompressZip),
-                                None,
-                                false,
-                                ui_fs,
-                                pal,
-                                cx.listener(move |this, _ev, window, cx| {
-                                    let t = p_zip.clone();
-                                    this.close_modal(window, cx);
-                                    this.compress_selection_to_zip(pane, t);
-                                    cx.notify();
-                                }),
-                            ))
+                            .child(if is_local_cur {
+                                ctx_menu_item(
+                                    "ctx-compress-zip",
+                                    Some(IconName::FileArchive),
+                                    t(locale, TextKey::CtxCompressZip),
+                                    None,
+                                    false,
+                                    ui_fs,
+                                    pal,
+                                    cx.listener(move |this, _ev, window, cx| {
+                                        let t = p_zip.clone();
+                                        this.close_modal(window, cx);
+                                        this.compress_selection_to_zip(pane, t);
+                                        cx.notify();
+                                    }),
+                                )
+                                .into_any_element()
+                            } else {
+                                ctx_menu_item_disabled(
+                                    "ctx-compress-zip",
+                                    Some(IconName::FileArchive),
+                                    t(locale, TextKey::CtxCompressZip),
+                                    None,
+                                    ui_fs,
+                                    pal,
+                                )
+                                .into_any_element()
+                            })
                             .when(is_archive, |d| {
                                 d.child(ctx_menu_item(
                                     "ctx-extract-here",
@@ -2304,7 +2635,7 @@ impl RustCommanderWorkspace {
                                     cx.listener(move |this, _ev, window, cx| {
                                         let t = p_ext_here.clone();
                                         this.close_modal(window, cx);
-                                        this.extract_archive_file(pane, t, false);
+                                        this.extract_archive_file(t, false);
                                         cx.notify();
                                     }),
                                 ))
@@ -2319,7 +2650,7 @@ impl RustCommanderWorkspace {
                                     cx.listener(move |this, _ev, window, cx| {
                                         let t = p_ext_dir.clone();
                                         this.close_modal(window, cx);
-                                        this.extract_archive_file(pane, t, true);
+                                        this.extract_archive_file(t, true);
                                         cx.notify();
                                     }),
                                 ))
@@ -2561,10 +2892,14 @@ impl RustCommanderWorkspace {
                                             if let Some(p) =
                                                 this.model.pane(pane).current_path().as_local()
                                             {
-                                                let _ = open_terminal_at(
+                                                if let Err(e) = open_terminal_at(
                                                     p,
                                                     this.config.custom_terminal.as_deref(),
-                                                );
+                                                ) {
+                                                    let msg = e.to_string();
+                                                    this.status_note = msg.clone();
+                                                    this.show_toast(msg, true);
+                                                }
                                             }
                                             this.close_modal(window, cx);
                                             cx.notify();
@@ -2582,7 +2917,11 @@ impl RustCommanderWorkspace {
                                             if let Some(p) =
                                                 this.model.pane(pane).current_path().as_local()
                                             {
-                                                let _ = reveal_in_system_explorer(p);
+                                                if let Err(e) = reveal_in_system_explorer(p) {
+                                                    let msg = e.to_string();
+                                                    this.status_note = msg.clone();
+                                                    this.show_toast(msg, true);
+                                                }
                                             }
                                             this.close_modal(window, cx);
                                             cx.notify();
@@ -2695,7 +3034,28 @@ impl RustCommanderWorkspace {
                             }),
                         )),
                 };
-                Some(menu_card.child(menu_body))
+                Some(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, window, cx| {
+                                cx.stop_propagation();
+                                this.close_modal(window, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this, _ev, window, cx| {
+                                cx.stop_propagation();
+                                this.close_modal(window, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .child(menu_card.child(menu_body)),
+                )
             }
             ActiveModal::RightDragMenu {
                 sources,
@@ -2739,6 +3099,9 @@ impl RustCommanderWorkspace {
                                 .flex_col()
                                 .gap(px(4.0))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_mouse_down(MouseButton::Right, |_, _, cx| {
                                     cx.stop_propagation();
                                 })
                                 .child(menu_item(
@@ -2785,7 +3148,7 @@ impl RustCommanderWorkspace {
                 )
             }
             ActiveModal::Hotlist => {
-                let card_w = 460.0_f32;
+                let card_w = clamped_card_w(window, 460.0);
                 let (card_x, card_y) = modal_card_origin(window, card_w, 340.0, self.modal_pos);
                 let drag_bar = self.modal_drag_bar(
                     "hl-dragbar",
@@ -2801,6 +3164,7 @@ impl RustCommanderWorkspace {
                     pal,
                     cx,
                 );
+                let hl_empty = self.hotlist.items.is_empty();
                 Some(
                     div()
                         .absolute()
@@ -2813,6 +3177,9 @@ impl RustCommanderWorkspace {
                                 cx.notify();
                             }),
                         )
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
                         .child(
                             div()
                                 .absolute()
@@ -2830,18 +3197,37 @@ impl RustCommanderWorkspace {
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                     cx.stop_propagation();
                                 })
+                                .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
                                 .child(drag_bar)
                                 .child(
                                     div()
                                         .id("hl-list-scroll")
                                         .max_h(px((f32::from(window.viewport_size().height)
-                                            - 140.0)
-                                            .max(160.0)))
+                                            - 220.0)
+                                            .max(120.0)))
                                         .overflow_y_scroll()
                                         .p(px(14.0))
                                         .flex()
                                         .flex_col()
                                         .gap(px(6.0))
+                                        .when(hl_empty, |d| {
+                                            d.child(
+                                                div()
+                                                    .py(px(16.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_size(px(ui_fs))
+                                                    .text_color(pal.text_muted)
+                                                    .child(if locale == Locale::ZhCn {
+                                                        "暂无收藏目录"
+                                                    } else {
+                                                        "No favorites yet"
+                                                    }),
+                                            )
+                                        })
                                         .children(self.hotlist.items.iter().enumerate().map(
                                             |(i, item)| {
                                                 let p = item.path.clone();
@@ -2917,7 +3303,18 @@ impl RustCommanderWorkspace {
                                                             ),
                                                     )
                                             },
-                                        ))
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .px(px(14.0))
+                                        .py(px(10.0))
+                                        .border_t_1()
+                                        .border_color(pal.border)
+                                        .bg(pal.bg_header)
                                         .child(menu_item(
                                             "hl-add",
                                             t(locale, TextKey::HotlistAddCurrent),
@@ -3056,17 +3453,24 @@ impl RustCommanderWorkspace {
                                                     this.model.active,
                                                     VfsPath::Local(po),
                                                 );
-                                            } else {
-                                                let _ = open_default(&po);
+                                            } else if let Err(e) = open_default(&po) {
+                                                let msg = e.to_string();
+                                                this.status_note = msg.clone();
+                                                this.show_toast(msg, true);
                                             }
                                             this.close_modal(window, cx);
-                                        } else if let Some(parent) = p_c.parent() {
-                                            this.model.active_pane_mut().pending_cursor_name =
-                                                Some(nm);
-                                            this.navigate_pane(
-                                                this.model.active,
-                                                VfsPath::Local(parent.to_path_buf()),
-                                            );
+                                        } else if !(is_dir
+                                            && this.model.active_pane().tabs.active_tab().lock_mode
+                                                == TabLockMode::Locked)
+                                        {
+                                            if let Some(parent) = p_c.parent() {
+                                                this.model.active_pane_mut().pending_cursor_name =
+                                                    Some(nm);
+                                                this.navigate_pane(
+                                                    this.model.active,
+                                                    VfsPath::Local(parent.to_path_buf()),
+                                                );
+                                            }
                                         }
                                         cx.notify();
                                     });
@@ -3114,9 +3518,9 @@ impl RustCommanderWorkspace {
                 .w_full()
                 .h_full();
 
-                let card_w =
-                    720.0_f32.min((f32::from(window.viewport_size().width) - 24.0).max(320.0));
-                let card_h = 580.0_f32;
+                let vp_srch = window.viewport_size();
+                let card_w = clamped_card_w(window, 720.0);
+                let card_h = (f32::from(vp_srch.height) - 32.0).max(320.0).min(580.0);
                 let (card_x, card_y) = modal_card_origin(window, card_w, card_h, self.modal_pos);
                 let drag_bar = self.modal_drag_bar(
                     "srch-dragbar",
@@ -3154,6 +3558,17 @@ impl RustCommanderWorkspace {
                         .absolute()
                         .inset_0()
                         .bg(gpui::hsla(0.0, 0.0, 0.0, 0.45))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, window, cx| {
+                                this.stop_search();
+                                this.close_modal(window, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
                         .child(
                             div()
                                 .absolute()
@@ -3170,6 +3585,9 @@ impl RustCommanderWorkspace {
                                 .flex()
                                 .flex_col()
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_mouse_down(MouseButton::Right, |_, _, cx| {
                                     cx.stop_propagation();
                                 })
                                 .child(drag_bar)
@@ -3204,36 +3622,76 @@ impl RustCommanderWorkspace {
                                                         )),
                                                 )
                                                 .child(div().flex_1().child(Input::new(&root_in)))
-                                                .child(pill_btn(
-                                                    "srch-cur".into(),
-                                                    t(locale, TextKey::SearchScopeCurrent),
-                                                    false,
-                                                    ui_fs - 0.5,
-                                                    pal,
-                                                    cx.listener(move |this, _ev, window, cx| {
-                                                        let s = cur_dir_str.clone();
-                                                        this.search_root_input
-                                                            .update(cx, |st, cx| {
-                                                                st.set_value(s, window, cx)
-                                                            });
-                                                        cx.notify();
-                                                    }),
-                                                ))
-                                                .child(pill_btn(
-                                                    "srch-drv".into(),
-                                                    scope2_label,
-                                                    false,
-                                                    ui_fs - 0.5,
-                                                    pal,
-                                                    cx.listener(move |this, _ev, window, cx| {
-                                                        let s = scope2_str.clone();
-                                                        this.search_root_input
-                                                            .update(cx, |st, cx| {
-                                                                st.set_value(s, window, cx)
-                                                            });
-                                                        cx.notify();
-                                                    }),
-                                                )),
+                                                .child(if cur_dir_str.is_empty() {
+                                                    pill_btn_disabled(
+                                                        "srch-cur".into(),
+                                                        t(locale, TextKey::SearchScopeCurrent),
+                                                        ui_fs - 0.5,
+                                                        pal,
+                                                    )
+                                                    .into_any_element()
+                                                } else {
+                                                    let cur_dir_c = cur_dir_str.clone();
+                                                    pill_btn(
+                                                        "srch-cur".into(),
+                                                        t(locale, TextKey::SearchScopeCurrent),
+                                                        false,
+                                                        ui_fs - 0.5,
+                                                        pal,
+                                                        cx.listener(
+                                                            move |this, _ev, window, cx| {
+                                                                if !cur_dir_c.is_empty() {
+                                                                    let s = cur_dir_c.clone();
+                                                                    this.search_root_input.update(
+                                                                        cx,
+                                                                        |st, cx| {
+                                                                            st.set_value(
+                                                                                s, window, cx,
+                                                                            )
+                                                                        },
+                                                                    );
+                                                                }
+                                                                cx.notify();
+                                                            },
+                                                        ),
+                                                    )
+                                                    .into_any_element()
+                                                })
+                                                .child(if scope2_str.is_empty() {
+                                                    pill_btn_disabled(
+                                                        "srch-drv".into(),
+                                                        scope2_label,
+                                                        ui_fs - 0.5,
+                                                        pal,
+                                                    )
+                                                    .into_any_element()
+                                                } else {
+                                                    let scope2_c = scope2_str.clone();
+                                                    pill_btn(
+                                                        "srch-drv".into(),
+                                                        scope2_label,
+                                                        false,
+                                                        ui_fs - 0.5,
+                                                        pal,
+                                                        cx.listener(
+                                                            move |this, _ev, window, cx| {
+                                                                if !scope2_c.is_empty() {
+                                                                    let s = scope2_c.clone();
+                                                                    this.search_root_input.update(
+                                                                        cx,
+                                                                        |st, cx| {
+                                                                            st.set_value(
+                                                                                s, window, cx,
+                                                                            )
+                                                                        },
+                                                                    );
+                                                                }
+                                                                cx.notify();
+                                                            },
+                                                        ),
+                                                    )
+                                                    .into_any_element()
+                                                }),
                                         )
                                         .child(
                                             div()
@@ -3347,9 +3805,9 @@ impl RustCommanderWorkspace {
                                                     .px(px(8.0))
                                                     .py(px(3.0))
                                                     .rounded(px(4.0))
-                                                    .bg(pal.danger)
+                                                    .bg(pal.danger_bg)
                                                     .text_size(px(ui_fs - 1.0))
-                                                    .text_color(pal.text_primary)
+                                                    .text_color(pal.badge_text)
                                                     .child(SharedString::from(err)),
                                             )
                                         })
@@ -3418,19 +3876,32 @@ impl RustCommanderWorkspace {
                                                                 }),
                                                             ))
                                                         })
-                                                        .child(pill_btn(
-                                                            "srch-feed".into(),
-                                                            t(locale, TextKey::FeedToListbox),
-                                                            false,
-                                                            ui_fs,
-                                                            pal,
-                                                            cx.listener(|this, _ev, window, cx| {
-                                                                this.feed_search_to_panel(
-                                                                    window, cx,
-                                                                );
-                                                                cx.notify();
-                                                            }),
-                                                        )),
+                                                        .child(if hit_count > 0 {
+                                                            pill_btn(
+                                                                "srch-feed".into(),
+                                                                t(locale, TextKey::FeedToListbox),
+                                                                false,
+                                                                ui_fs,
+                                                                pal,
+                                                                cx.listener(
+                                                                    |this, _ev, window, cx| {
+                                                                        this.feed_search_to_panel(
+                                                                            window, cx,
+                                                                        );
+                                                                        cx.notify();
+                                                                    },
+                                                                ),
+                                                            )
+                                                            .into_any_element()
+                                                        } else {
+                                                            pill_btn_disabled(
+                                                                "srch-feed".into(),
+                                                                t(locale, TextKey::FeedToListbox),
+                                                                ui_fs,
+                                                                pal,
+                                                            )
+                                                            .into_any_element()
+                                                        }),
                                                 )
                                                 .child(pill_btn(
                                                     "srch-close".into(),
@@ -3560,224 +4031,311 @@ impl RustCommanderWorkspace {
                     }
                 };
 
+                let mut empty_rows: Vec<QuickJumpEmptyRow> = Vec::new();
+                let mut empty_sel_to_row: Vec<usize> = Vec::with_capacity(empty_total);
+                if !hotlist_items.is_empty() {
+                    empty_rows.push(QuickJumpEmptyRow::Header(t(
+                        locale,
+                        TextKey::QuickJumpSectionHotlist,
+                    )));
+                    for (i, (title, p)) in hotlist_items.iter().enumerate() {
+                        empty_sel_to_row.push(empty_rows.len());
+                        empty_rows.push(QuickJumpEmptyRow::Hotlist {
+                            sel_idx: i,
+                            title: title.clone(),
+                            path: p.clone(),
+                        });
+                    }
+                }
+                if !recent_items.is_empty() {
+                    empty_rows.push(QuickJumpEmptyRow::Header(t(
+                        locale,
+                        TextKey::QuickJumpSectionRecent,
+                    )));
+                    for (j, rq) in recent_items.iter().enumerate() {
+                        empty_sel_to_row.push(empty_rows.len());
+                        empty_rows.push(QuickJumpEmptyRow::Recent {
+                            sel_idx: hotlist_items.len() + j,
+                            query: rq.clone(),
+                        });
+                    }
+                }
                 let left_body = if query_empty {
-                    let mut col = div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .h_full()
-                        .p(px(6.0))
-                        .gap(px(2.0))
-                        .overflow_hidden();
-
-                    if !hotlist_items.is_empty() {
-                        col = col.child(
-                            div()
-                                .px(px(8.0))
-                                .py(px(3.0))
-                                .text_size(px((ui_fs - 1.5).max(10.0)))
-                                .text_color(pal.text_muted)
-                                .child(t(locale, TextKey::QuickJumpSectionHotlist)),
-                        );
-                        for (i, (title, p)) in hotlist_items.iter().enumerate() {
-                            let is_sel = i == safe_sel && active_count > 0;
-                            let p_open = p.clone();
-                            let p_loc = p.clone();
-                            let p_sub = p.display().to_string();
-                            col = col.child(
-                                div()
-                                    .id(SharedString::from(format!("qj-hl-{i}")))
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .px(px(8.0))
-                                    .py(px(5.0))
-                                    .rounded(px(5.0))
-                                    .bg(if is_sel {
-                                        pal.bg_row_selected
-                                    } else {
-                                        gpui::rgba(0x00000000).into()
-                                    })
-                                    .hover(move |s| {
-                                        s.bg(if is_sel {
-                                            pal.bg_row_selected_hover
-                                        } else {
-                                            pal.bg_row_hover
-                                        })
-                                    })
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _ev, window, cx| {
-                                            this.execute_quick_jump_action(
-                                                p_open.clone(),
-                                                true,
-                                                QuickJumpAction::Open,
-                                                window,
-                                                cx,
-                                            );
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .on_mouse_down(
-                                        MouseButton::Right,
-                                        cx.listener(move |this, _ev, _w, cx| {
-                                            if let ActiveModal::QuickJump {
-                                                selected_idx,
-                                                action_menu_open,
-                                                action_idx,
-                                                ..
-                                            } = &mut this.modal
-                                            {
-                                                *selected_idx = i;
-                                                *action_menu_open = true;
-                                                *action_idx = 0;
-                                            }
-                                            cx.stop_propagation();
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(Icon::new(IconName::Star).size(px(14.0)).text_color(
-                                        if is_sel {
-                                            pal.folder_icon_on_selected
-                                        } else {
-                                            pal.warning
-                                        },
-                                    ))
-                                    .child(
-                                        div()
-                                            .text_size(px(list_fs - 0.5))
-                                            .text_color(if is_sel {
-                                                pal.text_on_selected
-                                            } else {
-                                                pal.text_primary
-                                            })
-                                            .child(SharedString::from(title.clone())),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.0))
-                                            .text_size(px((ui_fs - 1.5).max(10.0)))
-                                            .text_color(if is_sel {
-                                                pal.text_on_selected_muted
-                                            } else {
-                                                pal.text_muted
-                                            })
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_ellipsis()
-                                            .child(SharedString::from(p_sub)),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!("qj-hl-loc-{i}")))
-                                            .p(px(2.0))
-                                            .rounded(px(3.0))
-                                            .hover(|s| s.bg(pal.bg_button_hover))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _ev, window, cx| {
-                                                    cx.stop_propagation();
-                                                    this.execute_quick_jump_action(
-                                                        p_loc.clone(),
-                                                        true,
-                                                        QuickJumpAction::Locate,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                    cx.notify();
-                                                }),
-                                            )
-                                            .child(
-                                                Icon::new(IconName::LocateFixed)
-                                                    .size(px(13.0))
-                                                    .text_color(pal.text_muted),
-                                            ),
-                                    ),
-                            );
-                        }
-                    }
-
-                    if !recent_items.is_empty() {
-                        let base_idx = hotlist_items.len();
-                        col = col.child(
-                            div()
-                                .mt(px(6.0))
-                                .px(px(8.0))
-                                .py(px(3.0))
-                                .text_size(px((ui_fs - 1.5).max(10.0)))
-                                .text_color(pal.text_muted)
-                                .child(t(locale, TextKey::QuickJumpSectionRecent)),
-                        );
-                        for (j, rq) in recent_items.iter().enumerate() {
-                            let is_sel = base_idx + j == safe_sel && active_count > 0;
-                            let rq_c = rq.clone();
-                            col = col.child(
-                                div()
-                                    .id(SharedString::from(format!("qj-rec-{j}")))
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .px(px(8.0))
-                                    .py(px(5.0))
-                                    .rounded(px(5.0))
-                                    .bg(if is_sel {
-                                        pal.bg_row_selected
-                                    } else {
-                                        gpui::rgba(0x00000000).into()
-                                    })
-                                    .hover(move |s| {
-                                        s.bg(if is_sel {
-                                            pal.bg_row_selected_hover
-                                        } else {
-                                            pal.bg_row_hover
-                                        })
-                                    })
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _ev, window, cx| {
-                                            let q = rq_c.clone();
-                                            this.quick_jump_input.update(cx, |s, cx| {
-                                                s.set_value(q, window, cx);
-                                                s.focus(window, cx);
-                                            });
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(Icon::new(IconName::Clock).size(px(13.0)).text_color(
-                                        if is_sel {
-                                            pal.text_on_selected_muted
-                                        } else {
-                                            pal.text_muted
-                                        },
-                                    ))
-                                    .child(
-                                        div()
-                                            .text_size(px(list_fs - 0.5))
-                                            .text_color(if is_sel {
-                                                pal.text_on_selected
-                                            } else {
-                                                pal.text_primary
-                                            })
-                                            .child(SharedString::from(rq.clone())),
-                                    ),
-                            );
-                        }
-                    }
-
                     if active_count == 0 {
-                        col = col.items_center().justify_center().child(
-                            div()
-                                .text_size(px(ui_fs))
-                                .text_color(pal.text_muted)
-                                .child(t(locale, TextKey::QuickJumpPlaceholder)),
-                        );
+                        div()
+                            .id("qj-empty-scroll")
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .h_full()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(ui_fs))
+                            .text_color(pal.text_muted)
+                            .child(t(locale, TextKey::QuickJumpPlaceholder))
+                            .into_any_element()
+                    } else {
+                        let empty_row_count = empty_rows.len();
+                        let ent_empty = cx.entity().clone();
+                        let empty_list =
+                            uniform_list("qj-empty", empty_row_count, move |range, _w, _cx| {
+                                range
+                                    .map(|row_i| match &empty_rows[row_i] {
+                                        QuickJumpEmptyRow::Header(label) => div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .w_full()
+                                            .h(px(32.0))
+                                            .px(px(14.0))
+                                            .text_size(px((ui_fs - 1.5).max(10.0)))
+                                            .text_color(pal.text_muted)
+                                            .child(*label)
+                                            .into_any_element(),
+                                        QuickJumpEmptyRow::Hotlist {
+                                            sel_idx,
+                                            title,
+                                            path,
+                                        } => {
+                                            let i = *sel_idx;
+                                            let is_sel = i == safe_sel && active_count > 0;
+                                            let p_open = path.clone();
+                                            let p_loc = path.clone();
+                                            let p_sub = path.display().to_string();
+                                            let ent_l = ent_empty.clone();
+                                            let ent_r = ent_empty.clone();
+                                            let ent_loc = ent_empty.clone();
+                                            div()
+                                                .id(SharedString::from(format!("qj-hl-{i}")))
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .w_full()
+                                                .h(px(32.0))
+                                                .gap(px(8.0))
+                                                .pl(px(14.0))
+                                                .pr(px(16.0))
+                                                .rounded(px(5.0))
+                                                .bg(if is_sel {
+                                                    pal.bg_row_selected
+                                                } else {
+                                                    gpui::rgba(0x00000000).into()
+                                                })
+                                                .hover(move |s| {
+                                                    s.bg(if is_sel {
+                                                        pal.bg_row_selected_hover
+                                                    } else {
+                                                        pal.bg_row_hover
+                                                    })
+                                                })
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    move |_ev, window, cx| {
+                                                        let p = p_open.clone();
+                                                        ent_l.update(cx, |this, cx| {
+                                                            this.execute_quick_jump_action(
+                                                                p,
+                                                                true,
+                                                                QuickJumpAction::Open,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                            cx.notify();
+                                                        });
+                                                    },
+                                                )
+                                                .on_mouse_down(
+                                                    MouseButton::Right,
+                                                    move |_ev, _w, cx| {
+                                                        ent_r.update(cx, |this, cx| {
+                                                            if let ActiveModal::QuickJump {
+                                                                selected_idx,
+                                                                action_menu_open,
+                                                                action_idx,
+                                                                ..
+                                                            } = &mut this.modal
+                                                            {
+                                                                *selected_idx = i;
+                                                                *action_menu_open = true;
+                                                                *action_idx = 0;
+                                                            }
+                                                            cx.notify();
+                                                        });
+                                                        cx.stop_propagation();
+                                                    },
+                                                )
+                                                .child(
+                                                    Icon::new(IconName::Star)
+                                                        .flex_shrink_0()
+                                                        .size(px(14.0))
+                                                        .text_color(if is_sel {
+                                                            pal.folder_icon_on_selected
+                                                        } else {
+                                                            pal.warning
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_size(px(list_fs - 0.5))
+                                                        .text_color(if is_sel {
+                                                            pal.text_on_selected
+                                                        } else {
+                                                            pal.text_primary
+                                                        })
+                                                        .child(SharedString::from(title.clone())),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
+                                                        .text_size(px((ui_fs - 1.5).max(10.0)))
+                                                        .text_color(if is_sel {
+                                                            pal.text_on_selected_muted
+                                                        } else {
+                                                            pal.text_muted
+                                                        })
+                                                        .overflow_hidden()
+                                                        .whitespace_nowrap()
+                                                        .text_ellipsis()
+                                                        .child(SharedString::from(p_sub)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "qj-hl-loc-{i}"
+                                                        )))
+                                                        .flex_shrink_0()
+                                                        .p(px(2.0))
+                                                        .rounded(px(3.0))
+                                                        .hover(|s| s.bg(pal.bg_button_hover))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            move |_ev, window, cx| {
+                                                                cx.stop_propagation();
+                                                                let p = p_loc.clone();
+                                                                ent_loc.update(cx, |this, cx| {
+                                                                    this.execute_quick_jump_action(
+                                                                        p,
+                                                                        true,
+                                                                        QuickJumpAction::Locate,
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                    cx.notify();
+                                                                });
+                                                            },
+                                                        )
+                                                        .child(
+                                                            Icon::new(IconName::LocateFixed)
+                                                                .size(px(13.0))
+                                                                .text_color(if is_sel {
+                                                                    pal.text_on_selected
+                                                                } else {
+                                                                    pal.text_muted
+                                                                }),
+                                                        ),
+                                                )
+                                                .into_any_element()
+                                        }
+                                        QuickJumpEmptyRow::Recent { sel_idx, query } => {
+                                            let is_sel = *sel_idx == safe_sel && active_count > 0;
+                                            let j = sel_idx.saturating_sub(hotlist_items.len());
+                                            let rq_c = query.clone();
+                                            let ent_l = ent_empty.clone();
+                                            div()
+                                                .id(SharedString::from(format!("qj-rec-{j}")))
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .w_full()
+                                                .h(px(32.0))
+                                                .gap(px(8.0))
+                                                .pl(px(14.0))
+                                                .pr(px(16.0))
+                                                .rounded(px(5.0))
+                                                .bg(if is_sel {
+                                                    pal.bg_row_selected
+                                                } else {
+                                                    gpui::rgba(0x00000000).into()
+                                                })
+                                                .hover(move |s| {
+                                                    s.bg(if is_sel {
+                                                        pal.bg_row_selected_hover
+                                                    } else {
+                                                        pal.bg_row_hover
+                                                    })
+                                                })
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    move |_ev, window, cx| {
+                                                        let q = rq_c.clone();
+                                                        ent_l.update(cx, |this, cx| {
+                                                            this.quick_jump_input.update(
+                                                                cx,
+                                                                |s, cx| {
+                                                                    s.set_value(q, window, cx);
+                                                                    s.focus(window, cx);
+                                                                },
+                                                            );
+                                                            cx.notify();
+                                                        });
+                                                    },
+                                                )
+                                                .child(
+                                                    Icon::new(IconName::Clock)
+                                                        .flex_shrink_0()
+                                                        .size(px(13.0))
+                                                        .text_color(if is_sel {
+                                                            pal.text_on_selected_muted
+                                                        } else {
+                                                            pal.text_muted
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
+                                                        .overflow_hidden()
+                                                        .whitespace_nowrap()
+                                                        .text_ellipsis()
+                                                        .text_size(px(list_fs - 0.5))
+                                                        .text_color(if is_sel {
+                                                            pal.text_on_selected
+                                                        } else {
+                                                            pal.text_primary
+                                                        })
+                                                        .child(SharedString::from(query.clone())),
+                                                )
+                                                .into_any_element()
+                                        }
+                                    })
+                                    .collect()
+                            })
+                            .track_scroll(&qj_scroll)
+                            .flex_1()
+                            .w_full()
+                            .h_full();
+                        div()
+                            .id("qj-empty-scroll")
+                            .relative()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .h_full()
+                            .min_w(px(0.0))
+                            .min_h(px(0.0))
+                            .overflow_hidden()
+                            .child(empty_list)
+                            .child(
+                                Scrollbar::vertical(&qj_scroll)
+                                    .id("qj-empty-vscroll")
+                                    .mode(ScrollbarMode::Always),
+                            )
+                            .into_any_element()
                     }
-                    col.into_any_element()
                 } else if hits.is_empty() {
                     div()
                         .flex()
@@ -4160,8 +4718,9 @@ impl RustCommanderWorkspace {
                 };
 
                 let vp = window.viewport_size();
-                let card_w = 780.0_f32.min((f32::from(vp.width) - 24.0).max(320.0));
-                let card_h_est = 540.0_f32;
+                let card_w = clamped_card_w(window, 780.0);
+                let qj_body_h = (f32::from(vp.height) - 160.0).max(160.0).min(390.0);
+                let card_h_est = (qj_body_h + 150.0).min((f32::from(vp.height) - 16.0).max(240.0));
                 let default_x = ((f32::from(vp.width) - card_w) * 0.5).max(8.0);
                 let default_y = ((f32::from(vp.height) - card_h_est) * 0.5).max(8.0);
                 let (card_x, card_y) = match self.quick_jump_pos {
@@ -4185,6 +4744,9 @@ impl RustCommanderWorkspace {
                                 cx.notify();
                             }),
                         )
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
                         .child(
                             div()
                                 .absolute()
@@ -4202,14 +4764,20 @@ impl RustCommanderWorkspace {
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                     cx.stop_propagation();
                                 })
+                                .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
                                 .capture_key_down(cx.listener(
                                     move |this, ev: &gpui::KeyDownEvent, window, cx| {
+                                        if this.quick_jump_input.read(cx).is_composing() {
+                                            return;
+                                        }
                                         let key = ev.keystroke.key.as_str();
                                         let m = &ev.keystroke.modifiers;
                                         let primary = m.control || m.platform;
 
                                         if key == "escape" {
-                                            if action_menu_open {
+                                            if show_drawer {
                                                 if let ActiveModal::QuickJump {
                                                     action_menu_open: open,
                                                     ..
@@ -4231,7 +4799,7 @@ impl RustCommanderWorkspace {
                                             cx.notify();
                                             return;
                                         }
-                                        if action_menu_open {
+                                        if show_drawer {
                                             if key == "left" {
                                                 if let ActiveModal::QuickJump {
                                                     action_menu_open: open,
@@ -4336,7 +4904,14 @@ impl RustCommanderWorkspace {
                                             {
                                                 *si = next;
                                             }
-                                            if !query_empty {
+                                            if query_empty {
+                                                if let Some(&row_idx) = empty_sel_to_row.get(next) {
+                                                    this.quick_jump_scroll.scroll_to_item(
+                                                        row_idx,
+                                                        ScrollStrategy::Nearest,
+                                                    );
+                                                }
+                                            } else {
                                                 this.quick_jump_scroll
                                                     .scroll_to_item(next, ScrollStrategy::Nearest);
                                             }
@@ -4352,7 +4927,14 @@ impl RustCommanderWorkspace {
                                             {
                                                 *si = next;
                                             }
-                                            if !query_empty {
+                                            if query_empty {
+                                                if let Some(&row_idx) = empty_sel_to_row.get(next) {
+                                                    this.quick_jump_scroll.scroll_to_item(
+                                                        row_idx,
+                                                        ScrollStrategy::Nearest,
+                                                    );
+                                                }
+                                            } else {
                                                 this.quick_jump_scroll
                                                     .scroll_to_item(next, ScrollStrategy::Nearest);
                                             }
@@ -4631,7 +5213,7 @@ impl RustCommanderWorkspace {
                                         .flex()
                                         .flex_row()
                                         .w_full()
-                                        .h(px(390.0))
+                                        .h(px(qj_body_h))
                                         .overflow_hidden()
                                         .child(left_body)
                                         .when_some(right_drawer, |d, dr| d.child(dr)),
@@ -4687,7 +5269,7 @@ impl RustCommanderWorkspace {
                     )
                 };
 
-                let card_w = 460.0_f32;
+                let card_w = clamped_card_w(window, 460.0);
                 let (card_x, card_y) = modal_card_origin(window, card_w, 250.0, self.modal_pos);
                 let drag_bar = self.modal_drag_bar(
                     "pdel-dragbar",
@@ -4724,6 +5306,9 @@ impl RustCommanderWorkspace {
                                 cx.notify();
                             }),
                         )
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
                         .child(
                             div()
                                 .absolute()
@@ -4739,6 +5324,9 @@ impl RustCommanderWorkspace {
                                 .flex()
                                 .flex_col()
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_mouse_down(MouseButton::Right, |_, _, cx| {
                                     cx.stop_propagation();
                                 })
                                 .child(drag_bar)
@@ -4816,7 +5404,11 @@ impl RustCommanderWorkspace {
                                                         .px(px(12.0))
                                                         .py(px(4.0))
                                                         .rounded(px(4.0))
-                                                        .bg(accent_color)
+                                                        .bg(if permanent {
+                                                            pal.danger_bg
+                                                        } else {
+                                                            pal.warning
+                                                        })
                                                         .cursor_pointer()
                                                         .text_size(px(ui_fs))
                                                         .text_color(if permanent {
@@ -4829,6 +5421,15 @@ impl RustCommanderWorkspace {
                                                             MouseButton::Left,
                                                             cx.listener(
                                                                 move |this, _ev, window, cx| {
+                                                                    cx.stop_propagation();
+                                                                    if !matches!(
+                                                                        this.modal,
+                                                                        ActiveModal::ConfirmDelete {
+                                                                            ..
+                                                                        }
+                                                                    ) {
+                                                                        return;
+                                                                    }
                                                                     this.execute_delete(
                                                                         pane,
                                                                         paths_exec.clone(),
@@ -5326,6 +5927,9 @@ impl RustCommanderWorkspace {
                                 cx.notify();
                             }),
                         )
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
                         .child(
                             div()
                                 .absolute()
@@ -5341,6 +5945,9 @@ impl RustCommanderWorkspace {
                                 .flex()
                                 .flex_col()
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_mouse_down(MouseButton::Right, |_, _, cx| {
                                     cx.stop_propagation();
                                 })
                                 .child(drag_bar)
@@ -5361,7 +5968,7 @@ impl RustCommanderWorkspace {
                 folder_size,
                 measuring,
             } => {
-                let card_w = 480.0_f32;
+                let card_w = clamped_card_w(window, 480.0);
                 let (card_x, card_y) = modal_card_origin(window, card_w, 380.0, self.modal_pos);
                 let ic = entry_icon_name(&entry);
                 let ic_color = if entry.is_dir() {
@@ -5448,6 +6055,9 @@ impl RustCommanderWorkspace {
                                 cx.notify();
                             }),
                         )
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
                         .child(
                             div()
                                 .absolute()
@@ -5463,6 +6073,9 @@ impl RustCommanderWorkspace {
                                 .flex()
                                 .flex_col()
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_mouse_down(MouseButton::Right, |_, _, cx| {
                                     cx.stop_propagation();
                                 })
                                 .child(drag_bar)
@@ -5576,7 +6189,7 @@ impl RustCommanderWorkspace {
                 calculating,
                 cancelled,
             } => {
-                let card_w = 460.0_f32;
+                let card_w = clamped_card_w(window, 460.0);
                 let (card_x, card_y) = modal_card_origin(window, card_w, 290.0, self.modal_pos);
                 let drag_bar = self.modal_drag_bar(
                     "dirsize-dragbar",
@@ -5639,6 +6252,9 @@ impl RustCommanderWorkspace {
                                 cx.notify();
                             }),
                         )
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
                         .child(
                             div()
                                 .id("dirsize-modal-card")
@@ -5652,6 +6268,9 @@ impl RustCommanderWorkspace {
                                 .border_color(pal.border)
                                 .overflow_hidden()
                                 .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_mouse_down(MouseButton::Right, |_ev, _w, cx| {
                                     cx.stop_propagation();
                                 })
                                 .child(drag_bar)
@@ -5820,6 +6439,9 @@ impl RustCommanderWorkspace {
                     .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
                         cx.stop_propagation();
                     })
+                    .on_mouse_down(MouseButton::Right, |_ev, _w, cx| {
+                        cx.stop_propagation();
+                    })
                     .child(if can_move {
                         ctx_menu_item(
                             "tab-drop-move",
@@ -5922,7 +6544,15 @@ impl RustCommanderWorkspace {
                 tab_index,
                 title,
             } => {
-                let card_w = 400.0_f32;
+                let display_title = self
+                    .model
+                    .pane(pane)
+                    .tabs
+                    .tabs()
+                    .get(tab_index)
+                    .map(|t| tab_display_title(t, locale))
+                    .unwrap_or(title);
+                let card_w = clamped_card_w(window, 400.0);
                 let (card_x, card_y) = modal_card_origin(window, card_w, 180.0, self.modal_pos);
                 let drag_bar = self.modal_drag_bar(
                     "close-locked-dragbar",
@@ -5962,6 +6592,9 @@ impl RustCommanderWorkspace {
                                 cx.notify();
                             }),
                         )
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
                         .child(
                             div()
                                 .absolute()
@@ -5975,6 +6608,9 @@ impl RustCommanderWorkspace {
                                 .shadow_lg()
                                 .overflow_hidden()
                                 .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_mouse_down(MouseButton::Right, |_ev, _w, cx| {
                                     cx.stop_propagation();
                                 })
                                 .child(drag_bar)
@@ -6004,7 +6640,7 @@ impl RustCommanderWorkspace {
                                                 .overflow_hidden()
                                                 .whitespace_nowrap()
                                                 .text_ellipsis()
-                                                .child(SharedString::from(title)),
+                                                .child(SharedString::from(display_title)),
                                         )
                                         .child(
                                             div()
@@ -6033,14 +6669,21 @@ impl RustCommanderWorkspace {
                                                     ui_fs,
                                                     pal,
                                                     cx.listener(move |this, _ev, window, cx| {
-                                                        this.model
-                                                            .pane_mut(pane)
-                                                            .tabs
-                                                            .force_close_tab(tab_index);
-                                                        this.pending_sync_filter = true;
-                                                        this.reload_pane(pane);
-                                                        this.sync_watched_dirs();
-                                                        this.persist_state();
+                                                        if matches!(
+                                                            this.model
+                                                                .pane_mut(pane)
+                                                                .tabs
+                                                                .force_close_tab(tab_index),
+                                                            TabCloseResult::Closed(_)
+                                                        ) {
+                                                            this.model
+                                                                .pane_mut(pane)
+                                                                .clear_selection();
+                                                            this.pending_sync_filter = true;
+                                                            this.reload_pane(pane);
+                                                            this.sync_watched_dirs();
+                                                            this.persist_state();
+                                                        }
                                                         this.close_modal(window, cx);
                                                         cx.notify();
                                                     }),
@@ -6086,6 +6729,9 @@ impl RustCommanderWorkspace {
                     .flex_col()
                     .gap(px(2.0))
                     .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_down(MouseButton::Right, |_ev, _w, cx| {
                         cx.stop_propagation();
                     })
                     .child(

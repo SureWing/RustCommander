@@ -6,12 +6,12 @@ use serde::{Deserialize, Serialize};
 /// Normalize a drive/filesystem root path to match `DriveInfo::label` (e.g. `D:\` -> `D:`, `/` -> `/`).
 pub fn drive_root_label(path: &Path) -> String {
     let raw = path.to_string_lossy();
-    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let stripped = rc_vfs::strip_extended_path_prefix(&raw);
     let bytes = stripped.as_bytes();
     if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
         format!("{}:", (bytes[0] as char).to_ascii_uppercase())
     } else {
-        stripped.to_string()
+        stripped
     }
 }
 
@@ -135,6 +135,8 @@ pub struct PersistedTabs {
     pub right: Vec<TabState>,
 }
 
+const MAX_CLOSED_HISTORY: usize = 50;
+
 #[derive(Debug, Clone)]
 pub struct PaneTabManager {
     tabs: Vec<TabState>,
@@ -157,9 +159,15 @@ impl PaneTabManager {
         if tabs.is_empty() {
             return Self::new(fallback);
         }
-        let mut max_id = 0u64;
+        let max_id = tabs.iter().map(|t| t.id.0).fold(0u64, u64::max);
+        let mut next_id = max_id.saturating_add(1);
+        let mut seen_ids = std::collections::HashSet::with_capacity(tabs.len());
         for t in &mut tabs {
-            max_id = max_id.max(t.id.0);
+            if !seen_ids.insert(t.id) {
+                t.id = TabId(next_id);
+                next_id = next_id.saturating_add(1);
+                seen_ids.insert(t.id);
+            }
             // Reset LockedAllowDirChange tabs back to their locked root on startup,
             // and clear any stale locked_root on Unlocked tabs.
             if t.lock_mode.is_locked() {
@@ -178,9 +186,17 @@ impl PaneTabManager {
         Self {
             tabs,
             active_index: active,
-            next_id: max_id + 1,
+            next_id,
             closed_history: Vec::new(),
         }
+    }
+
+    fn push_closed_history(&mut self, tab: TabState) {
+        if self.closed_history.len() >= MAX_CLOSED_HISTORY {
+            let overflow = self.closed_history.len() + 1 - MAX_CLOSED_HISTORY;
+            self.closed_history.drain(..overflow);
+        }
+        self.closed_history.push(tab);
     }
 
     pub fn tabs(&self) -> &[TabState] {
@@ -247,7 +263,7 @@ impl PaneTabManager {
         match self.active_tab().current_path.clone() {
             VfsPath::Local(cur) => {
                 if let Some(parent) = cur.parent() {
-                    if parent != cur.as_path() {
+                    if !parent.as_os_str().is_empty() && parent != cur.as_path() {
                         let child_name = cur
                             .file_name()
                             .map(|n| n.to_string_lossy().into_owned())
@@ -308,7 +324,7 @@ impl PaneTabManager {
         }
         let removed = self.tabs.remove(index);
         let id = removed.id;
-        self.closed_history.push(removed);
+        self.push_closed_history(removed);
         if self.active_index >= self.tabs.len() {
             self.active_index = self.tabs.len() - 1;
         } else if index < self.active_index {
@@ -334,16 +350,19 @@ impl PaneTabManager {
         }
         let keep_id = self.tabs[keep_index].id;
         let mut kept = Vec::with_capacity(self.tabs.len());
-        let mut closed = 0usize;
+        let mut closing = Vec::new();
         for (i, tab) in self.tabs.drain(..).enumerate() {
             if i == keep_index || tab.lock_mode.is_locked() {
                 kept.push(tab);
             } else {
-                self.closed_history.push(tab);
-                closed += 1;
+                closing.push(tab);
             }
         }
         self.tabs = kept;
+        let closed = closing.len();
+        for tab in closing {
+            self.push_closed_history(tab);
+        }
         self.active_index = self.tabs.iter().position(|t| t.id == keep_id).unwrap_or(0);
         closed
     }
@@ -355,16 +374,19 @@ impl PaneTabManager {
         }
         let active_id = self.tabs[self.active_index].id;
         let mut kept = Vec::with_capacity(self.tabs.len());
-        let mut closed = 0usize;
+        let mut closing = Vec::new();
         for (i, tab) in self.tabs.drain(..).enumerate() {
             if i <= from_index || tab.lock_mode.is_locked() {
                 kept.push(tab);
             } else {
-                self.closed_history.push(tab);
-                closed += 1;
+                closing.push(tab);
             }
         }
         self.tabs = kept;
+        let closed = closing.len();
+        for tab in closing {
+            self.push_closed_history(tab);
+        }
         self.active_index = self
             .tabs
             .iter()
@@ -413,7 +435,7 @@ impl PaneTabManager {
         }
         let next =
             (self.active_index as isize + delta).rem_euclid(self.tabs.len() as isize) as usize;
-        self.click_tab_header(next)
+        self.select_tab(next)
     }
 
     /// Move the tab at `from` to index `to`, keeping the currently active tab selected.
@@ -433,12 +455,26 @@ impl PaneTabManager {
     /// Insert a clone of `source` (with a fresh `TabId`) at `index` (clamped to `0..=len`).
     /// Preserves path, alias, color, lock mode, locked root, and current quick filter.
     pub fn insert_cloned_tab(&mut self, source: &TabState, index: usize, activate: bool) -> TabId {
+        self.insert_cloned_tab_with_history(source, index, activate, false)
+    }
+
+    /// Insert a clone of `source` (with a fresh `TabId`) at `index`, optionally preserving
+    /// navigation `back_stack` and `forward_stack` (used when moving a tab across panes).
+    pub fn insert_cloned_tab_with_history(
+        &mut self,
+        source: &TabState,
+        index: usize,
+        activate: bool,
+        preserve_history: bool,
+    ) -> TabId {
         let id = TabId(self.next_id);
-        self.next_id += 1;
+        self.next_id = self.next_id.saturating_add(1);
         let mut cloned = source.clone();
         cloned.id = id;
-        cloned.back_stack.clear();
-        cloned.forward_stack.clear();
+        if !preserve_history {
+            cloned.back_stack.clear();
+            cloned.forward_stack.clear();
+        }
         let insert_at = index.min(self.tabs.len());
         self.tabs.insert(insert_at, cloned);
         if activate {
@@ -761,5 +797,38 @@ mod tests {
         assert_eq!(src.close_tab(0), TabCloseResult::BlockedLocked);
         assert!(matches!(src.force_close_tab(0), TabCloseResult::Closed(_)));
         assert_eq!(src.force_close_tab(0), TabCloseResult::BlockedLastTab);
+    }
+
+    #[test]
+    fn cycle_tab_preserves_locked_allow_dir_change_subpath() {
+        let root = VfsPath::Local(PathBuf::from("/proj"));
+        let sub = VfsPath::Local(PathBuf::from("/proj/sub"));
+        let mut mgr = PaneTabManager::new(root.clone());
+        mgr.active_tab_mut()
+            .set_lock_mode(TabLockMode::LockedAllowDirChange);
+        mgr.navigate(sub.clone());
+        mgr.open_tab(VfsPath::Local(PathBuf::from("/other")), true);
+
+        assert!(mgr.cycle_tab(1));
+        assert_eq!(mgr.active_index(), 0);
+        assert_eq!(mgr.active_tab().current_path, sub);
+        assert_eq!(mgr.active_tab().locked_root, Some(root));
+    }
+
+    #[test]
+    fn from_persisted_dedups_tab_ids_and_caps_closed_history() {
+        let mut a = TabState::new(TabId(5), VfsPath::Local("/a".into()));
+        a.alias = Some("A".into());
+        let mut b = TabState::new(TabId(5), VfsPath::Local("/b".into()));
+        b.alias = Some("B".into());
+        let mut mgr = PaneTabManager::from_persisted(vec![a, b], 0, VfsPath::Local("/".into()));
+        assert_ne!(mgr.tabs()[0].id, mgr.tabs()[1].id);
+
+        for i in 0..60 {
+            mgr.open_tab(VfsPath::Local(format!("/d{i}").into()), true);
+            let idx = mgr.active_index();
+            mgr.close_tab(idx);
+        }
+        assert!(mgr.closed_history.len() <= MAX_CLOSED_HISTORY);
     }
 }

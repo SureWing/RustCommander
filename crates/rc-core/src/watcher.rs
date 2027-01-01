@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -12,13 +12,31 @@ pub enum WatchEvent {
     Changed(PathBuf),
 }
 
+fn canonical_watch_key(path: &Path) -> PathBuf {
+    let resolved = std::fs::canonicalize(rc_vfs::normalize_long_path(path))
+        .unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(windows)]
+    {
+        let stripped = rc_vfs::strip_extended_path_prefix(&resolved.to_string_lossy());
+        PathBuf::from(stripped.replace('/', "\\").to_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        resolved
+    }
+}
+
+type WatchedMap = Arc<Mutex<Arc<HashMap<PathBuf, PathBuf>>>>;
+type PendingMap = Arc<Mutex<HashMap<PathBuf, (Instant, Instant)>>>;
+
 /// Trailing-edge debounced directory watcher built on `notify`.
 /// Coalesces bursts of filesystem events within `debounce` while enforcing a max latency
 /// cap so continuously written directories still refresh the UI promptly.
 pub struct DirectoryWatcher {
     watcher: RecommendedWatcher,
     watched: Vec<PathBuf>,
-    watched_set: Arc<Mutex<HashSet<PathBuf>>>,
+    /// Snapshot of `canonical_watch_key(dir) -> original_watched_dir`, swapped atomically in `set_watched_dirs`.
+    watched_map: WatchedMap,
     stop: Arc<AtomicBool>,
 }
 
@@ -29,42 +47,49 @@ impl DirectoryWatcher {
     pub fn new(debounce: Duration) -> notify::Result<(Self, Receiver<WatchEvent>)> {
         let (tx, rx): (Sender<WatchEvent>, Receiver<WatchEvent>) = flume::unbounded();
         // Map watched dir -> (first_seen, last_seen).
-        let pending: Arc<Mutex<HashMap<PathBuf, (Instant, Instant)>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-        let watched_set: Arc<Mutex<HashSet<PathBuf>>> = Arc::new(Mutex::new(HashSet::new()));
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let watched_map: WatchedMap = Arc::new(Mutex::new(Arc::new(HashMap::new())));
         let stop = Arc::new(AtomicBool::new(false));
 
         let pending_cb = pending.clone();
-        let watched_cb = watched_set.clone();
+        let watched_cb = watched_map.clone();
         let watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
             let Ok(event) = res else {
                 return;
             };
             let now = Instant::now();
-            let watched_snapshot = watched_cb.lock().ok().map(|s| s.clone());
+            // O(1) Arc pointer clone instead of cloning the whole HashMap/HashSet per event.
+            let watched_snapshot = watched_cb.lock().ok().map(|g| Arc::clone(&g));
             let Ok(mut map) = pending_cb.lock() else {
                 return;
             };
             for path in event.paths {
-                let dir = if watched_snapshot.as_ref().is_some_and(|s| s.contains(&path)) {
-                    path
+                let p_key = canonical_watch_key(&path);
+                let dir = if let Some(orig) = watched_snapshot.as_ref().and_then(|s| s.get(&p_key))
+                {
+                    orig.clone()
+                } else if let Some(parent) = path.parent() {
+                    let parent_key = canonical_watch_key(parent);
+                    watched_snapshot
+                        .as_ref()
+                        .and_then(|s| s.get(&parent_key).cloned())
+                        .unwrap_or_else(|| parent.to_path_buf())
                 } else {
-                    path.parent()
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| path.clone())
+                    path
                 };
                 map.entry(dir)
                     .and_modify(|(_, last)| *last = now)
                     .or_insert((now, now));
             }
-            // Hard-bound memory under event bursts by evicting oldest entries.
+            // Hard-bound memory under event bursts by evicting the most recently added/updated
+            // entry so directories closest to flushing still fire promptly.
             while map.len() > MAX_PENDING_DIRS {
-                if let Some(oldest_key) = map
+                if let Some(newest_key) = map
                     .iter()
-                    .min_by_key(|(_, (_, last))| *last)
+                    .max_by_key(|(_, (_, last))| *last)
                     .map(|(k, _)| k.clone())
                 {
-                    map.remove(&oldest_key);
+                    map.remove(&newest_key);
                 } else {
                     break;
                 }
@@ -76,7 +101,7 @@ impl DirectoryWatcher {
         let max_wait = MAX_DEBOUNCE_LATENCY.max(debounce);
         let poll_interval =
             (debounce / 3).clamp(Duration::from_millis(20), Duration::from_millis(60));
-        std::thread::Builder::new()
+        if let Err(e) = std::thread::Builder::new()
             .name("rc-dir-watcher-debounce".to_string())
             .spawn(move || {
                 while !stop_bg.load(Ordering::Relaxed) {
@@ -106,13 +131,15 @@ impl DirectoryWatcher {
                     }
                 }
             })
-            .ok();
+        {
+            tracing::warn!(error = %e, "failed to spawn directory watcher debounce thread");
+        }
 
         Ok((
             Self {
                 watcher,
                 watched: Vec::new(),
-                watched_set,
+                watched_map,
                 stop,
             },
             rx,
@@ -133,8 +160,13 @@ impl DirectoryWatcher {
                 self.watched.push(dir.clone());
             }
         }
-        if let Ok(mut ws) = self.watched_set.lock() {
-            *ws = self.watched.iter().cloned().collect();
+        let next_map: HashMap<PathBuf, PathBuf> = self
+            .watched
+            .iter()
+            .map(|d| (canonical_watch_key(d), d.clone()))
+            .collect();
+        if let Ok(mut ws) = self.watched_map.lock() {
+            *ws = Arc::new(next_map);
         }
     }
 }

@@ -75,11 +75,45 @@ impl VirtualListFs {
     }
 }
 
+#[cfg(any(windows, test))]
+fn normalize_windows_key(raw: &str) -> String {
+    let stripped = crate::local::strip_extended_path_prefix(raw);
+    stripped
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_lowercase()
+}
+
+#[cfg(any(windows, test))]
+fn strip_windows_prefix_str(path_raw: &str, prefix_raw: &str) -> Option<String> {
+    let p = crate::local::strip_extended_path_prefix(path_raw).replace('/', "\\");
+    let pre = crate::local::strip_extended_path_prefix(prefix_raw).replace('/', "\\");
+    let pre_trimmed = pre.trim_end_matches('\\');
+    if pre_trimmed.is_empty() {
+        return None;
+    }
+    let p_segs: Vec<&str> = p.split('\\').collect();
+    let pre_segs: Vec<&str> = pre_trimmed.split('\\').collect();
+    if p_segs.len() <= pre_segs.len() {
+        return None;
+    }
+    for (ps, pres) in p_segs.iter().zip(pre_segs.iter()) {
+        if ps.to_lowercase() != pres.to_lowercase() {
+            return None;
+        }
+    }
+    let rest = p_segs[pre_segs.len()..].join("\\");
+    if rest.is_empty() {
+        None
+    } else {
+        Some(rest)
+    }
+}
+
 fn path_eq_platform(a: &Path, b: &Path) -> bool {
     #[cfg(windows)]
     {
-        a.to_string_lossy()
-            .eq_ignore_ascii_case(&b.to_string_lossy())
+        normalize_windows_key(&a.to_string_lossy()) == normalize_windows_key(&b.to_string_lossy())
     }
     #[cfg(not(windows))]
     {
@@ -90,16 +124,9 @@ fn path_eq_platform(a: &Path, b: &Path) -> bool {
 fn path_starts_with_platform(path: &Path, prefix: &Path) -> bool {
     #[cfg(windows)]
     {
-        let p = path
-            .to_string_lossy()
-            .replace('/', "\\")
-            .to_ascii_lowercase();
-        let pre = prefix
-            .to_string_lossy()
-            .replace('/', "\\")
-            .to_ascii_lowercase();
-        let pre_trimmed = pre.trim_end_matches('\\');
-        p == pre_trimmed || p.starts_with(&format!("{pre_trimmed}\\"))
+        let p = normalize_windows_key(&path.to_string_lossy());
+        let pre = normalize_windows_key(&prefix.to_string_lossy());
+        !pre.is_empty() && (p == pre || p.starts_with(&format!("{pre}\\")))
     }
     #[cfg(not(windows))]
     {
@@ -110,17 +137,9 @@ fn path_starts_with_platform(path: &Path, prefix: &Path) -> bool {
 fn strip_prefix_platform(path: &Path, prefix: &Path) -> Result<std::path::PathBuf, ()> {
     #[cfg(windows)]
     {
-        let p = path.to_string_lossy().replace('/', "\\");
-        let pre = prefix.to_string_lossy().replace('/', "\\");
-        let pre_trimmed = pre.trim_end_matches('\\');
-        if p.len() > pre_trimmed.len()
-            && p.as_bytes()[pre_trimmed.len()] == b'\\'
-            && p[..pre_trimmed.len()].eq_ignore_ascii_case(pre_trimmed)
-        {
-            Ok(std::path::PathBuf::from(&p[pre_trimmed.len() + 1..]))
-        } else {
-            Err(())
-        }
+        strip_windows_prefix_str(&path.to_string_lossy(), &prefix.to_string_lossy())
+            .map(std::path::PathBuf::from)
+            .ok_or(())
     }
     #[cfg(not(windows))]
     {
@@ -197,6 +216,30 @@ mod tests {
             (".gitignore".into(), String::new())
         );
         assert_eq!(split_name_ext("v1.2", true), ("v1.2".into(), String::new()));
+    }
+
+    #[test]
+    fn windows_prefix_strip_and_unicode_case_fold() {
+        assert_eq!(
+            crate::strip_extended_path_prefix(r"\\?\C:\Users\demo"),
+            r"C:\Users\demo"
+        );
+        assert_eq!(
+            crate::strip_extended_path_prefix(r"\\?\UNC\server\share\dir"),
+            r"\\server\share\dir"
+        );
+        assert_eq!(
+            normalize_windows_key(r"\\?\C:\Übung\"),
+            normalize_windows_key(r"C:/übung")
+        );
+        assert_eq!(
+            strip_windows_prefix_str(r"\\?\C:\Übung\sub\a.txt", r"C:\übung"),
+            Some(r"sub\a.txt".to_string())
+        );
+        assert_eq!(
+            strip_windows_prefix_str(r"\\?\UNC\Srv\Sh\Dir\a.txt", r"\\srv\sh"),
+            Some(r"Dir\a.txt".to_string())
+        );
     }
 
     #[test]

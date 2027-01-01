@@ -5,7 +5,7 @@ use gpui::{
     div, prelude::*, px, rgb, App, Context, MouseButton, Pixels, Point, SharedString, Window,
 };
 use gpui_kit_assets::IconName;
-use rc_core::{t, Locale, PaneId, TabId, TabLockMode, TextKey};
+use rc_core::{t, Locale, PaneId, TabId, TextKey};
 use rc_vfs::{FileEntry, VfsPath};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -196,8 +196,12 @@ pub fn format_size(bytes: u64) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = KB * 1024.0;
     const GB: f64 = MB * 1024.0;
+    const TB: f64 = GB * 1024.0;
+    const TB_U64: u64 = 1024 * 1024 * 1024 * 1024;
     let b = bytes as f64;
-    if bytes >= 1024 * 1024 * 1024 {
+    if bytes >= TB_U64 {
+        format!("{:.2} TB", b / TB)
+    } else if bytes >= 1024 * 1024 * 1024 {
         format!("{:.2} GB", b / GB)
     } else if bytes >= 1024 * 1024 {
         format!("{:.1} MB", b / MB)
@@ -211,14 +215,6 @@ pub fn format_size(bytes: u64) -> String {
 /// Format `SystemTime` as `YYYY-MM-DD HH:MM` in the OS local timezone.
 pub fn format_modified(time: Option<std::time::SystemTime>) -> String {
     rc_platform::format_system_time_local(time)
-}
-
-pub fn tab_lock_badge(mode: TabLockMode) -> &'static str {
-    match mode {
-        TabLockMode::Unlocked => "",
-        TabLockMode::Locked => "[L] ",
-        TabLockMode::LockedAllowDirChange => "[L*] ",
-    }
 }
 
 pub fn breadcrumb_segments(vfs: &VfsPath) -> Vec<(String, PathBuf)> {
@@ -265,13 +261,6 @@ pub fn breadcrumb_segments(vfs: &VfsPath) -> Vec<(String, PathBuf)> {
         segs.push((path.to_string_lossy().into_owned(), path.to_path_buf()));
     }
     segs
-}
-
-/// Marker struct identifying a tab header drop zone.
-#[derive(Debug, Clone, Copy)]
-pub struct TabDropZone {
-    pub pane: PaneId,
-    pub tab_id: TabId,
 }
 
 pub fn entry_icon_name(entry: &FileEntry) -> IconName {

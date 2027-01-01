@@ -80,6 +80,9 @@ pub fn search_index(
     everything_instance: Option<&str>,
     cancel: &AtomicBool,
 ) -> Option<(IndexBackend, Vec<IndexedHit>)> {
+    if max_results == 0 {
+        return detect_index_backend(everything_instance).map(|b| (b, Vec::new()));
+    }
     #[cfg(windows)]
     {
         let _ = cancel;
@@ -97,7 +100,9 @@ pub fn search_index(
     }
     #[cfg(target_os = "macos")]
     {
+        use std::ffi::OsStr;
         use std::io::{BufRead, BufReader};
+        use std::os::unix::ffi::OsStrExt;
         use std::path::PathBuf;
         use std::process::{Command, Stdio};
         use std::sync::atomic::Ordering;
@@ -108,6 +113,7 @@ pub fn search_index(
         }
         let predicate = build_spotlight_predicate(query, case_sensitive)?;
         let mut cmd = Command::new("mdfind");
+        cmd.arg("-0");
         if let Some(dir) = scope_dir {
             cmd.arg("-onlyin").arg(dir);
         }
@@ -118,29 +124,34 @@ pub fn search_index(
         let stdout = child.stdout.take()?;
         let reader = BufReader::new(stdout);
         let mut hits = Vec::with_capacity(max_results.min(256));
-        for line in reader.lines() {
+        for record in reader.split(b'\0') {
             if cancel.load(Ordering::Relaxed) || hits.len() >= max_results {
                 let _ = child.kill();
                 break;
             }
-            let Ok(path_str) = line else {
+            let Ok(bytes) = record else {
                 continue;
             };
-            if path_str.is_empty() {
+            if bytes.is_empty() {
                 continue;
             }
-            let path = PathBuf::from(path_str);
+            let path = PathBuf::from(OsStr::from_bytes(&bytes));
             let is_dir = std::fs::symlink_metadata(&path)
                 .map(|m| m.is_dir())
                 .unwrap_or(false);
             hits.push(IndexedHit { path, is_dir });
         }
-        let _ = child.wait();
+        let status = child.wait().ok()?;
+        if !status.success() && !cancel.load(Ordering::Relaxed) && hits.is_empty() {
+            return None;
+        }
         Some((IndexBackend::Spotlight, hits))
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
+        use std::ffi::OsStr;
         use std::io::{BufRead, BufReader};
+        use std::os::unix::ffi::OsStrExt;
         use std::path::PathBuf;
         use std::process::{Command, Stdio};
         use std::sync::atomic::Ordering;
@@ -155,15 +166,16 @@ pub fn search_index(
         }
         let bin = find_locate_binary()?;
         let mut cmd = Command::new(bin);
+        cmd.arg("-0").arg("-b");
         if !case_sensitive {
             cmd.arg("-i");
         }
-        let limit = if scope_dir.is_some() {
-            max_results.saturating_mul(8).min(5_000)
-        } else {
-            max_results
-        };
-        cmd.arg("-l").arg(limit.to_string()).arg("--");
+        // Only apply a global `-l` cap when not client-side filtering by `scope_dir`,
+        // otherwise hits outside `scope_dir` can prematurely exhaust the cap.
+        if scope_dir.is_none() {
+            cmd.arg("-l").arg(max_results.to_string());
+        }
+        cmd.arg("--");
         for t in terms {
             cmd.arg(t);
         }
@@ -172,18 +184,18 @@ pub fn search_index(
         let stdout = child.stdout.take()?;
         let reader = BufReader::new(stdout);
         let mut hits = Vec::with_capacity(max_results.min(256));
-        for line in reader.lines() {
+        for record in reader.split(b'\0') {
             if cancel.load(Ordering::Relaxed) || hits.len() >= max_results {
                 let _ = child.kill();
                 break;
             }
-            let Ok(path_str) = line else {
+            let Ok(bytes) = record else {
                 continue;
             };
-            if path_str.is_empty() {
+            if bytes.is_empty() {
                 continue;
             }
-            let path = PathBuf::from(path_str);
+            let path = PathBuf::from(OsStr::from_bytes(&bytes));
             if let Some(dir) = scope_dir {
                 if !path.starts_with(dir) {
                     continue;
@@ -196,7 +208,8 @@ pub fn search_index(
         }
         let status = child.wait().ok()?;
         // plocate/locate exit with status 1 when there are simply no matches.
-        if !status.success() && status.code() != Some(1) && hits.is_empty() {
+        let cancelled = cancel.load(Ordering::Relaxed);
+        if !status.success() && status.code() != Some(1) && !cancelled && hits.is_empty() {
             return None;
         }
         Some((IndexBackend::Plocate, hits))

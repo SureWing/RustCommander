@@ -3,6 +3,118 @@ use std::process::Command;
 
 use crate::PlatformError;
 
+#[cfg(unix)]
+fn spawn_and_reap(mut cmd: Command) -> std::io::Result<()> {
+    use std::process::Stdio;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let _ = std::thread::Builder::new()
+        .name("rc-reap".to_string())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(())
+}
+
+#[cfg(not(unix))]
+#[allow(dead_code)]
+fn spawn_and_reap(mut cmd: Command) -> std::io::Result<()> {
+    cmd.spawn()?;
+    Ok(())
+}
+
+/// Map a `ShellExecuteW` return value (`<= 32`) directly to a readable error.
+/// `ShellExecuteW` does NOT set `GetLastError()` on failure.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn shell_execute_error(code: isize) -> PlatformError {
+    let msg = match code {
+        0 => "out of memory or resources",
+        2 => "file not found",
+        3 => "path not found",
+        5 => "access denied",
+        8 => "not enough memory to complete operation",
+        11 => "invalid or corrupt executable format",
+        26 => "sharing violation",
+        27 => "file name association is incomplete or invalid",
+        28 => "DDE transaction timed out",
+        29 => "DDE transaction failed",
+        30 => "DDE transaction could not complete because other transactions are busy",
+        31 => "no application is associated with the given file name extension",
+        32 => "specified DLL was not found",
+        other => {
+            return PlatformError::Io(std::io::Error::other(format!(
+                "ShellExecuteW failed with code {other}"
+            )));
+        }
+    };
+    PlatformError::Io(std::io::Error::other(format!(
+        "ShellExecuteW failed ({code}): {msg}"
+    )))
+}
+
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+fn is_allowed_url_scheme(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
+}
+
+/// Split a custom terminal command string respecting simple single/double quotes.
+fn split_command_line(raw: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) if ch == q => {
+                quote = None;
+            }
+            Some(_) => {
+                if ch == '\\' && quote == Some('"') {
+                    if let Some(&next) = chars.peek() {
+                        if next == '"' || next == '\\' {
+                            current.push(chars.next().unwrap());
+                            continue;
+                        }
+                    }
+                }
+                current.push(ch);
+            }
+            None if ch == '"' || ch == '\'' => {
+                quote = Some(ch);
+            }
+            None if ch.is_whitespace() => {
+                if !current.is_empty() {
+                    parts.push(std::mem::take(&mut current));
+                }
+            }
+            None => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        parts.push(current);
+    }
+    parts
+}
+
+#[cfg_attr(not(any(all(unix, not(target_os = "macos")), test)), allow(dead_code))]
+fn linux_reveal_target(path: &Path) -> &Path {
+    if path.is_dir() {
+        path
+    } else {
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+    }
+}
+
 pub fn trash_paths(paths: &[PathBuf]) -> Result<(), PlatformError> {
     if paths.is_empty() {
         return Ok(());
@@ -10,15 +122,7 @@ pub fn trash_paths(paths: &[PathBuf]) -> Result<(), PlatformError> {
     #[cfg(windows)]
     let cleaned: Vec<PathBuf> = paths
         .iter()
-        .map(|p| {
-            let s = p.to_string_lossy();
-            let stripped = s
-                .strip_prefix(r"\\?\UNC\")
-                .map(|r| format!(r"\\{r}"))
-                .or_else(|| s.strip_prefix(r"\\?\").map(str::to_string))
-                .unwrap_or_else(|| s.into_owned());
-            PathBuf::from(stripped)
-        })
+        .map(|p| PathBuf::from(crate::strip_extended_path_prefix(&p.to_string_lossy())))
         .collect();
     #[cfg(not(windows))]
     let cleaned = paths;
@@ -46,8 +150,9 @@ fn shell_open_wide(target: &std::ffi::OsStr) -> Result<(), PlatformError> {
             SW_SHOWNORMAL,
         )
     };
-    if (res as isize) <= 32 {
-        return Err(PlatformError::Io(std::io::Error::last_os_error()));
+    let code = res as isize;
+    if code <= 32 {
+        return Err(shell_execute_error(code));
     }
     Ok(())
 }
@@ -55,33 +160,48 @@ fn shell_open_wide(target: &std::ffi::OsStr) -> Result<(), PlatformError> {
 pub fn open_default(path: &Path) -> Result<(), PlatformError> {
     #[cfg(windows)]
     {
-        shell_open_wide(path.as_os_str())
+        let clean = crate::strip_extended_path_prefix(&path.to_string_lossy());
+        shell_open_wide(std::ffi::OsStr::new(&clean))
     }
     #[cfg(target_os = "macos")]
     {
-        Command::new("open").arg(path).spawn()?;
+        let mut cmd = Command::new("open");
+        cmd.arg("--").arg(path);
+        spawn_and_reap(cmd)?;
         Ok(())
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        Command::new("xdg-open").arg(path).spawn()?;
+        let mut cmd = Command::new("xdg-open");
+        cmd.arg("--").arg(path);
+        spawn_and_reap(cmd)?;
         Ok(())
     }
 }
 
 pub fn open_url(url: &str) -> Result<(), PlatformError> {
+    if !is_allowed_url_scheme(url) {
+        return Err(PlatformError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "unsupported URL scheme (allowed: http, https, mailto)",
+        )));
+    }
     #[cfg(windows)]
     {
-        shell_open_wide(std::ffi::OsStr::new(url))
+        shell_open_wide(std::ffi::OsStr::new(url.trim()))
     }
     #[cfg(target_os = "macos")]
     {
-        Command::new("open").arg(url).spawn()?;
+        let mut cmd = Command::new("open");
+        cmd.arg("--").arg(url.trim());
+        spawn_and_reap(cmd)?;
         Ok(())
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        Command::new("xdg-open").arg(url).spawn()?;
+        let mut cmd = Command::new("xdg-open");
+        cmd.arg("--").arg(url.trim());
+        spawn_and_reap(cmd)?;
         Ok(())
     }
 }
@@ -184,31 +304,55 @@ pub fn format_system_time_local(time: Option<std::time::SystemTime>) -> String {
 }
 
 pub fn open_terminal_at(dir: &Path, custom_terminal: Option<&str>) -> Result<(), PlatformError> {
-    if let Some(cmd) = custom_terminal.filter(|s| !s.trim().is_empty()) {
-        Command::new(cmd).current_dir(dir).spawn()?;
-        return Ok(());
+    let work_dir: PathBuf = {
+        #[cfg(windows)]
+        {
+            PathBuf::from(crate::strip_extended_path_prefix(&dir.to_string_lossy()))
+        }
+        #[cfg(not(windows))]
+        {
+            dir.to_path_buf()
+        }
+    };
+    if let Some(raw_cmd) = custom_terminal.filter(|s| !s.trim().is_empty()) {
+        let parts = split_command_line(raw_cmd.trim());
+        if let Some((prog, args)) = parts.split_first() {
+            let mut cmd = Command::new(prog);
+            cmd.args(args).current_dir(&work_dir);
+            spawn_and_reap(cmd)?;
+            return Ok(());
+        }
     }
     #[cfg(windows)]
     {
-        let dir_str = dir.to_string_lossy();
-        // `wt.exe` splits arguments on unescaped `;` and breaks on trailing `\` inside quotes.
-        if !dir_str.contains(';') && !dir_str.ends_with('\\') {
-            if Command::new("wt.exe")
+        let dir_str = work_dir.to_string_lossy();
+        // `wt.exe` interprets `;` as a subcommand separator and breaks on trailing `\` inside quotes.
+        if !dir_str.contains(';')
+            && !dir_str.contains('"')
+            && !dir_str.ends_with('\\')
+            && Command::new("wt.exe")
                 .args(["-d", dir_str.as_ref()])
                 .spawn()
                 .is_ok()
-            {
-                return Ok(());
-            }
+        {
+            return Ok(());
         }
-        Command::new("powershell.exe").current_dir(dir).spawn()?;
+        if Command::new("powershell.exe")
+            .arg("-NoExit")
+            .current_dir(&work_dir)
+            .spawn()
+            .is_ok()
+        {
+            return Ok(());
+        }
+        Command::new("cmd.exe").current_dir(&work_dir).spawn()?;
         Ok(())
     }
     #[cfg(target_os = "macos")]
     {
-        Command::new("open")
-            .args(["-a", "Terminal", "--", &dir.to_string_lossy()])
-            .spawn()?;
+        let mut cmd = Command::new("open");
+        cmd.args(["-a", "Terminal", "--"]).arg(work_dir.as_os_str());
+        spawn_and_reap(cmd)?;
         Ok(())
     }
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -220,7 +364,9 @@ pub fn open_terminal_at(dir: &Path, custom_terminal: Option<&str>) -> Result<(),
             "xfce4-terminal",
             "xterm",
         ] {
-            if Command::new(term).current_dir(dir).spawn().is_ok() {
+            let mut cmd = Command::new(term);
+            cmd.current_dir(&work_dir);
+            if spawn_and_reap(cmd).is_ok() {
                 return Ok(());
             }
         }
@@ -232,31 +378,33 @@ pub fn reveal_in_system_explorer(path: &Path) -> Result<(), PlatformError> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let raw = path.to_string_lossy();
-        let clean = raw
-            .strip_prefix(r"\\?\UNC\")
-            .map(|r| format!(r"\\{r}"))
-            .or_else(|| raw.strip_prefix(r"\\?\").map(str::to_string))
-            .unwrap_or_else(|| raw.into_owned());
-        let raw_arg = format!("/select,\"{clean}\"");
-        Command::new("explorer.exe").raw_arg(raw_arg).spawn()?;
+        let clean = crate::strip_extended_path_prefix(&path.to_string_lossy());
+        let is_drive_root = clean.len() == 3
+            && clean.as_bytes()[0].is_ascii_alphabetic()
+            && clean.as_bytes()[1] == b':'
+            && clean.as_bytes()[2] == b'\\';
+        if is_drive_root || clean.ends_with('\\') {
+            // Avoid `/select,"C:\"` where `\"` escapes the closing quote.
+            Command::new("explorer.exe").arg(&clean).spawn()?;
+        } else {
+            let raw_arg = format!("/select,\"{clean}\"");
+            Command::new("explorer.exe").raw_arg(raw_arg).spawn()?;
+        }
         Ok(())
     }
     #[cfg(target_os = "macos")]
     {
-        Command::new("open")
-            .args(["-R", &path.to_string_lossy()])
-            .spawn()?;
+        let mut cmd = Command::new("open");
+        cmd.args(["-R", "--"]).arg(path.as_os_str());
+        spawn_and_reap(cmd)?;
         Ok(())
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let target = if path.is_dir() {
-            path
-        } else {
-            path.parent().unwrap_or(path)
-        };
-        Command::new("xdg-open").arg(target).spawn()?;
+        let target = linux_reveal_target(path);
+        let mut cmd = Command::new("xdg-open");
+        cmd.arg("--").arg(target);
+        spawn_and_reap(cmd)?;
         Ok(())
     }
 }
@@ -275,5 +423,49 @@ mod tests {
         assert_eq!(bytes[7], b'-');
         assert_eq!(bytes[10], b' ');
         assert_eq!(bytes[13], b':');
+    }
+
+    #[test]
+    fn shell_execute_error_maps_known_codes() {
+        assert!(shell_execute_error(2)
+            .to_string()
+            .contains("file not found"));
+        assert!(shell_execute_error(5).to_string().contains("access denied"));
+        assert!(shell_execute_error(31)
+            .to_string()
+            .contains("no application"));
+        assert!(shell_execute_error(19).to_string().contains("19"));
+    }
+
+    #[test]
+    fn url_scheme_allowlist_filters_dangerous_schemes() {
+        assert!(is_allowed_url_scheme("https://example.com"));
+        assert!(is_allowed_url_scheme("HTTP://example.com/a"));
+        assert!(is_allowed_url_scheme("mailto:user@example.com"));
+        assert!(!is_allowed_url_scheme("file:///etc/passwd"));
+        assert!(!is_allowed_url_scheme("javascript:alert(1)"));
+        assert!(!is_allowed_url_scheme(""));
+        assert!(!is_allowed_url_scheme("https://example.com/\nfoo"));
+    }
+
+    #[test]
+    fn split_command_line_handles_quotes_and_args() {
+        assert_eq!(
+            split_command_line(r#""/opt/my term/term" --flag 'a b'"#),
+            vec!["/opt/my term/term", "--flag", "a b"]
+        );
+        assert_eq!(
+            split_command_line("alacritty -e zsh"),
+            vec!["alacritty", "-e", "zsh"]
+        );
+    }
+
+    #[test]
+    fn linux_reveal_target_handles_bare_relative_filename() {
+        assert_eq!(linux_reveal_target(Path::new("foo.txt")), Path::new("."));
+        assert_eq!(
+            linux_reveal_target(Path::new("/tmp/foo.txt")),
+            Path::new("/tmp")
+        );
     }
 }
