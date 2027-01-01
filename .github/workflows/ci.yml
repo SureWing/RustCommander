@@ -53,10 +53,8 @@ jobs:
             echo "ERROR: rc-core must not depend on iced or gpui"
             exit 1
           fi
-      - run: cargo clippy -p rc-vfs -p rc-core -p rc-platform --all-targets -- -D warnings
-      - run: cargo test -p rc-vfs -p rc-core -p rc-platform
-      - run: cargo check -p rc-ui-iced -p rc-app-iced --all-targets
-      - run: cargo test -p rc-ui-iced
+      - run: cargo clippy -p rc-vfs -p rc-core -p rc-platform -p rc-ui-iced -p rc-app-iced --all-targets -- -D warnings
+      - run: cargo test -p rc-vfs -p rc-core -p rc-platform -p rc-ui-iced
 
   build-windows:
     runs-on: windows-latest
@@ -65,8 +63,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p rc-vfs -p rc-core -p rc-platform
-      - run: cargo check -p rc-ui-iced -p rc-app-iced --all-targets
       - run: cargo build --release -p rc-app
+      - run: cargo build --release -p rc-app-iced
       - name: Package portable zip
         shell: pwsh
         run: |
@@ -74,10 +72,18 @@ jobs:
           Copy-Item target/release/rust-commander.exe dist/RustCommander/
           Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE dist/RustCommander/
           Compress-Archive -Force -Path dist/RustCommander -DestinationPath RustCommander-windows-x86_64-portable.zip
+          New-Item -ItemType Directory -Force -Path dist/RustCommander-iced/config | Out-Null
+          Copy-Item target/release/rust-commander-iced.exe dist/RustCommander-iced/
+          Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE dist/RustCommander-iced/
+          Compress-Archive -Force -Path dist/RustCommander-iced -DestinationPath RustCommander-iced-windows-x86_64-portable.zip
       - uses: actions/upload-artifact@v4
         with:
           name: RustCommander-windows-x86_64-portable
           path: RustCommander-windows-x86_64-portable.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RustCommander-iced-windows-x86_64-portable
+          path: RustCommander-iced-windows-x86_64-portable.zip
 
   build-linux:
     runs-on: ubuntu-latest
@@ -93,6 +99,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release -p rc-app
+      - run: cargo build --release -p rc-app-iced
       - name: Package portable tarball
         run: |
           mkdir -p dist/RustCommander/config
@@ -101,10 +108,19 @@ jobs:
           cp crates/rc-app/resources/linux/rust-commander.desktop dist/RustCommander/rust-commander.desktop
           cp README.md LICENSE-MIT LICENSE-APACHE dist/RustCommander/
           tar -czf RustCommander-linux-x86_64-portable.tar.gz -C dist RustCommander
+          mkdir -p dist/RustCommander-iced/config
+          cp target/release/rust-commander-iced dist/RustCommander-iced/
+          cp crates/rc-app/resources/icons/rust-commander-512.png dist/RustCommander-iced/rust-commander.png
+          cp README.md LICENSE-MIT LICENSE-APACHE dist/RustCommander-iced/
+          tar -czf RustCommander-iced-linux-x86_64-portable.tar.gz -C dist RustCommander-iced
       - uses: actions/upload-artifact@v4
         with:
           name: RustCommander-linux-x86_64-portable
           path: RustCommander-linux-x86_64-portable.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RustCommander-iced-linux-x86_64-portable
+          path: RustCommander-iced-linux-x86_64-portable.tar.gz
 
   build-macos:
     runs-on: macos-15-intel
@@ -115,10 +131,14 @@ jobs:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p rc-vfs -p rc-core -p rc-platform
-      - name: Check iced crates (macOS arm64)
+      - name: Build macOS iced arm64
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
-        run: cargo check -p rc-ui-iced -p rc-app-iced --target aarch64-apple-darwin
+        run: cargo build --release -p rc-app-iced --target aarch64-apple-darwin
+      - name: Build macOS iced x86_64
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "10.15"
+        run: cargo build --release -p rc-app-iced --target x86_64-apple-darwin
       - name: Build macOS arm64
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
@@ -154,6 +174,16 @@ jobs:
           codesign --verify --verbose=2 "$APP_DIR"
           cp README.md LICENSE-MIT LICENSE-APACHE dist/RustCommander/
           ditto -c -k --keepParent dist/RustCommander RustCommander-macos-universal-portable.zip
+          ICED_DIR="dist/RustCommander-iced"
+          mkdir -p "$ICED_DIR/config"
+          lipo -create \
+            target/aarch64-apple-darwin/release/rust-commander-iced \
+            target/x86_64-apple-darwin/release/rust-commander-iced \
+            -output "$ICED_DIR/rust-commander-iced"
+          chmod +x "$ICED_DIR/rust-commander-iced"
+          lipo -info "$ICED_DIR/rust-commander-iced"
+          cp README.md LICENSE-MIT LICENSE-APACHE "$ICED_DIR/"
+          ditto -c -k --keepParent "$ICED_DIR" RustCommander-iced-macos-universal-portable.zip
           mkdir -p dmg_stage
           ditto "$APP_DIR" dmg_stage/RustCommander.app
           cp "$APP_DIR/Contents/Resources/AppIcon.icns" dmg_stage/.VolumeIcon.icns
@@ -203,6 +233,10 @@ jobs:
           path: |
             RustCommander-macos-universal-portable.zip
             RustCommander-macos-universal.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RustCommander-iced-macos-universal-portable
+          path: RustCommander-iced-macos-universal-portable.zip
 
   release:
     needs: [test-core, build-windows, build-linux, build-macos]
