@@ -11,4 +11,5 @@ rc-platform.workspace = true
 iced.workspace = true
 raw-window-handle.workspace = true
 tokio.workspace = true
+flume.workspace = true
 tracing.workspace = true

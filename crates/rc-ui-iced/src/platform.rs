@@ -1,10 +1,11 @@
 //! Bridge to native OS facilities that need the window handle.
-//!
-//! The heavy lifting already exists in `rc_platform` (Windows OLE drag-out, Shell context
-//! menu / SendTo, properties dialog, foreground activation). The iced side only has to
-//! obtain the native handle and call into it from a task.
+
+use std::path::PathBuf;
 
 use iced::{window, Task};
+
+use crate::message::Message;
+use crate::state::{BackendEvent, UiAction};
 
 /// Resolve the main window's native handle as an integer (Win32 `HWND`, macOS `NSView*`,
 /// X11 window id). Returns `None` on Wayland / unsupported handle types.
@@ -25,8 +26,82 @@ pub fn native_window_handle() -> Task<Option<isize>> {
     })
 }
 
-// TODO(M5): wrappers built on `native_window_handle()`:
-//   - show_native_context_menu(paths, screen_pos)  -> rc_platform::show_native_context_menu_ex
-//   - start_external_drag(paths)                    -> rc_platform::start_external_file_drag
-//   - show_properties(paths)                        -> rc_platform::show_file_properties
-//   - bring_to_front()                              -> rc_platform::bring_window_to_front
+pub fn bring_to_front() -> Task<Message> {
+    native_window_handle().then(|hwnd| {
+        if let Some(h) = hwnd {
+            rc_platform::bring_window_to_front(h);
+        }
+        window::oldest().then(|id| match id {
+            Some(id) => window::gain_focus(id),
+            None => Task::none(),
+        })
+    })
+}
+
+pub fn show_native_context_menu(
+    paths: Vec<PathBuf>,
+    bg_dir: Option<PathBuf>,
+    extended_verbs: bool,
+) -> Task<Message> {
+    native_window_handle().then(move |hwnd| {
+        let Some(h) = hwnd else {
+            return Task::done(Message::Backend(BackendEvent::OpenFinished(Err(
+                "Native context menu unavailable on this platform".into(),
+            ))));
+        };
+        let p = paths.clone();
+        let bg = bg_dir.clone();
+        Task::perform(
+            async move {
+                let res = tokio::task::spawn_blocking(move || {
+                    rc_platform::show_native_context_menu_ex(
+                        h,
+                        &p,
+                        bg.as_deref(),
+                        0,
+                        0,
+                        extended_verbs,
+                    )
+                    .map_err(|e| e.to_string())
+                })
+                .await;
+                match res {
+                    Ok(r) => r,
+                    Err(e) => Err(e.to_string()),
+                }
+            },
+            |r| Message::Backend(BackendEvent::OpenFinished(r)),
+        )
+    })
+}
+
+pub fn show_native_properties(paths: Vec<PathBuf>) -> Task<Message> {
+    let Some(first) = paths.into_iter().next() else {
+        return Task::none();
+    };
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                rc_platform::show_file_properties(&first)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r)
+        },
+        |r| Message::Backend(BackendEvent::OpenFinished(r)),
+    )
+}
+
+pub fn start_external_drag(paths: Vec<PathBuf>) -> Task<Message> {
+    Task::perform(
+        async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                rc_platform::start_external_file_drag(&paths, true)
+            })
+            .await;
+        },
+        |_| Message::Action(UiAction::Noop),
+    )
+}

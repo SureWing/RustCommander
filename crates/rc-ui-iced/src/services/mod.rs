@@ -1,37 +1,11 @@
-//! Effect executors: the only place (besides `platform.rs`) that performs I/O.
-//! Each effect becomes an iced `Task` whose output is fed back as `Message::Backend`.
+//! Effect executors: the only layer (besides `platform.rs`) that performs I/O.
+//! Stateful effects (cancel tokens, virtual lists, watcher, native HWND bridges) are
+//! dispatched by `app.rs` using the helper modules exported here.
 
-mod fs;
-
-use iced::Task;
-
-use crate::message::Message;
-use crate::state::{BackendEvent, Effect};
-
-pub fn run(effect: Effect) -> Task<Message> {
-    match effect {
-        Effect::LoadDir {
-            pane,
-            generation,
-            path,
-            include_hidden,
-        } => {
-            let req_path = path.clone();
-            Task::perform(fs::load_dir(path, include_hidden), move |result| {
-                Message::Backend(BackendEvent::DirLoaded {
-                    pane,
-                    generation,
-                    path: req_path.clone(),
-                    result,
-                })
-            })
-        }
-        Effect::OpenWithSystem(path) => Task::perform(fs::open_with_system(path), |res| {
-            Message::Backend(BackendEvent::OpenFinished(res))
-        }),
-        Effect::Ui(_) => {
-            debug_assert!(false, "UI effects are handled in app.rs");
-            Task::none()
-        }
-    }
-}
+pub mod archive;
+pub mod folder_size;
+pub mod fs;
+pub mod icons;
+pub mod persist;
+pub mod search;
+pub mod transfer;

@@ -1,16 +1,186 @@
-//! Visual tokens. Keep every color decision here so a "VM / low-power" theme variant
-//! (no shadows, no translucency) is a one-file change.
+//! Visual tokens ported faithfully from legacy GPUI `rc-ui/src/theme.rs`.
 
-use iced::widget::container;
+use iced::widget::{button, container};
 use iced::{Background, Border, Color, Theme};
+use rc_core::{TabColor, ThemeMode};
 
 use crate::app::App;
 
+#[derive(Debug, Clone, Copy)]
+pub struct Palette {
+    pub bg_window: Color,
+    pub bg_panel: Color,
+    pub bg_header: Color,
+    pub bg_header_active: Color,
+    pub bg_row_alt: Color,
+    pub bg_row_hover: Color,
+    pub bg_row_selected: Color,
+    pub bg_row_selected_inactive: Color,
+    pub bg_cursor_ring: Color,
+    pub bg_tab_active: Color,
+    pub bg_tab_active_inactive_pane: Color,
+    pub bg_tab_inactive: Color,
+    pub border_tab_active_inactive_pane: Color,
+    pub text_tab_active: Color,
+    pub text_tab_active_inactive_pane: Color,
+    pub text_tab_inactive: Color,
+    pub bg_button: Color,
+    pub bg_button_hover: Color,
+    pub bg_button_active: Color,
+    pub bg_drop_highlight: Color,
+    pub drop_copy_border: Color,
+    pub drop_copy_bg: Color,
+    pub drop_copy_badge_bg: Color,
+    pub drop_move_border: Color,
+    pub drop_move_bg: Color,
+    pub drop_move_badge_bg: Color,
+    pub badge_text: Color,
+    pub border: Color,
+    pub border_active: Color,
+    pub text_primary: Color,
+    pub text_secondary: Color,
+    pub text_muted: Color,
+    pub text_on_selected: Color,
+    pub text_on_selected_muted: Color,
+    pub accent: Color,
+    pub danger: Color,
+    pub danger_bg: Color,
+    pub warning: Color,
+    pub success: Color,
+    pub folder_icon: Color,
+    pub folder_icon_on_selected: Color,
+    pub file_icon: Color,
+}
+
+const fn rgb(hex: u32) -> Color {
+    Color {
+        r: ((hex >> 16) & 0xff) as f32 / 255.0,
+        g: ((hex >> 8) & 0xff) as f32 / 255.0,
+        b: (hex & 0xff) as f32 / 255.0,
+        a: 1.0,
+    }
+}
+
+impl Palette {
+    pub fn for_mode(mode: ThemeMode) -> Self {
+        match mode {
+            ThemeMode::Dark => Self {
+                bg_window: rgb(0x16181d),
+                bg_panel: rgb(0x1c1f26),
+                bg_header: rgb(0x232730),
+                bg_header_active: rgb(0x2a2f3a),
+                bg_row_alt: rgb(0x1f222a),
+                bg_row_hover: rgb(0x2a2f3a),
+                bg_row_selected: rgb(0x2b5fc7),
+                bg_row_selected_inactive: rgb(0x273852),
+                bg_cursor_ring: rgb(0x4c8dff),
+                bg_tab_active: rgb(0x273a5a),
+                bg_tab_active_inactive_pane: rgb(0x242934),
+                bg_tab_inactive: rgb(0x13161c),
+                border_tab_active_inactive_pane: rgb(0x4c576b),
+                text_tab_active: rgb(0xf8fafc),
+                text_tab_active_inactive_pane: rgb(0xd1d7e2),
+                text_tab_inactive: rgb(0x8c96a8),
+                bg_button: rgb(0x282d38),
+                bg_button_hover: rgb(0x343b49),
+                bg_button_active: rgb(0x3b4861),
+                bg_drop_highlight: rgb(0x1f4f3c),
+                drop_copy_border: rgb(0x3fb950),
+                drop_copy_bg: rgb(0x163826),
+                drop_copy_badge_bg: rgb(0x238636),
+                drop_move_border: rgb(0xf0883e),
+                drop_move_bg: rgb(0x3d2814),
+                drop_move_badge_bg: rgb(0x9a4e00),
+                badge_text: rgb(0xffffff),
+                border: rgb(0x2d323e),
+                border_active: rgb(0x4c8dff),
+                text_primary: rgb(0xe6e9ef),
+                text_secondary: rgb(0xa7b0c0),
+                text_muted: rgb(0x9aa4b5),
+                text_on_selected: rgb(0xffffff),
+                text_on_selected_muted: rgb(0xdbeafe),
+                accent: rgb(0x4c8dff),
+                danger: rgb(0xe86b7c),
+                danger_bg: rgb(0xb83244),
+                warning: rgb(0xe3b341),
+                success: rgb(0x3fb950),
+                folder_icon: rgb(0xe8b34b),
+                folder_icon_on_selected: rgb(0xfde047),
+                file_icon: rgb(0x8b949e),
+            },
+            ThemeMode::Light => Self {
+                bg_window: rgb(0xf1f3f6),
+                bg_panel: rgb(0xffffff),
+                bg_header: rgb(0xe9ecf2),
+                bg_header_active: rgb(0xdde3ee),
+                bg_row_alt: rgb(0xf7f8fa),
+                bg_row_hover: rgb(0xeef2f8),
+                bg_row_selected: rgb(0x2563eb),
+                bg_row_selected_inactive: rgb(0xcfe0fc),
+                bg_cursor_ring: rgb(0x2563eb),
+                bg_tab_active: rgb(0xdbeafe),
+                bg_tab_active_inactive_pane: rgb(0xeef1f6),
+                bg_tab_inactive: rgb(0xe4e8f0),
+                border_tab_active_inactive_pane: rgb(0x94a3b8),
+                text_tab_active: rgb(0x1e3a8a),
+                text_tab_active_inactive_pane: rgb(0x334155),
+                text_tab_inactive: rgb(0x4b5563),
+                bg_button: rgb(0xe4e8f0),
+                bg_button_hover: rgb(0xd4dae6),
+                bg_button_active: rgb(0xc4d3f5),
+                bg_drop_highlight: rgb(0xcdf5dd),
+                drop_copy_border: rgb(0x16a34a),
+                drop_copy_bg: rgb(0xdcfce7),
+                drop_copy_badge_bg: rgb(0x16a34a),
+                drop_move_border: rgb(0xd97706),
+                drop_move_bg: rgb(0xfef3c7),
+                drop_move_badge_bg: rgb(0xa85500),
+                badge_text: rgb(0xffffff),
+                border: rgb(0xd0d7e2),
+                border_active: rgb(0x2563eb),
+                text_primary: rgb(0x1e2430),
+                text_secondary: rgb(0x4b5563),
+                text_muted: rgb(0x596273),
+                text_on_selected: rgb(0xffffff),
+                text_on_selected_muted: rgb(0xdbeafe),
+                accent: rgb(0x2563eb),
+                danger: rgb(0xb82d3d),
+                danger_bg: rgb(0xc93b4b),
+                warning: rgb(0xb47b00),
+                success: rgb(0x1a7f37),
+                folder_icon: rgb(0xd98a1c),
+                folder_icon_on_selected: rgb(0xfde047),
+                file_icon: rgb(0x64748b),
+            },
+        }
+    }
+
+    pub fn from_theme(theme: &Theme) -> Self {
+        if theme.extended_palette().is_dark {
+            Self::for_mode(ThemeMode::Dark)
+        } else {
+            Self::for_mode(ThemeMode::Light)
+        }
+    }
+}
+
+pub fn tab_color(color: TabColor) -> Option<Color> {
+    match color {
+        TabColor::None => None,
+        TabColor::Blue => Some(rgb(0x4c8dff)),
+        TabColor::Green => Some(rgb(0x3fb950)),
+        TabColor::Amber => Some(rgb(0xe3b341)),
+        TabColor::Red => Some(rgb(0xe05d6f)),
+        TabColor::Purple => Some(rgb(0xa371f7)),
+        TabColor::Teal => Some(rgb(0x39c5cf)),
+    }
+}
+
 pub fn app_style(_app: &App, theme: &Theme) -> iced::theme::Style {
-    let p = theme.extended_palette();
+    let pal = Palette::from_theme(theme);
     iced::theme::Style {
-        background_color: p.background.base.color,
-        text_color: p.background.base.text,
+        background_color: pal.bg_window,
+        text_color: pal.text_primary,
     }
 }
 
@@ -22,46 +192,101 @@ pub enum RowKind {
     CursorSelected,
 }
 
-/// File list row. `pane_active == false` dims the cursor so focus is obvious (TC style).
-pub fn row(theme: &Theme, kind: RowKind, pane_active: bool) -> container::Style {
-    let p = theme.extended_palette();
-    let (bg, text) = match kind {
-        RowKind::Normal => (None, p.background.base.text),
-        RowKind::Selected => (None, p.danger.base.color),
-        RowKind::Cursor if pane_active => (Some(p.primary.weak.color), p.primary.weak.text),
-        RowKind::Cursor => (None, p.background.base.text),
-        RowKind::CursorSelected if pane_active => {
-            (Some(p.primary.weak.color), p.danger.strong.color)
-        }
-        RowKind::CursorSelected => (None, p.danger.base.color),
+/// File list row styling with zebra stripes, cut dimming, cursor ring, and active/inactive contrast.
+pub fn row(
+    theme: &Theme,
+    kind: RowKind,
+    pane_active: bool,
+    alt: bool,
+    drop_target_mode: Option<bool>, // Some(true) = copy, Some(false) = move
+) -> container::Style {
+    let pal = Palette::from_theme(theme);
+    if let Some(is_copy) = drop_target_mode {
+        let (border_c, bg_c) = if is_copy {
+            (pal.drop_copy_border, pal.drop_copy_bg)
+        } else {
+            (pal.drop_move_border, pal.drop_move_bg)
+        };
+        return container::Style {
+            background: Some(Background::Color(bg_c)),
+            text_color: Some(pal.text_primary),
+            border: Border {
+                color: border_c,
+                width: 1.5,
+                radius: 2.0.into(),
+            },
+            ..container::Style::default()
+        };
+    }
+
+    let (bg, text, border_c) = match kind {
+        RowKind::Normal => (
+            if alt {
+                Some(pal.bg_row_alt)
+            } else {
+                Some(pal.bg_panel)
+            },
+            pal.text_primary,
+            None,
+        ),
+        RowKind::Selected | RowKind::CursorSelected if pane_active => (
+            Some(pal.bg_row_selected),
+            pal.text_on_selected,
+            (kind == RowKind::CursorSelected).then_some(pal.bg_cursor_ring),
+        ),
+        RowKind::Selected | RowKind::CursorSelected => (
+            Some(pal.bg_row_selected_inactive),
+            pal.text_primary,
+            (kind == RowKind::CursorSelected).then_some(pal.border_tab_active_inactive_pane),
+        ),
+        RowKind::Cursor if pane_active => (
+            Some(pal.bg_row_hover),
+            pal.text_primary,
+            Some(pal.bg_cursor_ring),
+        ),
+        RowKind::Cursor => (
+            if alt {
+                Some(pal.bg_row_alt)
+            } else {
+                Some(pal.bg_panel)
+            },
+            pal.text_primary,
+            Some(pal.border_tab_active_inactive_pane),
+        ),
     };
-    let border = if matches!(kind, RowKind::Cursor | RowKind::CursorSelected) && !pane_active {
-        Border {
-            color: p.background.strong.color,
-            width: 1.0,
-            radius: 2.0.into(),
-        }
-    } else {
-        Border::default()
-    };
+
     container::Style {
         background: bg.map(Background::Color),
         text_color: Some(text),
-        border,
+        border: border_c
+            .map(|c| Border {
+                color: c,
+                width: 1.0,
+                radius: 2.0.into(),
+            })
+            .unwrap_or_default(),
         ..container::Style::default()
     }
 }
 
-pub fn pane_frame(theme: &Theme, active: bool) -> container::Style {
-    let p = theme.extended_palette();
+pub fn pane_frame(theme: &Theme, active: bool, drop_mode: Option<bool>) -> container::Style {
+    let pal = Palette::from_theme(theme);
+    let (border_c, width, bg) = if let Some(is_copy) = drop_mode {
+        if is_copy {
+            (pal.drop_copy_border, 2.0, pal.drop_copy_bg)
+        } else {
+            (pal.drop_move_border, 2.0, pal.drop_move_bg)
+        }
+    } else if active {
+        (pal.border_active, 1.5, pal.bg_panel)
+    } else {
+        (pal.border, 1.0, pal.bg_panel)
+    };
     container::Style {
+        background: Some(Background::Color(bg)),
         border: Border {
-            color: if active {
-                p.primary.base.color
-            } else {
-                p.background.strong.color
-            },
-            width: 1.0,
+            color: border_c,
+            width,
             radius: 0.0.into(),
         },
         ..container::Style::default()
@@ -69,30 +294,165 @@ pub fn pane_frame(theme: &Theme, active: bool) -> container::Style {
 }
 
 pub fn bar(theme: &Theme) -> container::Style {
-    let p = theme.extended_palette();
+    let pal = Palette::from_theme(theme);
     container::Style {
-        background: Some(Background::Color(p.background.weak.color)),
-        text_color: Some(p.background.weak.text),
+        background: Some(Background::Color(pal.bg_header)),
+        text_color: Some(pal.text_primary),
+        border: Border {
+            color: pal.border,
+            width: 0.0,
+            radius: 0.0.into(),
+        },
         ..container::Style::default()
     }
 }
 
-pub fn tab(theme: &Theme, active: bool) -> container::Style {
-    let p = theme.extended_palette();
-    let (bg, text) = if active {
-        (p.background.base.color, p.background.base.text)
+pub fn sidebar(theme: &Theme) -> container::Style {
+    let pal = Palette::from_theme(theme);
+    container::Style {
+        background: Some(Background::Color(pal.bg_window)),
+        text_color: Some(pal.text_primary),
+        border: Border {
+            color: pal.border,
+            width: 1.0,
+            radius: 0.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+pub fn tab(
+    theme: &Theme,
+    is_active: bool,
+    pane_active: bool,
+    drop_highlight: bool,
+) -> container::Style {
+    let pal = Palette::from_theme(theme);
+    let (bg, text, border_c) = if drop_highlight {
+        (pal.drop_copy_bg, pal.text_primary, pal.drop_copy_border)
+    } else if is_active && pane_active {
+        (pal.bg_tab_active, pal.text_tab_active, pal.border_active)
+    } else if is_active {
+        (
+            pal.bg_tab_active_inactive_pane,
+            pal.text_tab_active_inactive_pane,
+            pal.border_tab_active_inactive_pane,
+        )
     } else {
-        (p.background.weak.color, p.background.weak.text)
+        (pal.bg_tab_inactive, pal.text_tab_inactive, pal.border)
     };
     container::Style {
         background: Some(Background::Color(bg)),
         text_color: Some(text),
         border: Border {
-            color: p.background.strong.color,
+            color: border_c,
             width: 1.0,
             radius: 3.0.into(),
         },
         ..container::Style::default()
+    }
+}
+
+pub fn header_bar(theme: &Theme, active: bool) -> container::Style {
+    let pal = Palette::from_theme(theme);
+    container::Style {
+        background: Some(Background::Color(if active {
+            pal.bg_header_active
+        } else {
+            pal.bg_header
+        })),
+        text_color: Some(pal.text_secondary),
+        border: Border {
+            color: pal.border,
+            width: 1.0,
+            radius: 0.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+pub fn panel_box(theme: &Theme) -> container::Style {
+    header_bar(theme, false)
+}
+
+pub fn flat_button(theme: &Theme, status: button::Status) -> button::Style {
+    let pal = Palette::from_theme(theme);
+    let bg = match status {
+        button::Status::Hovered => pal.bg_button_hover,
+        button::Status::Pressed => pal.bg_button_active,
+        button::Status::Disabled => pal.bg_header,
+        button::Status::Active => pal.bg_button,
+    };
+    let text = match status {
+        button::Status::Disabled => pal.text_muted,
+        _ => pal.text_primary,
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: text,
+        border: Border {
+            color: pal.border,
+            width: 1.0,
+            radius: 3.0.into(),
+        },
+        ..button::Style::default()
+    }
+}
+
+pub fn primary_button(theme: &Theme, status: button::Status) -> button::Style {
+    let pal = Palette::from_theme(theme);
+    let bg = match status {
+        button::Status::Hovered => pal.border_active,
+        button::Status::Pressed => pal.bg_row_selected,
+        _ => pal.accent,
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: pal.badge_text,
+        border: Border {
+            color: pal.accent,
+            width: 1.0,
+            radius: 4.0.into(),
+        },
+        ..button::Style::default()
+    }
+}
+
+pub fn danger_button(theme: &Theme, status: button::Status) -> button::Style {
+    let pal = Palette::from_theme(theme);
+    let bg = match status {
+        button::Status::Hovered => pal.danger,
+        _ => pal.danger_bg,
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: pal.badge_text,
+        border: Border {
+            color: pal.danger_bg,
+            width: 1.0,
+            radius: 4.0.into(),
+        },
+        ..button::Style::default()
+    }
+}
+
+pub fn menu_item_button(theme: &Theme, status: button::Status) -> button::Style {
+    let pal = Palette::from_theme(theme);
+    let (bg, text) = match status {
+        button::Status::Hovered | button::Status::Pressed => {
+            (Some(pal.bg_row_selected), pal.text_on_selected)
+        }
+        button::Status::Disabled => (None, pal.text_muted),
+        button::Status::Active => (None, pal.text_primary),
+    };
+    button::Style {
+        background: bg.map(Background::Color),
+        text_color: text,
+        border: Border {
+            radius: 3.0.into(),
+            ..Border::default()
+        },
+        ..button::Style::default()
     }
 }
 
@@ -107,14 +467,70 @@ pub fn modal_backdrop(_theme: &Theme) -> container::Style {
 }
 
 pub fn modal_card(theme: &Theme) -> container::Style {
-    let p = theme.extended_palette();
+    let pal = Palette::from_theme(theme);
     container::Style {
-        background: Some(Background::Color(p.background.base.color)),
-        text_color: Some(p.background.base.text),
+        background: Some(Background::Color(pal.bg_panel)),
+        text_color: Some(pal.text_primary),
         border: Border {
-            color: p.background.strong.color,
+            color: pal.border,
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+pub fn menu_card(theme: &Theme) -> container::Style {
+    let pal = Palette::from_theme(theme);
+    container::Style {
+        background: Some(Background::Color(pal.bg_panel)),
+        text_color: Some(pal.text_primary),
+        border: Border {
+            color: pal.border_active,
             width: 1.0,
             radius: 6.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+pub fn toast_card(theme: &Theme, is_error: bool) -> container::Style {
+    let pal = Palette::from_theme(theme);
+    let (bg, border_c) = if is_error {
+        (pal.danger_bg, pal.danger)
+    } else {
+        (pal.bg_header_active, pal.border_active)
+    };
+    container::Style {
+        background: Some(Background::Color(bg)),
+        text_color: Some(if is_error {
+            pal.badge_text
+        } else {
+            pal.text_primary
+        }),
+        border: Border {
+            color: border_c,
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+pub fn drag_badge(theme: &Theme, is_move: bool) -> container::Style {
+    let pal = Palette::from_theme(theme);
+    let bg = if is_move {
+        pal.drop_move_badge_bg
+    } else {
+        pal.drop_copy_badge_bg
+    };
+    container::Style {
+        background: Some(Background::Color(bg)),
+        text_color: Some(pal.badge_text),
+        border: Border {
+            color: pal.badge_text,
+            width: 1.0,
+            radius: 10.0.into(),
         },
         ..container::Style::default()
     }

@@ -1,40 +1,40 @@
-use iced::widget::{column, container, mouse_area, text};
+//! One file panel: tab strip, breadcrumb address bar, and virtualized file list.
+
+use iced::widget::{column, container, mouse_area};
 use iced::{Element, Length};
 use rc_core::PaneId;
 
 use crate::app::App;
 use crate::message::Message;
-use crate::state::UiAction;
+use crate::state::{DropTarget, GestureState, UiAction};
 use crate::theme;
 
-use super::{file_list, tab_bar};
+use super::{address_bar, file_list, tab_bar};
 
-/// One file panel: tab strip, path bar, file list.
 pub fn view(app: &App, pane: PaneId) -> Element<'_, Message> {
-    let state = app.state.pane(pane);
     let active = app.state.model.active == pane;
-
-    let path_bar = container(text(state.current_path().display_path()).size(13))
-        .padding([3, 6])
-        .width(Length::Fill)
-        .style(theme::bar);
-    // TODO(M2): clickable breadcrumb segments (rc_core::collapse_breadcrumb_segments),
-    //           drop targets, address-bar edit mode.
+    let drop_mode = match &app.state.gesture {
+        GestureState::Dragging {
+            hover: Some(DropTarget::PaneBlank { pane: hp, .. }),
+            intent,
+            ..
+        } if *hp == pane => Some(!matches!(intent, rc_core::DropIntent::Move(_))),
+        _ => None,
+    };
 
     let content = column![
         tab_bar::view(app, pane),
-        path_bar,
-        file_list::view(app, pane)
+        address_bar::view(app, pane),
+        file_list::view(app, pane),
     ]
     .width(Length::Fill)
     .height(Length::Fill);
 
-    // Any click inside the pane focuses it; rows capture their own clicks first.
     mouse_area(
         container(content)
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(move |t| theme::pane_frame(t, active)),
+            .style(move |t| theme::pane_frame(t, active, drop_mode)),
     )
     .on_press(Message::Action(UiAction::ActivatePane(pane)))
     .into()

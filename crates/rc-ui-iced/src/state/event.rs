@@ -1,7 +1,26 @@
 //! Results of asynchronous work flowing back into the reducer.
 
-use rc_core::PaneId;
+use std::path::PathBuf;
+
+use flume::Sender;
+use rc_core::{
+    ArchiveProgress, ConflictDecision, ConflictInfo, FolderSizeStats, PaneId, QuickJumpEngine,
+    QuickJumpHit, SearchEvent, TransferProgress,
+};
+use rc_platform::{ClipboardFiles, DriveInfo, InstanceMessage, NativeIconData, SendToTarget};
 use rc_vfs::{FileEntry, VfsPath};
+
+use super::gesture::Point2;
+
+#[derive(Debug, Clone)]
+pub enum TransferEventMsg {
+    Progress(TransferProgress),
+    Conflict {
+        info: ConflictInfo,
+        respond: Sender<ConflictDecision>,
+    },
+    Finished(TransferProgress),
+}
 
 #[derive(Debug, Clone)]
 pub enum BackendEvent {
@@ -11,7 +30,99 @@ pub enum BackendEvent {
         path: VfsPath,
         result: Result<Vec<FileEntry>, String>,
     },
+    DrivesLoaded(Vec<DriveInfo>),
+    FsChanged(PathBuf),
     OpenFinished(Result<(), String>),
-    // Planned: Transfer(TransferEvent), FsChanged(PathBuf), IncomingInstance(InstanceMessage),
-    //          SearchProgress, QuickJumpResults, FolderSize, NativeIconReady ...
+    RenameFinished {
+        pane: PaneId,
+        old_path: PathBuf,
+        new_path: PathBuf,
+        result: Result<(), String>,
+    },
+    CreateItemFinished {
+        pane: PaneId,
+        created_path: PathBuf,
+        is_dir: bool,
+        result: Result<(), String>,
+    },
+    DeleteFinished {
+        pane: PaneId,
+        paths: Vec<PathBuf>,
+        message: Option<String>,
+        is_error: bool,
+    },
+    ClipboardWritten {
+        count: usize,
+        result: Result<(), String>,
+    },
+    ClipboardPasted {
+        dst_dir: PathBuf,
+        result: Result<ClipboardFiles, String>,
+    },
+    PruneCutPaths(Vec<PathBuf>),
+    Transfer {
+        job_id: u64,
+        event: TransferEventMsg,
+    },
+    ArchiveProgress {
+        generation: u64,
+        progress: ArchiveProgress,
+    },
+    ArchiveFinished {
+        generation: u64,
+        target_dir: PathBuf,
+        output_path: Option<PathBuf>,
+        message: String,
+        is_error: bool,
+        cancelled: bool,
+    },
+    Search {
+        generation: u64,
+        event: SearchEvent,
+    },
+    SearchEngineInfo {
+        generation: u64,
+        engine: QuickJumpEngine,
+    },
+    QuickJumpResults {
+        generation: u64,
+        hits: Vec<QuickJumpHit>,
+        engine: QuickJumpEngine,
+        done: bool,
+    },
+    FolderSizeProgress {
+        generation: u64,
+        stats: FolderSizeStats,
+        done: bool,
+        cancelled: bool,
+    },
+    PropsFolderSizeReady {
+        generation: u64,
+        path: PathBuf,
+        size: u64,
+    },
+    NativeIconReady {
+        key: String,
+        data: Option<NativeIconData>,
+    },
+    SendToTargetsLoaded {
+        pane: PaneId,
+        paths: Vec<PathBuf>,
+        targets: Vec<SendToTarget>,
+        position: Point2,
+    },
+    SendToDone {
+        message: String,
+        is_error: bool,
+    },
+    DefaultFmStatus {
+        active: bool,
+        message: Option<String>,
+        is_error: bool,
+    },
+    IncomingInstance(InstanceMessage),
+    ToastClear {
+        token: u64,
+    },
+    PersistFinished(Result<(), String>),
 }

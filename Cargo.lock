@@ -6000,6 +6000,7 @@ dependencies = [
 name = "rc-ui-iced"
 version = "0.2.10"
 dependencies = [
+ "flume",
  "iced",
  "raw-window-handle",
  "rc-core",

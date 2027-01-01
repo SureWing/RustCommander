@@ -1,7 +1,7 @@
 //! Top-level iced message. Thin envelope around the UI-agnostic types in `state/`
-//! plus view-only events that never reach the reducer.
+//! plus view-only events handled directly in `app.rs`.
 
-use iced::{keyboard, system};
+use iced::{keyboard, mouse, system, window};
 use rc_core::PaneId;
 
 use crate::state::{BackendEvent, UiAction};
@@ -12,7 +12,7 @@ pub enum Message {
     Action(UiAction),
     /// Async result -> `state::reducer::apply`.
     Backend(BackendEvent),
-    /// View-local bookkeeping (scroll offsets, raw input, renderer info) handled in `app.rs`.
+    /// View-local bookkeeping (scroll offsets, raw input, window events, renderer info).
     View(ViewEvent),
 }
 
@@ -24,7 +24,11 @@ pub enum ViewEvent {
         viewport_height: f32,
     },
     Keyboard(keyboard::Event),
+    Mouse(mouse::Event),
+    Window(window::Event),
     SystemInfo(Box<system::Information>),
+    DriveTick,
+    PollChannels,
 }
 
 impl From<UiAction> for Message {
