@@ -251,6 +251,14 @@ fn main() {
                 _guard: instance_guard,
             });
             rc_ui::init_ui(cx);
+            // Exit the process when the last window closes so clicking the Dock icon
+            // on macOS never gets stuck on a windowless running app.
+            cx.on_window_closed(|cx, _window_id| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
 
             let paths_c = paths.clone();
             let config_c = config.clone();

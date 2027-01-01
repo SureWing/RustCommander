@@ -852,10 +852,7 @@ impl App {
                 end,
             } => operation::select_range(view::modals::modal_text_input_id(), start, end),
             UiEffect::SelectRange { .. } => Task::none(),
-            UiEffect::Quit => window::oldest().then(|id| match id {
-                Some(id) => window::close(id),
-                None => iced::exit(),
-            }),
+            UiEffect::Quit => iced::exit(),
         }
     }
 
