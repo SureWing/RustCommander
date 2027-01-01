@@ -43,8 +43,20 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
+      - name: Architecture guards
+        run: |
+          if grep -rnE '^\s*(pub\s+)?use\s+iced\b|\biced::' crates/rc-ui-iced/src/state; then
+            echo "ERROR: crates/rc-ui-iced/src/state must not import or reference iced"
+            exit 1
+          fi
+          if cargo tree -p rc-core -e normal | grep -qE '(^|[[:space:]])(iced|gpui)([[:space:]_]|$)'; then
+            echo "ERROR: rc-core must not depend on iced or gpui"
+            exit 1
+          fi
       - run: cargo clippy -p rc-vfs -p rc-core -p rc-platform --all-targets -- -D warnings
       - run: cargo test -p rc-vfs -p rc-core -p rc-platform
+      - run: cargo check -p rc-ui-iced -p rc-app-iced --all-targets
+      - run: cargo test -p rc-ui-iced
 
   build-windows:
     runs-on: windows-latest
@@ -53,6 +65,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p rc-vfs -p rc-core -p rc-platform
+      - run: cargo check -p rc-ui-iced -p rc-app-iced --all-targets
       - run: cargo build --release -p rc-app
       - name: Package portable zip
         shell: pwsh
@@ -102,6 +115,10 @@ jobs:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p rc-vfs -p rc-core -p rc-platform
+      - name: Check iced crates (macOS arm64)
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: cargo check -p rc-ui-iced -p rc-app-iced --target aarch64-apple-darwin
       - name: Build macOS arm64
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
