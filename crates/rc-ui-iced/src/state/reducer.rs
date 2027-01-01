@@ -1,7 +1,8 @@
 //! Pure state transitions. No I/O, no UI toolkit imports.
 //! Every function returns the `Vec<Effect>` that `app.rs` / `services/` executes.
 
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use rc_core::{
     detect_archive_format, hits_to_virtual_entries, rename_stem_range, resolve_drop_intent, t,
@@ -11,7 +12,7 @@ use rc_core::{
     TransferStatus,
 };
 use rc_platform::{ClipboardOp, DriveKind};
-use rc_vfs::{EntryKind, FileEntry, FileFlags, VfsPath};
+use rc_vfs::{paths_equal, same_parent, EntryKind, FileEntry, FileFlags, VfsPath};
 
 use super::event::TransferEventMsg;
 use super::gesture::{
@@ -2096,7 +2097,7 @@ pub fn apply(state: &mut AppState, event: BackendEvent) -> Vec<Effect> {
                     .pane(pane)
                     .current_path()
                     .as_local()
-                    .is_some_and(|p| p == changed_dir.as_path())
+                    .is_some_and(|p| paths_equal(p, changed_dir.as_path()))
                 {
                     effects.push(reload(state, pane));
                 }
@@ -2117,14 +2118,14 @@ pub fn apply(state: &mut AppState, event: BackendEvent) -> Vec<Effect> {
             result,
         } => match result {
             Ok(()) => {
-                if state.cut_paths.remove(&old_path) {
+                if remove_path_from_set(&mut state.cut_paths, &old_path) {
                     state.cut_paths.insert(new_path.clone());
                 }
                 state.virtual_lists.rename_in_memory(&old_path, &new_path);
                 for p_id in [PaneId::Left, PaneId::Right] {
                     let p = state.pane_mut(p_id);
-                    p.selected_paths.remove(&old_path);
-                    if let Some(sz) = p.folder_sizes.remove(&old_path) {
+                    remove_path_from_set(&mut p.selected_paths, &old_path);
+                    if let Some(sz) = remove_path_from_map(&mut p.folder_sizes, &old_path) {
                         p.folder_sizes.insert(new_path.clone(), sz);
                     }
                 }
@@ -2133,7 +2134,7 @@ pub fn apply(state: &mut AppState, event: BackendEvent) -> Vec<Effect> {
                         .pane(pane)
                         .current_path()
                         .as_local()
-                        .is_some_and(|d| d == parent)
+                        .is_some_and(|d| paths_equal(d, parent))
                     {
                         if let Some(name) = new_path
                             .file_name()
@@ -2148,7 +2149,7 @@ pub fn apply(state: &mut AppState, event: BackendEvent) -> Vec<Effect> {
                     let cur = state.pane(p_id).current_path();
                     let affected = matches!(cur, VfsPath::VirtualList { .. })
                         || cur.as_local().is_some_and(|d| {
-                            old_path.parent() == Some(d) || new_path.parent() == Some(d)
+                            is_child_of(&old_path, d) || is_child_of(&new_path, d)
                         });
                     if affected {
                         effects.push(reload(state, p_id));
@@ -2170,7 +2171,7 @@ pub fn apply(state: &mut AppState, event: BackendEvent) -> Vec<Effect> {
                         .pane(pane)
                         .current_path()
                         .as_local()
-                        .is_some_and(|d| d == parent)
+                        .is_some_and(|d| paths_equal(d, parent))
                     {
                         if let Some(name) = created_path
                             .file_name()
@@ -2186,7 +2187,7 @@ pub fn apply(state: &mut AppState, event: BackendEvent) -> Vec<Effect> {
                         .pane(p_id)
                         .current_path()
                         .as_local()
-                        .is_some_and(|d| created_path.parent() == Some(d))
+                        .is_some_and(|d| is_child_of(&created_path, d))
                     {
                         effects.push(reload(state, p_id));
                     }
@@ -2204,11 +2205,11 @@ pub fn apply(state: &mut AppState, event: BackendEvent) -> Vec<Effect> {
             if !succeeded.is_empty() {
                 state.virtual_lists.remove_in_memory(&succeeded);
                 for p in &succeeded {
-                    state.cut_paths.remove(p);
+                    remove_path_from_set(&mut state.cut_paths, p);
                     for p_id in [PaneId::Left, PaneId::Right] {
                         let ps = state.pane_mut(p_id);
-                        ps.selected_paths.remove(p);
-                        ps.folder_sizes.remove(p);
+                        remove_path_from_set(&mut ps.selected_paths, p);
+                        remove_path_from_map(&mut ps.folder_sizes, p);
                     }
                 }
             }
@@ -2218,7 +2219,7 @@ pub fn apply(state: &mut AppState, event: BackendEvent) -> Vec<Effect> {
                 let affected = matches!(cur, VfsPath::VirtualList { .. })
                     || cur
                         .as_local()
-                        .is_some_and(|d| succeeded.iter().any(|p| p.parent() == Some(d)));
+                        .is_some_and(|d| succeeded.iter().any(|p| is_child_of(p, d)));
                 if affected {
                     effects.push(reload(state, p_id));
                 }
@@ -2256,7 +2257,7 @@ pub fn apply(state: &mut AppState, event: BackendEvent) -> Vec<Effect> {
         },
         BackendEvent::PruneCutPaths(stale) => {
             for p in stale {
-                state.cut_paths.remove(&p);
+                remove_path_from_set(&mut state.cut_paths, &p);
             }
             vec![]
         }
@@ -2291,7 +2292,7 @@ pub fn apply(state: &mut AppState, event: BackendEvent) -> Vec<Effect> {
                         .pane(pane)
                         .current_path()
                         .as_local()
-                        .is_some_and(|p| p == target_dir.as_path())
+                        .is_some_and(|p| paths_equal(p, target_dir.as_path()))
                     {
                         if is_current {
                             if let Some(out) = &output_path {
@@ -2545,7 +2546,12 @@ pub fn apply(state: &mut AppState, event: BackendEvent) -> Vec<Effect> {
             }
             vec![]
         }
-        BackendEvent::PersistFinished(result) => {
+        BackendEvent::PersistFinished { generation, result } => {
+            // A newer snapshot was issued in the meantime: this result describes
+            // outdated state, so neither the error nor the quit may act on it.
+            if generation != state.persist_generation {
+                return vec![];
+            }
             if let Err(err) = result {
                 state.status = Some(err.clone());
                 if !state.closing {
@@ -2563,11 +2569,11 @@ pub fn apply(state: &mut AppState, event: BackendEvent) -> Vec<Effect> {
             }
             state.virtual_lists.remove_in_memory(&paths);
             for p in &paths {
-                state.cut_paths.remove(p);
+                remove_path_from_set(&mut state.cut_paths, p);
                 for p_id in [PaneId::Left, PaneId::Right] {
                     let ps = state.pane_mut(p_id);
-                    ps.selected_paths.remove(p);
-                    ps.folder_sizes.remove(p);
+                    remove_path_from_set(&mut ps.selected_paths, p);
+                    remove_path_from_map(&mut ps.folder_sizes, p);
                 }
             }
             let mut effects = vec![];
@@ -2576,7 +2582,7 @@ pub fn apply(state: &mut AppState, event: BackendEvent) -> Vec<Effect> {
                 let affected = matches!(cur, VfsPath::VirtualList { .. })
                     || cur
                         .as_local()
-                        .is_some_and(|d| paths.iter().any(|p| p.parent() == Some(d)));
+                        .is_some_and(|d| paths.iter().any(|p| is_child_of(p, d)));
                 if affected {
                     effects.push(reload(state, p_id));
                 }
@@ -2588,7 +2594,40 @@ pub fn apply(state: &mut AppState, event: BackendEvent) -> Vec<Effect> {
 
 // ---- Internal helpers ----------------------------------------------------------------
 
-use std::path::Path;
+/// Remove `path` from a set of paths, ignoring platform path differences
+/// (on Windows: case and the `\\?\` extended-length prefix).
+fn remove_path_from_set(set: &mut HashSet<PathBuf>, path: &Path) -> bool {
+    if set.remove(path) {
+        return true;
+    }
+    let mut removed = false;
+    let candidates: Vec<PathBuf> = set.iter().filter(|p| paths_equal(p, path)).cloned().collect();
+    for c in candidates {
+        set.remove(&c);
+        removed = true;
+    }
+    removed
+}
+
+/// Remove `path` from a map keyed by path, ignoring platform path differences.
+fn remove_path_from_map(map: &mut HashMap<PathBuf, u64>, path: &Path) -> Option<u64> {
+    if let Some(v) = map.remove(path) {
+        return Some(v);
+    }
+    let candidates: Vec<PathBuf> = map.keys().filter(|p| paths_equal(p, path)).cloned().collect();
+    let mut removed = None;
+    for c in candidates {
+        if let Some(v) = map.remove(&c) {
+            removed = Some(v);
+        }
+    }
+    removed
+}
+
+/// True when `child` lives directly inside `dir`.
+fn is_child_of(child: &Path, dir: &Path) -> bool {
+    same_parent(child, dir)
+}
 
 fn pane_idx(pane: PaneId) -> usize {
     match pane {
@@ -2664,11 +2703,16 @@ fn open_index(state: &mut AppState, pane: PaneId, index: usize) -> Vec<Effect> {
     navigate_pane(state, pane, VfsPath::Local(path))
 }
 
-fn push_persist(state: &AppState, effects: &mut Vec<Effect>) {
+fn push_persist(state: &mut AppState, effects: &mut Vec<Effect>) {
     if !state.persist_enabled {
         return;
     }
+    // Every snapshot carries the generation it was created with. A result that
+    // arrives for an older generation is stale and must not be acted upon.
+    state.persist_generation = state.persist_generation.wrapping_add(1);
+    let generation = state.persist_generation;
     effects.push(Effect::PersistState {
+        generation,
         paths: state.paths.clone(),
         config: Box::new(state.config.clone()),
         hotlist: Box::new(state.hotlist.clone()),
@@ -2677,16 +2721,17 @@ fn push_persist(state: &AppState, effects: &mut Vec<Effect>) {
     });
 }
 
-fn persist_only(state: &AppState) -> Vec<Effect> {
+fn persist_only(state: &mut AppState) -> Vec<Effect> {
     let mut effects = vec![];
     push_persist(state, &mut effects);
     effects
 }
 
-fn push_watch_and_persist(state: &AppState, effects: &mut Vec<Effect>) {
+fn push_watch_and_persist(state: &mut AppState, effects: &mut Vec<Effect>) {
     // Always emit WatchDirs (even when empty) so the watcher clears stale directories
     // after both panes leave local filesystems (e.g. Drives / VirtualList).
-    effects.push(Effect::WatchDirs(state.watched_dirs()));
+    let watched = state.watched_dirs();
+    effects.push(Effect::WatchDirs(watched));
     push_persist(state, effects);
 }
 
@@ -2886,6 +2931,20 @@ fn apply_transfer_event(state: &mut AppState, job_id: u64, event: TransferEventM
                     .pending_conflicts
                     .push_back(PendingConflict { info, respond });
                 vec![]
+            } else if state.modal.is_open() {
+                // Another modal (e.g. Settings) is open. Overwriting it would
+                // throw away its draft (and the config snapshot it needs to
+                // revert live previews). Queue the conflict instead: it is
+                // shown as soon as the current modal is closed.
+                state
+                    .transfer
+                    .pending_conflicts
+                    .push_back(PendingConflict { info, respond });
+                show_toast(
+                    state,
+                    "A file conflict is waiting - close the current dialog first".into(),
+                    false,
+                )
             } else {
                 open_modal(
                     state,

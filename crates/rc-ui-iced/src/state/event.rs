@@ -136,7 +136,11 @@ pub enum BackendEvent {
     ToastClear {
         token: u64,
     },
-    PersistFinished(Result<(), String>),
+    PersistFinished {
+        /// Generation of the request this result belongs to.
+        generation: u64,
+        result: Result<(), String>,
+    },
     ExternalDragFinished {
         result: rc_platform::ExternalDragResult,
         paths: Vec<PathBuf>,

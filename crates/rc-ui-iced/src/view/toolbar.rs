@@ -1,11 +1,12 @@
 //! Top toolbar with core navigation, file operation, and tool triggers.
 
-use iced::widget::{button, container, row, rule, scrollable, space, text};
+use iced::widget::{button, container, row, rule, scrollable, text};
 use iced::{Alignment, Element, Length};
 use rc_core::{t, TextKey};
 
 use crate::app::App;
 use crate::message::Message;
+use crate::state::layout::TOOLBAR_HEIGHT;
 use crate::state::UiAction;
 use crate::theme;
 
@@ -130,27 +131,37 @@ pub fn view(app: &App) -> Element<'_, Message> {
     .spacing(3)
     .align_y(Alignment::Center);
 
+    // A vertical rule has `Length::Fill` height; inside the toolbar row that would
+    // stretch the whole bar (and, through the horizontal scrollable, half the window).
+    // Wrap it in a fixed-height box so the separator stays a short hairline.
+    let divider = || container(rule::vertical(1)).width(1).height(16);
+
     let bar_content = row![
         nav_group,
-        rule::vertical(1),
+        divider(),
         file_group,
-        rule::vertical(1),
+        divider(),
         tools_group,
-        space::horizontal(),
-        right_group,
     ]
     .spacing(6)
     .align_y(Alignment::Center);
 
+    // Only the left group scrolls; `right_group` stays pinned to the right edge.
+    let scroller = scrollable(bar_content)
+        .direction(scrollable::Direction::Horizontal(
+            scrollable::Scrollbar::new().width(2).scroller_width(2),
+        ))
+        .width(Length::Fill)
+        .height(Length::Fill);
+
     container(
-        scrollable(bar_content)
-            .direction(scrollable::Direction::Horizontal(
-                scrollable::Scrollbar::new().width(2).scroller_width(2),
-            ))
-            .width(Length::Fill),
+        row![scroller, right_group]
+            .spacing(6)
+            .align_y(Alignment::Center),
     )
     .padding([4, 6])
     .width(Length::Fill)
+    .height(Length::Fixed(TOOLBAR_HEIGHT))
     .style(theme::bar)
     .into()
 }

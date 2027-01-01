@@ -2,6 +2,8 @@ use std::path::Path;
 
 use crate::PlatformError;
 
+/// Fallback bundle identifier, used when the running binary is not inside an
+/// app bundle (e.g. during development).
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const MACOS_BUNDLE_ID: &str = "com.rustcommander.app";
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -278,6 +280,48 @@ mod macos_impl {
     use super::MACOS_BUNDLE_ID;
     use crate::PlatformError;
 
+    /// Resolve the bundle identifier of the *running* application.
+    ///
+    /// The GPUI and the iced binaries ship different bundle identifiers
+    /// (`com.rustcommander.app` vs `com.rustcommander.iced`), so the constant
+    /// cannot be used blindly: reading it from the own `Info.plist` keeps
+    /// `is_default`/`set_default` consistent with the binary that is running.
+    fn bundle_id() -> String {
+        if let Ok(exe) = std::env::current_exe() {
+            // <app>/Contents/MacOS/<binary> -> <app>/Contents/Info.plist
+            if let Some(plist) = exe
+                .parent()
+                .and_then(|macos| macos.parent())
+                .map(|contents| contents.join("Info.plist"))
+            {
+                if let Ok(text) = std::fs::read_to_string(&plist) {
+                    if let Some(id) = parse_bundle_identifier(&text) {
+                        return id;
+                    }
+                }
+            }
+        }
+        MACOS_BUNDLE_ID.to_string()
+    }
+
+    /// Minimal extraction of `CFBundleIdentifier` from an `Info.plist`.
+    fn parse_bundle_identifier(plist: &str) -> Option<String> {
+        let key = "CFBundleIdentifier";
+        let mut rest = plist;
+        while let Some(pos) = rest.find(key) {
+            rest = &rest[pos + key.len()..];
+            let Some(open) = rest.find('<') else { break };
+            rest = &rest[open + 1..];
+            let Some(close) = rest.find("</string>") else { break };
+            let value = rest[..close].trim();
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+            rest = &rest[close..];
+        }
+        None
+    }
+
     pub fn is_default() -> bool {
         let Ok(out) = Command::new("defaults")
             .args(["read", "-g", "NSFileViewer"])
@@ -285,12 +329,12 @@ mod macos_impl {
         else {
             return false;
         };
-        out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == MACOS_BUNDLE_ID
+        out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == bundle_id()
     }
 
     pub fn set_default() -> Result<(), PlatformError> {
         let status = Command::new("defaults")
-            .args(["write", "-g", "NSFileViewer", "-string", MACOS_BUNDLE_ID])
+            .args(["write", "-g", "NSFileViewer", "-string", bundle_id()])
             .status()?;
         if !status.success() {
             return Err(PlatformError::Io(std::io::Error::other(

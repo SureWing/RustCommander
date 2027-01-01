@@ -395,6 +395,12 @@ impl PaneTabManager {
         closed
     }
 
+    /// Recently closed tabs, newest last. They can still be reopened, so their
+    /// resources must be kept alive.
+    pub fn closed_history(&self) -> &[TabState] {
+        &self.closed_history
+    }
+
     pub fn reopen_closed_tab(&mut self) -> Option<TabId> {
         let mut tab = self.closed_history.pop()?;
         let id = TabId(self.next_id);

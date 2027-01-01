@@ -20,6 +20,7 @@ pub enum Message {
 pub enum ViewEvent {
     ListScrolled {
         pane: PaneId,
+        offset_x: f32,
         offset_y: f32,
         viewport_height: f32,
     },

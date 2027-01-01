@@ -173,6 +173,9 @@ pub enum Effect {
 
     // ---- Persistence & timers ------------------------------------------------------
     PersistState {
+        /// Generation of this snapshot. The result is only acted upon when it
+        /// is still the newest issued request.
+        generation: u64,
         paths: PortablePaths,
         config: Box<AppConfig>,
         hotlist: Box<HotlistConfig>,

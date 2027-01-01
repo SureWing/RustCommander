@@ -34,6 +34,42 @@ pub fn normalize_long_path(path: &Path) -> PathBuf {
     }
 }
 
+/// Normalize a path string for platform-insensitive comparison.
+/// On Windows the result is lower-cased, uses `\` as separator and has no
+/// extended-length prefix or trailing separator. On other platforms the input
+/// is returned unchanged.
+#[cfg(any(windows, test))]
+pub fn comparison_key(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    strip_extended_path_prefix(&raw)
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_lowercase()
+}
+
+/// Compare two paths for equality, ignoring differences that are not
+/// significant on the current platform.
+///
+/// On Windows paths are compared case-insensitively and the `\\?\`
+/// extended-length prefix is ignored, so a path reported by the OS (which may
+/// be prefixed and may use a different case) still matches the path the user
+/// sees. On other platforms this is plain [`Path`] equality.
+pub fn paths_equal(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        comparison_key(a) == comparison_key(b)
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+/// Compare the parent directory of `child` with `dir`.
+pub fn same_parent(child: &Path, dir: &Path) -> bool {
+    child.parent().is_some_and(|p| paths_equal(p, dir))
+}
+
 /// Pure helper so Windows long-path normalization can be unit-tested on any OS.
 pub fn normalize_windows_path_str(raw: &str) -> Option<String> {
     let normalized = raw.replace('/', r"\");

@@ -78,6 +78,10 @@ pub struct AppState {
     pub pending_cut_paths: Option<HashSet<PathBuf>>,
     pub quick_filter_open: (bool, bool),
     pub closing: bool,
+    /// Counter for persist requests. Every issued snapshot carries the
+    /// generation it was created with; results of older generations are stale
+    /// and must not trigger a quit or an error toast.
+    pub persist_generation: u64,
     pub window_size: (f32, f32),
 }
 
@@ -153,6 +157,7 @@ impl AppState {
             pending_cut_paths: None,
             quick_filter_open: (false, false),
             closing: false,
+            persist_generation: 0,
             window_size: (1280.0, 800.0),
         }
     }
@@ -181,12 +186,28 @@ impl AppState {
     }
 
     /// Retain only virtual list snapshots still referenced by any open tab.
+    ///
+    /// Closed tabs can be reopened (`reopen_closed_tab`), and every tab keeps a
+    /// back/forward stack, so those virtual lists must stay alive as well.
     pub fn retain_live_virtual_lists(&self) {
         let mut live = HashSet::new();
+        let mut keep = |path: &VfsPath| {
+            if let VfsPath::VirtualList { id, .. } = path {
+                live.insert(id.clone());
+            }
+        };
         for p in [PaneId::Left, PaneId::Right] {
-            for tab in self.pane(p).tabs.tabs() {
-                if let VfsPath::VirtualList { id, .. } = &tab.current_path {
-                    live.insert(id.clone());
+            let tabs = self.pane(p).tabs.tabs();
+            for tab in tabs {
+                keep(&tab.current_path);
+                for path in tab.back_stack.iter().chain(tab.forward_stack.iter()) {
+                    keep(path);
+                }
+            }
+            for tab in self.pane(p).tabs.closed_history() {
+                keep(&tab.current_path);
+                for path in tab.back_stack.iter().chain(tab.forward_stack.iter()) {
+                    keep(path);
                 }
             }
         }

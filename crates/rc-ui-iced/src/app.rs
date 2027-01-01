@@ -38,6 +38,10 @@ pub struct LaunchOptions {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ListViewport {
     pub offset_y: f32,
+    /// Horizontal scroll offset of the rows scroller.
+    pub offset_x: f32,
+    /// Horizontal offset currently applied to the sticky header scroller.
+    pub header_offset_x: f32,
     pub height: f32,
 }
 
@@ -234,13 +238,29 @@ impl App {
             }
             Message::View(ViewEvent::ListScrolled {
                 pane,
+                offset_x,
                 offset_y,
                 viewport_height,
             }) => {
                 let vp = &mut self.viewports[pane_slot(pane)];
                 vp.offset_y = offset_y;
+                vp.offset_x = offset_x;
                 vp.height = viewport_height;
-                Task::none()
+                // Keep the sticky column header aligned with the rows below it.
+                // The epsilon avoids a feedback loop between the two scrollers.
+                let delta = (vp.header_offset_x - offset_x).abs();
+                if delta > 0.5 {
+                    vp.header_offset_x = offset_x;
+                    operation::scroll_to(
+                        view::file_list::header_scroll_id(pane),
+                        operation::AbsoluteOffset {
+                            x: Some(offset_x),
+                            y: None,
+                        },
+                    )
+                } else {
+                    Task::none()
+                }
             }
             Message::View(ViewEvent::Keyboard(event)) => self.handle_global_key(event),
             Message::View(ViewEvent::Mouse(event)) => self.handle_mouse_event(event),
@@ -768,6 +788,7 @@ impl App {
                 }
                 Effect::BringWindowToFront => platform::bring_to_front(),
                 Effect::PersistState {
+                    generation,
                     paths,
                     config,
                     hotlist,
@@ -775,7 +796,12 @@ impl App {
                     tabs,
                 } => Task::perform(
                     services::persist::persist_all(paths, *config, *hotlist, *keymap, *tabs),
-                    |res| Message::Backend(BackendEvent::PersistFinished(res)),
+                    move |res| {
+                        Message::Backend(BackendEvent::PersistFinished {
+                            generation,
+                            result: res,
+                        })
+                    },
                 ),
                 Effect::ScheduleToastClear { token, delay_ms } => Task::perform(
                     async move {

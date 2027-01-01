@@ -13,6 +13,7 @@ use rc_vfs::{FileEntry, VfsPath};
 
 use crate::app::{pane_slot, App};
 use crate::message::{Message, ViewEvent};
+use crate::state::layout::LIST_HEADER_HEIGHT;
 use crate::state::{drive_kind_label, ContextMenuKind, DropTarget, GestureState, Point2, UiAction};
 use crate::theme::{self, Palette, RowKind};
 use crate::widgets::icon::fallback_glyph;
@@ -22,6 +23,19 @@ pub fn scroll_id(pane: PaneId) -> Id {
     match pane {
         PaneId::Left => Id::new("rc-file-list-left"),
         PaneId::Right => Id::new("rc-file-list-right"),
+    }
+}
+
+/// Separate scroller for the sticky column header.
+///
+/// The header must stay visible while the rows scroll vertically, and it must follow
+/// the rows horizontally. `iced` 0.14 has no `Element::translate_x`, so the header
+/// lives in its own horizontal scroller whose offset is synced programmatically
+/// (see `App::update` -> `ViewEvent::ListScrolled`).
+pub fn header_scroll_id(pane: PaneId) -> Id {
+    match pane {
+        PaneId::Left => Id::new("rc-file-header-left"),
+        PaneId::Right => Id::new("rc-file-header-right"),
     }
 }
 
@@ -177,9 +191,17 @@ pub fn view(app: &App, pane: PaneId) -> Element<'_, Message> {
     }
 
     let header = mouse_area(
-        container(header_row)
-            .width(Length::Fixed(table_w))
-            .style(move |th| theme::header_bar(th, pane_active)),
+        scrollable(
+            container(header_row)
+                .width(Length::Fixed(table_w))
+                .style(move |th| theme::header_bar(th, pane_active)),
+        )
+        .id(header_scroll_id(pane))
+        .direction(scrollable::Direction::Horizontal(
+            scrollable::Scrollbar::hidden(),
+        ))
+        .width(Length::Fill)
+        .height(Length::Fixed(LIST_HEADER_HEIGHT)),
     )
     .on_right_press(Message::Action(UiAction::OpenContextMenu {
         pane,
@@ -427,13 +449,21 @@ pub fn view(app: &App, pane: PaneId) -> Element<'_, Message> {
         .push(space().height(bottom))
         .width(Length::Fixed(table_w));
 
+    // `Direction::Both` keeps the vertical scrollbar pinned to the pane's right edge
+    // (the old `Fixed(table_w)` scroller nested in an outer horizontal scroller put it
+    // at the far end of the scrollable content, where it could never be reached).
     let scroller = scrollable(list_body)
         .id(scroll_id(pane))
+        .direction(scrollable::Direction::Both {
+            vertical: scrollable::Scrollbar::new().width(8).scroller_width(8),
+            horizontal: scrollable::Scrollbar::new().width(8).scroller_width(8),
+        })
         .height(Length::Fill)
-        .width(Length::Fixed(table_w))
+        .width(Length::Fill)
         .on_scroll(move |viewport| {
             Message::View(ViewEvent::ListScrolled {
                 pane,
+                offset_x: viewport.absolute_offset().x,
                 offset_y: viewport.absolute_offset().y,
                 viewport_height: viewport.bounds().height,
             })
@@ -458,14 +488,12 @@ pub fn view(app: &App, pane: PaneId) -> Element<'_, Message> {
             position: Point2::new(260.0, 220.0),
         }));
 
-    let table = scrollable(
-        column![header, blank_area]
-            .width(Length::Fixed(table_w))
-            .height(Length::Fill),
-    )
-    .direction(scrollable::Direction::Horizontal(
-        scrollable::Scrollbar::new().width(4).scroller_width(4),
-    ))
+    let table = column![
+        header,
+        container(blank_area)
+            .width(Length::Fill)
+            .height(Length::Fill)
+    ]
     .width(Length::Fill)
     .height(Length::Fill);
 

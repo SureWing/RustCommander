@@ -3,13 +3,14 @@
 
 use std::path::Component;
 
-use iced::widget::{button, container, row, scrollable, space, text};
+use iced::widget::{button, container, row, scrollable, text};
 use iced::{Alignment, Element, Length};
 use rc_core::{collapse_breadcrumb_segments, t, PaneId, TextKey};
 use rc_vfs::VfsPath;
 
 use crate::app::App;
 use crate::message::Message;
+use crate::state::layout::ADDRESS_BAR_HEIGHT;
 use crate::state::UiAction;
 use crate::theme::{self, Palette};
 
@@ -116,11 +117,15 @@ pub fn view(app: &App, pane: PaneId) -> Element<'_, Message> {
         }
     }
 
+    // The scroller is the only `Fill` child, so it absorbs the remaining width and
+    // pushes the three trailing buttons to the right edge. A second `Fill` spacer
+    // here used to steal ~50% of the bar.
     let left_scroll = scrollable(bar_row)
         .direction(scrollable::Direction::Horizontal(
             scrollable::Scrollbar::new().width(2).scroller_width(2),
         ))
-        .width(Length::Fill);
+        .width(Length::Fill)
+        .height(Length::Fixed(22.0));
 
     let edit_btn = button(text("✎").size(12))
         .padding([2, 6])
@@ -138,18 +143,13 @@ pub fn view(app: &App, pane: PaneId) -> Element<'_, Message> {
         .on_press(Message::Action(UiAction::OpenTerminalAt(pane)));
 
     container(
-        row![
-            left_scroll,
-            space::horizontal(),
-            term_btn,
-            copy_btn,
-            edit_btn
-        ]
-        .spacing(3)
-        .align_y(Alignment::Center),
+        row![left_scroll, term_btn, copy_btn, edit_btn]
+            .spacing(3)
+            .align_y(Alignment::Center),
     )
     .padding([3, 5])
     .width(Length::Fill)
+    .height(Length::Fixed(ADDRESS_BAR_HEIGHT))
     .style(theme::panel_box)
     .into()
 }
