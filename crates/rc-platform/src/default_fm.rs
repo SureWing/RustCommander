@@ -296,10 +296,10 @@ mod macos_impl {
 
     /// Resolve the bundle identifier of the *running* application.
     ///
-    /// The GPUI and the iced binaries ship different bundle identifiers
-    /// (`com.rustcommander.app` vs `com.rustcommander.iced`), so the constant
-    /// cannot be used blindly: reading it from the own `Info.plist` keeps
-    /// `is_default`/`set_default` consistent with the binary that is running.
+    /// The constant cannot be used blindly: a development build runs outside
+    /// of the bundled `.app`, so reading the identifier from the own
+    /// `Info.plist` keeps `is_default`/`set_default` consistent with the
+    /// binary that is actually running.
     fn bundle_id() -> String {
         if let Ok(exe) = std::env::current_exe() {
             // <app>/Contents/MacOS/<binary> -> <app>/Contents/Info.plist
