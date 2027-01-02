@@ -1103,28 +1103,35 @@ impl RustCommanderWorkspace {
             return;
         }
         let wb = window.window_bounds();
+        // macOS GPUI's `window_bounds()` never returns `WindowBounds::Maximized`, so
+        // also check `window.is_maximized()` to keep `RememberLast` accurate on macOS.
+        let is_max = window.is_maximized();
         match wb {
             WindowBounds::Windowed(b) => {
-                let x = f32::from(b.origin.x);
-                let y = f32::from(b.origin.y);
-                let w = f32::from(b.size.width);
-                let h = f32::from(b.size.height);
-                if is_offscreen_coord(x, y)
-                    || !w.is_finite()
-                    || !h.is_finite()
-                    || w < 100.0
-                    || h < 100.0
-                {
-                    return;
+                if is_max {
+                    self.config.window_geometry.maximized = true;
+                } else {
+                    let x = f32::from(b.origin.x);
+                    let y = f32::from(b.origin.y);
+                    let w = f32::from(b.size.width);
+                    let h = f32::from(b.size.height);
+                    if is_offscreen_coord(x, y)
+                        || !w.is_finite()
+                        || !h.is_finite()
+                        || w < 100.0
+                        || h < 100.0
+                    {
+                        return;
+                    }
+                    if early && self.config.window_geometry.maximized {
+                        return;
+                    }
+                    self.config.window_geometry.maximized = false;
+                    self.config.window_geometry.x = Some(x);
+                    self.config.window_geometry.y = Some(y);
+                    self.config.window_geometry.width = w;
+                    self.config.window_geometry.height = h;
                 }
-                if early && self.config.window_geometry.maximized {
-                    return;
-                }
-                self.config.window_geometry.maximized = false;
-                self.config.window_geometry.x = Some(x);
-                self.config.window_geometry.y = Some(y);
-                self.config.window_geometry.width = w;
-                self.config.window_geometry.height = h;
             }
             WindowBounds::Maximized(_) => {
                 self.config.window_geometry.maximized = true;
