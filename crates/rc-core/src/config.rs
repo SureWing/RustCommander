@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -7,7 +7,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::pane::PaneId;
+use crate::pane::{LayoutPreset, PaneId, PaneNode, SplitDir};
 use crate::sort_filter::SortField;
 
 #[derive(Debug, Error)]
@@ -263,8 +263,15 @@ pub struct AppConfig {
     pub config_version: u32,
     pub theme: ThemeMode,
     pub locale: Locale,
-    pub split_layout: SplitLayout,
-    pub split_ratio: f32,
+    pub layout_preset: LayoutPreset,
+    pub layout_tree: PaneNode,
+    pub maximized_pane: Option<PaneId>,
+    /// Per-preset layout tree snapshots so divider ratios survive preset switches.
+    #[serde(default)]
+    pub layout_preset_trees: BTreeMap<String, PaneNode>,
+    /// Per-pane column configs keyed by `PaneId::as_key()` (`"0"`, `"1"`, `"2"`, `"3"`).
+    #[serde(default)]
+    pub pane_columns: BTreeMap<String, PaneColumnConfig>,
     pub window_start_mode: WindowStartMode,
     pub window_geometry: WindowGeometry,
     pub hit_test_mode: HitTestMode,
@@ -278,9 +285,19 @@ pub struct AppConfig {
     pub tab_multi_row: bool,
     pub confirm_trash_delete: bool,
     pub use_native_icons: bool,
+    // Legacy fields kept read-only for automatic v0..v3 -> v4 migration.
+    // Struct-level `#[serde(default)]` populates defaults from `AppConfig::default()`.
+    #[serde(skip_serializing)]
+    pub split_layout: SplitLayout,
+    #[serde(skip_serializing)]
+    pub split_ratio: f32,
+    #[serde(skip_serializing)]
     pub visible_columns: Vec<ColumnKind>,
+    #[serde(skip_serializing)]
     pub column_widths: HashMap<ColumnKind, f32>,
+    #[serde(skip_serializing)]
     pub left_columns: PaneColumnConfig,
+    #[serde(skip_serializing)]
     pub right_columns: PaneColumnConfig,
     pub ui_font_family: String,
     pub ui_font_size: f32,
@@ -309,10 +326,28 @@ fn default_font_family() -> String {
 
 impl Default for AppConfig {
     fn default() -> Self {
+        let layout_preset = LayoutPreset::default();
+        let layout_tree = PaneNode::from_preset(layout_preset);
+        let mut layout_preset_trees = BTreeMap::new();
+        layout_preset_trees.insert(layout_preset.as_key().to_string(), layout_tree.clone());
+        let mut pane_columns = BTreeMap::new();
+        for id in [
+            PaneId::SLOT_1,
+            PaneId::SLOT_2,
+            PaneId::SLOT_3,
+            PaneId::SLOT_4,
+        ] {
+            pane_columns.insert(id.as_key(), PaneColumnConfig::default());
+        }
         Self {
             config_version: Self::CURRENT_VERSION,
             theme: ThemeMode::Dark,
             locale: Locale::ZhCn,
+            layout_preset,
+            layout_tree,
+            maximized_pane: None,
+            layout_preset_trees,
+            pane_columns,
             split_layout: SplitLayout::Vertical,
             split_ratio: 0.5,
             window_start_mode: WindowStartMode::RememberLast,
@@ -344,11 +379,13 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
-    pub const CURRENT_VERSION: u32 = 3;
+    pub const CURRENT_VERSION: u32 = 4;
 
     /// One-time migration for older configs:
     /// - v2: default `hit_test_mode` to `FullRow`
     /// - v3: copy legacy global `visible_columns` / `column_widths` into both panes
+    /// - v4: migrate `split_layout` / `split_ratio` / `left_columns` / `right_columns`
+    ///       into `layout_preset` / `layout_tree` / `maximized_pane` / `pane_columns`
     ///
     /// Returns `true` if the config was updated and should be persisted.
     pub fn migrate_if_needed(&mut self) -> bool {
@@ -365,10 +402,72 @@ impl AppConfig {
                 self.left_columns = legacy.clone();
                 self.right_columns = legacy;
             }
+            if self.config_version < 4 {
+                let (preset, maximized) = LayoutPreset::from_legacy_split(self.split_layout);
+                let dir = match preset {
+                    LayoutPreset::DualRows => SplitDir::Column,
+                    _ => SplitDir::Row,
+                };
+                let ratio = crate::pane::clamp_split_ratio(self.split_ratio);
+                let tree = PaneNode::split(
+                    1,
+                    dir,
+                    ratio,
+                    PaneNode::leaf(PaneId::SLOT_1),
+                    PaneNode::leaf(PaneId::SLOT_2),
+                );
+                self.layout_preset = preset;
+                self.layout_tree = tree.clone();
+                self.maximized_pane = maximized;
+                self.layout_preset_trees
+                    .insert(preset.as_key().to_string(), tree);
+                self.left_columns.clamp_widths();
+                self.right_columns.clamp_widths();
+                self.pane_columns
+                    .insert(PaneId::SLOT_1.as_key(), self.left_columns.clone());
+                self.pane_columns
+                    .insert(PaneId::SLOT_2.as_key(), self.right_columns.clone());
+                let default_cols = self.default_column_config_for_ext_mode();
+                for id in [PaneId::SLOT_3, PaneId::SLOT_4] {
+                    self.pane_columns
+                        .entry(id.as_key())
+                        .or_insert_with(|| default_cols.clone());
+                }
+            }
             self.config_version = Self::CURRENT_VERSION;
             return true;
         }
         false
+    }
+
+    fn default_column_config_for_ext_mode(&self) -> PaneColumnConfig {
+        let mut cfg = PaneColumnConfig::default();
+        if self.ext_column_mode == ExtensionColumnMode::Combined {
+            cfg.visible_columns.retain(|c| *c != ColumnKind::Extension);
+        }
+        cfg
+    }
+
+    pub fn preset_tree_snapshot(&self, preset: LayoutPreset) -> Option<PaneNode> {
+        self.layout_preset_trees
+            .get(preset.as_key())
+            .cloned()
+            .filter(|t| t.validate() && t.detect_preset() == Some(preset))
+    }
+
+    pub fn record_layout_state(
+        &mut self,
+        preset: LayoutPreset,
+        tree: &PaneNode,
+        maximized: Option<PaneId>,
+    ) {
+        let mut sanitized = tree.clone().sanitize();
+        sanitized.clamp_ratios();
+        self.layout_preset = preset;
+        self.layout_tree = sanitized.clone();
+        self.maximized_pane = maximized.filter(|p| sanitized.visible_panes().contains(p));
+        self.layout_preset_trees
+            .insert(preset.as_key().to_string(), sanitized);
     }
 
     pub fn clamp_metrics(&mut self) {
@@ -396,6 +495,47 @@ impl AppConfig {
         dedup_cols(&mut self.right_columns.visible_columns);
         self.left_columns.clamp_widths();
         self.right_columns.clamp_widths();
+        self.layout_tree = self.layout_tree.clone().sanitize();
+        if let Some(detected) = self.layout_tree.detect_preset() {
+            self.layout_preset = detected;
+        } else {
+            self.layout_tree = PaneNode::from_preset(self.layout_preset);
+        }
+        self.layout_preset_trees.retain(|k, node| {
+            let Some(preset) = LayoutPreset::from_key(k) else {
+                return false;
+            };
+            if !node.validate() || node.detect_preset() != Some(preset) {
+                return false;
+            }
+            node.clamp_ratios();
+            true
+        });
+        self.layout_preset_trees.insert(
+            self.layout_preset.as_key().to_string(),
+            self.layout_tree.clone(),
+        );
+        if let Some(max_p) = self.maximized_pane {
+            if !self.layout_tree.visible_panes().contains(&max_p) {
+                self.maximized_pane = None;
+            }
+        }
+        for id in [
+            PaneId::SLOT_1,
+            PaneId::SLOT_2,
+            PaneId::SLOT_3,
+            PaneId::SLOT_4,
+        ] {
+            let key = id.as_key();
+            if !self.pane_columns.contains_key(&key) {
+                let fallback = self.default_column_config_for_ext_mode();
+                self.pane_columns.insert(key, fallback);
+            }
+        }
+        for cols in self.pane_columns.values_mut() {
+            dedup_cols(&mut cols.visible_columns);
+            cols.clamp_widths();
+        }
         if self
             .window_geometry
             .x
@@ -430,17 +570,26 @@ impl AppConfig {
     }
 
     pub fn columns(&self, pane: PaneId) -> &PaneColumnConfig {
-        match pane {
-            PaneId::SLOT_1 => &self.left_columns,
-            _ => &self.right_columns,
+        let key = pane.as_key();
+        if let Some(cols) = self.pane_columns.get(&key) {
+            return cols;
+        }
+        if pane == PaneId::SLOT_1 {
+            &self.left_columns
+        } else {
+            &self.right_columns
         }
     }
 
     pub fn columns_mut(&mut self, pane: PaneId) -> &mut PaneColumnConfig {
-        match pane {
-            PaneId::SLOT_1 => &mut self.left_columns,
-            _ => &mut self.right_columns,
+        let key = pane.as_key();
+        if !self.pane_columns.contains_key(&key) {
+            let fallback = self.default_column_config_for_ext_mode();
+            self.pane_columns.insert(key.clone(), fallback);
         }
+        self.pane_columns
+            .get_mut(&key)
+            .expect("pane column entry inserted")
     }
 
     pub fn record_recent_search(&mut self, query: &str) {
@@ -475,6 +624,9 @@ impl AppConfig {
         }
         self.left_columns.set_column_visible(col, visible);
         self.right_columns.set_column_visible(col, visible);
+        for cols in self.pane_columns.values_mut() {
+            cols.set_column_visible(col, visible);
+        }
         if col == ColumnKind::Extension {
             self.ext_column_mode = if visible {
                 ExtensionColumnMode::Separate
@@ -489,11 +641,11 @@ impl AppConfig {
         self.set_column_visible(col, next);
     }
 
-    /// Show or hide the extension column in **both** panes.
+    /// Show or hide the extension column in **all** panes.
     ///
     /// The extension column is a global feature: either it is rendered as its
     /// own column in every pane (and the file name is shown without the
-    /// extension) or it is folded into the file name column. Keeping both
+    /// extension) or it is folded into the file name column. Keeping all
     /// panes' column lists in sync with `ext_column_mode` avoids a state in
     /// which the mode and the visible column lists disagree.
     pub fn set_ext_column_visible(&mut self, visible: bool) {
@@ -502,8 +654,22 @@ impl AppConfig {
         } else {
             ExtensionColumnMode::Combined
         };
-        for pane in [PaneId::SLOT_1, PaneId::SLOT_2] {
-            let cols = self.columns_mut(pane);
+        for id in [
+            PaneId::SLOT_1,
+            PaneId::SLOT_2,
+            PaneId::SLOT_3,
+            PaneId::SLOT_4,
+        ] {
+            let key = id.as_key();
+            if !self.pane_columns.contains_key(&key) {
+                self.pane_columns.insert(key, PaneColumnConfig::default());
+            }
+        }
+        for cols in self
+            .pane_columns
+            .values_mut()
+            .chain([&mut self.left_columns, &mut self.right_columns])
+        {
             if visible {
                 if !cols.visible_columns.contains(&ColumnKind::Extension) {
                     // `ColumnKind::ALL` lists the extension first, so this is
@@ -897,17 +1063,104 @@ size = 150.0
             cfg.right_columns.visible_columns,
             vec![ColumnKind::Size, ColumnKind::Created]
         );
-        assert_eq!(cfg.left_columns.column_width(ColumnKind::Size), 150.0);
-        assert_eq!(cfg.right_columns.column_width(ColumnKind::Size), 150.0);
+        assert_eq!(
+            cfg.columns(PaneId::SLOT_1).column_width(ColumnKind::Size),
+            150.0
+        );
+        assert_eq!(
+            cfg.columns(PaneId::SLOT_2).column_width(ColumnKind::Size),
+            150.0
+        );
 
         // Already at current version: no migration triggered.
-        let v3_toml = format!(
+        let v4_toml = format!(
             "config_version = {}\nhit_test_mode = \"name_only\"\n",
             AppConfig::CURRENT_VERSION
         );
-        let mut cfg3: AppConfig = toml::from_str(&v3_toml).unwrap();
-        assert!(!cfg3.migrate_if_needed());
-        assert_eq!(cfg3.hit_test_mode, HitTestMode::NameOnly);
+        let mut cfg4: AppConfig = toml::from_str(&v4_toml).unwrap();
+        assert!(!cfg4.migrate_if_needed());
+        assert_eq!(cfg4.hit_test_mode, HitTestMode::NameOnly);
+    }
+
+    #[test]
+    fn v3_config_migrates_split_and_columns_to_v4() {
+        let v3_single = r#"
+config_version = 3
+split_layout = "single"
+split_ratio = 0.65
+[left_columns]
+visible_columns = ["size", "modified"]
+[left_columns.column_widths]
+size = 140.0
+[right_columns]
+visible_columns = ["extension", "created"]
+"#;
+        let mut cfg: AppConfig = toml::from_str(v3_single).unwrap();
+        assert!(cfg.migrate_if_needed());
+        assert_eq!(cfg.config_version, AppConfig::CURRENT_VERSION);
+        assert_eq!(cfg.layout_preset, LayoutPreset::DualColumns);
+        assert_eq!(cfg.maximized_pane, Some(PaneId::SLOT_1));
+        assert_eq!(cfg.layout_tree.ratio_of(1), Some(0.65));
+        assert_eq!(
+            cfg.columns(PaneId::SLOT_1).visible_columns,
+            vec![ColumnKind::Size, ColumnKind::Modified]
+        );
+        assert_eq!(
+            cfg.columns(PaneId::SLOT_1).column_width(ColumnKind::Size),
+            140.0
+        );
+        assert_eq!(
+            cfg.columns(PaneId::SLOT_2).visible_columns,
+            vec![ColumnKind::Extension, ColumnKind::Created]
+        );
+
+        let v3_horiz = r#"
+config_version = 3
+split_layout = "horizontal"
+split_ratio = 0.35
+"#;
+        let mut cfg_h: AppConfig = toml::from_str(v3_horiz).unwrap();
+        assert!(cfg_h.migrate_if_needed());
+        assert_eq!(cfg_h.layout_preset, LayoutPreset::DualRows);
+        assert_eq!(cfg_h.maximized_pane, None);
+        assert_eq!(cfg_h.layout_tree.ratio_of(1), Some(0.35));
+    }
+
+    #[test]
+    fn v4_layout_tree_and_pane_columns_toml_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        let mut cfg = AppConfig::default();
+        let mut quad = PaneNode::from_preset(LayoutPreset::Quad);
+        quad.set_ratio(1, 0.42);
+        quad.set_ratio(2, 0.61);
+        quad.set_ratio(3, 0.28);
+        cfg.record_layout_state(LayoutPreset::Quad, &quad, Some(PaneId::SLOT_3));
+        cfg.columns_mut(PaneId::SLOT_3)
+            .set_column_width(ColumnKind::Size, 210.0);
+        cfg.set_ext_column_visible(false);
+        assert!(!cfg
+            .columns(PaneId::SLOT_4)
+            .is_column_visible(ColumnKind::Extension));
+
+        atomic_write_toml(&file, &cfg).unwrap();
+        let mut loaded: AppConfig = load_toml_or_default(&file);
+        loaded.clamp_metrics();
+        assert_eq!(loaded.layout_preset, LayoutPreset::Quad);
+        assert_eq!(loaded.maximized_pane, Some(PaneId::SLOT_3));
+        assert_eq!(loaded.layout_tree.ratio_of(1), Some(0.42));
+        assert_eq!(loaded.layout_tree.ratio_of(2), Some(0.61));
+        assert_eq!(loaded.layout_tree.ratio_of(3), Some(0.28));
+        assert_eq!(
+            loaded
+                .columns(PaneId::SLOT_3)
+                .column_width(ColumnKind::Size),
+            210.0
+        );
+        assert!(!loaded
+            .columns(PaneId::SLOT_4)
+            .is_column_visible(ColumnKind::Extension));
+        assert!(loaded.preset_tree_snapshot(LayoutPreset::Quad).is_some());
     }
 
     #[test]
@@ -985,8 +1238,10 @@ size = 150.0
             split_ratio: 0.95,
             ..Default::default()
         };
+        cfg.layout_tree.set_ratio(1, 0.95);
         cfg.clamp_metrics();
         assert_eq!(cfg.split_ratio, 0.8);
+        assert_eq!(cfg.layout_tree.ratio_of(1), Some(0.85));
         assert_eq!(cfg.window_geometry.width, 640.0);
         assert_eq!(cfg.window_geometry.height, 4320.0);
 
@@ -994,7 +1249,7 @@ size = 150.0
         let loaded: AppConfig = load_toml_or_default(&file);
         assert_eq!(loaded.window_start_mode, WindowStartMode::AlwaysMaximized);
         assert_eq!(loaded.window_geometry, cfg.window_geometry);
-        assert_eq!(loaded.split_ratio, 0.8);
+        assert_eq!(loaded.layout_tree.ratio_of(1), Some(0.85));
     }
 
     #[test]

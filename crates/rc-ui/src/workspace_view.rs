@@ -24,10 +24,10 @@ use rc_core::{
     ArchiveError, ArchiveProgress, BuiltinSearchEngine, ColumnKind, ConflictInfo, DirectoryWatcher,
     DragButton, DragModifiers, DropIntent, DropTargetKind, FolderSizeStats, HitTestMode,
     HotlistConfig, KeymapConfig, LayoutPreset, Locale, PaneId, PaneNode, PaneState, PaneTabManager,
-    PaneTreeModel, PersistedTabs, PortablePaths, QuickFilter, QuickJumpEngine, QuickJumpHit,
-    QuickJumpScope, SearchEvent, SearchHit, SearchQuery, SortDirection, SortField, SortSpec,
-    SplitDir, TabCloseResult, TabColor, TabId, TabLockMode, TabState, TabWidthMode, TextKey,
-    ThemeMode, TransferControl, TransferEngine, TransferEvent, TransferJob, TransferKind,
+    PaneTreeModel, PersistedPaneTabs, PersistedTabs, PortablePaths, QuickFilter, QuickJumpEngine,
+    QuickJumpHit, QuickJumpScope, SearchEvent, SearchHit, SearchQuery, SortDirection, SortField,
+    SortSpec, SplitDir, TabCloseResult, TabColor, TabId, TabLockMode, TabState, TabWidthMode,
+    TextKey, ThemeMode, TransferControl, TransferEngine, TransferEvent, TransferJob, TransferKind,
     TransferProgress, TransferStatus, WatchEvent,
 };
 #[cfg(windows)]
@@ -724,51 +724,61 @@ impl RustCommanderWorkspace {
                     .map(PathBuf::from)
             })
             .unwrap_or_else(|| PathBuf::from("/"));
-        let initial_left = initial_paths.first().cloned();
-        let initial_right = initial_paths.get(1).cloned();
-        let extra_initial_paths: Vec<PathBuf> = initial_paths.into_iter().skip(2).collect();
-        let initial_left_arg = initial_left.clone();
-        let initial_right_arg = initial_right.clone();
-        let fallback_left = VfsPath::Local(
-            initial_left
-                .and_then(|p| {
-                    if initial_select || p.is_file() {
-                        p.parent().map(PathBuf::from)
-                    } else {
-                        Some(p)
-                    }
+        let initial_fallbacks: Vec<VfsPath> = initial_paths
+            .iter()
+            .map(|p| {
+                VfsPath::Local(if initial_select || p.is_file() {
+                    p.parent()
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| default_dir.clone())
+                } else {
+                    p.clone()
                 })
-                .unwrap_or_else(|| default_dir.clone()),
-        );
-        let fallback_right = VfsPath::Local(
-            initial_right
-                .and_then(|p| {
-                    if initial_select || p.is_file() {
-                        p.parent().map(PathBuf::from)
-                    } else {
-                        Some(p)
-                    }
-                })
-                .unwrap_or(default_dir),
-        );
-
-        let left_tabs = PaneTabManager::from_persisted(
-            persisted_tabs.left,
-            persisted_tabs.left_active,
-            fallback_left,
-        );
-        let right_tabs = PaneTabManager::from_persisted(
-            persisted_tabs.right,
-            persisted_tabs.right_active,
-            fallback_right,
-        );
+            })
+            .collect();
+        let all_init_paths = initial_paths;
         let sort_spec = SortSpec {
             dirs_first: config.dirs_first,
             ..SortSpec::default()
         };
-        let left = PaneState::new(left_tabs, sort_spec, config.show_hidden);
-        let right = PaneState::new(right_tabs, sort_spec, config.show_hidden);
-        let model = PaneTreeModel::new_dual(left, right, config.split_layout);
+        let show_hidden = config.show_hidden;
+        let mut panes = std::collections::BTreeMap::new();
+        for (idx, (key, pt)) in persisted_tabs.panes.iter().enumerate() {
+            if let Some(id) = PaneId::from_key(key) {
+                let fallback = initial_fallbacks
+                    .get(idx)
+                    .cloned()
+                    .unwrap_or_else(|| VfsPath::Local(default_dir.clone()));
+                let mgr = PaneTabManager::from_persisted(pt.tabs.clone(), pt.active, fallback);
+                panes.insert(id, PaneState::new(mgr, sort_spec, show_hidden));
+            }
+        }
+        let tree_leaves = config.layout_tree.visible_panes();
+        for (idx, id) in tree_leaves.iter().enumerate() {
+            panes.entry(*id).or_insert_with(|| {
+                let fallback = initial_fallbacks
+                    .get(idx)
+                    .cloned()
+                    .unwrap_or_else(|| VfsPath::Local(default_dir.clone()));
+                PaneState::new(PaneTabManager::new(fallback), sort_spec, show_hidden)
+            });
+        }
+        let model = PaneTreeModel::new_from_layout(
+            panes,
+            config.layout_tree.clone(),
+            config.layout_preset,
+            persisted_tabs.active_pane,
+            persisted_tabs.last_active_pane,
+            config.maximized_pane,
+            |_id| {
+                PaneState::new(
+                    PaneTabManager::new(VfsPath::Local(default_dir.clone())),
+                    sort_spec,
+                    show_hidden,
+                )
+            },
+        );
+        config.record_layout_state(model.preset, &model.root, model.maximized);
         let mut pane_ui = HashMap::new();
         for id in model.all_pane_ids() {
             pane_ui.insert(id, PaneUiState::new());
@@ -1060,14 +1070,6 @@ impl RustCommanderWorkspace {
         this.refresh_drives();
         let tree_panes = this.model.tree_panes();
         let mut loaded_panes: HashSet<PaneId> = HashSet::new();
-        let mut all_init_paths: Vec<PathBuf> = Vec::new();
-        if let Some(p) = initial_left_arg {
-            all_init_paths.push(p);
-        }
-        if let Some(p) = initial_right_arg {
-            all_init_paths.push(p);
-        }
-        all_init_paths.extend(extra_initial_paths);
         for (idx, path) in all_init_paths.into_iter().enumerate() {
             if let Some(&target_pane) = tree_panes.get(idx) {
                 if this.open_external_path(target_pane, path, initial_select, initial_new_tab) {
@@ -1245,13 +1247,16 @@ impl RustCommanderWorkspace {
             ..SortSpec::default()
         };
         let show_hidden = self.config.show_hidden;
-        let created = self.model.apply_preset(preset, None, |_id| {
+        let tree_override = self.config.preset_tree_snapshot(preset);
+        let created = self.model.apply_preset(preset, tree_override, |_id| {
             PaneState::new(
                 PaneTabManager::new(default_path.clone()),
                 sort_spec,
                 show_hidden,
             )
         });
+        self.config
+            .record_layout_state(self.model.preset, &self.model.root, self.model.maximized);
         for id in &created {
             self.pane_ui.entry(*id).or_insert_with(PaneUiState::new);
         }
@@ -2225,7 +2230,9 @@ impl RustCommanderWorkspace {
         if !self.persist_enabled {
             return;
         }
-        let _ = atomic_write_toml(&self.paths.config_file(), &self.config);
+        let mut cfg_snapshot = self.config.clone();
+        cfg_snapshot.record_layout_state(self.model.preset, &self.model.root, self.model.maximized);
+        let _ = atomic_write_toml(&self.paths.config_file(), &cfg_snapshot);
         // Never persist ephemeral in-memory VirtualList tabs across restarts.
         let sanitize_tabs = |mgr: &PaneTabManager| -> (Vec<TabState>, usize) {
             let mut kept = Vec::new();
@@ -2245,13 +2252,16 @@ impl RustCommanderWorkspace {
             }
             (kept, new_active)
         };
-        let (left, left_active) = sanitize_tabs(&self.model.pane(PaneId::SLOT_1).tabs);
-        let (right, right_active) = sanitize_tabs(&self.model.pane(PaneId::SLOT_2).tabs);
+        let mut persisted_panes = std::collections::BTreeMap::new();
+        for (&id, ps) in &self.model.panes {
+            let (tabs, active) = sanitize_tabs(&ps.tabs);
+            persisted_panes.insert(id.as_key(), PersistedPaneTabs { active, tabs });
+        }
         let tabs = PersistedTabs {
-            left_active,
-            right_active,
-            left,
-            right,
+            version: PersistedTabs::CURRENT_VERSION,
+            active_pane: self.model.active,
+            last_active_pane: self.model.last_active,
+            panes: persisted_panes,
         };
         let _ = atomic_write_toml(&self.paths.tabs_file(), &tabs);
         let _ = atomic_write_toml(&self.paths.hotlist_file(), &self.hotlist);

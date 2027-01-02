@@ -93,6 +93,27 @@ impl LayoutPreset {
             Self::Quad => 4,
         }
     }
+
+    pub fn as_key(self) -> &'static str {
+        match self {
+            Self::DualColumns => "dual_columns",
+            Self::DualRows => "dual_rows",
+            Self::Top2Bottom1 => "top2_bottom1",
+            Self::Top1Bottom2 => "top1_bottom2",
+            Self::Quad => "quad",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "dual_columns" => Some(Self::DualColumns),
+            "dual_rows" => Some(Self::DualRows),
+            "top2_bottom1" => Some(Self::Top2Bottom1),
+            "top1_bottom2" => Some(Self::Top1Bottom2),
+            "quad" => Some(Self::Quad),
+            _ => None,
+        }
+    }
 }
 
 /// Recursive binary split tree describing pane arrangement and per-divider ratios.

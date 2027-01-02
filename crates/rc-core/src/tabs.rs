@@ -1,7 +1,10 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use rc_vfs::VfsPath;
 use serde::{Deserialize, Serialize};
+
+use crate::pane::PaneId;
 
 /// Normalize a drive/filesystem root path to match `DriveInfo::label` (e.g. `D:\` -> `D:`, `/` -> `/`).
 pub fn drive_root_label(path: &Path) -> String {
@@ -128,11 +131,96 @@ pub enum TabCloseResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PersistedPaneTabs {
+    pub active: usize,
+    pub tabs: Vec<TabState>,
+}
+
+/// V2 multi-pane persisted tab state (`tabs.toml`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersistedTabs {
+    pub version: u32,
+    pub active_pane: PaneId,
+    #[serde(default)]
+    pub last_active_pane: Option<PaneId>,
+    /// Keyed by `PaneId::as_key()` (`"0"`, `"1"`, `"2"`, `"3"`), including dormant panes.
+    #[serde(default)]
+    pub panes: BTreeMap<String, PersistedPaneTabs>,
+}
+
+impl Default for PersistedTabs {
+    fn default() -> Self {
+        Self {
+            version: Self::CURRENT_VERSION,
+            active_pane: PaneId::SLOT_1,
+            last_active_pane: Some(PaneId::SLOT_2),
+            panes: BTreeMap::new(),
+        }
+    }
+}
+
+impl PersistedTabs {
+    pub const CURRENT_VERSION: u32 = 2;
+
+    pub fn pane_tabs(&self, pane: PaneId) -> Option<&PersistedPaneTabs> {
+        self.panes.get(&pane.as_key())
+    }
+
+    pub fn from_legacy(legacy: PersistedTabsLegacy) -> Self {
+        let mut panes = BTreeMap::new();
+        panes.insert(
+            PaneId::SLOT_1.as_key(),
+            PersistedPaneTabs {
+                active: legacy.left_active,
+                tabs: legacy.left,
+            },
+        );
+        panes.insert(
+            PaneId::SLOT_2.as_key(),
+            PersistedPaneTabs {
+                active: legacy.right_active,
+                tabs: legacy.right,
+            },
+        );
+        Self {
+            version: Self::CURRENT_VERSION,
+            active_pane: PaneId::SLOT_1,
+            last_active_pane: Some(PaneId::SLOT_2),
+            panes,
+        }
+    }
+}
+
+/// Legacy v1 dual-pane `tabs.toml` format kept for automatic migration.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PersistedTabsLegacy {
     pub left_active: usize,
     pub right_active: usize,
     pub left: Vec<TabState>,
     pub right: Vec<TabState>,
+}
+
+/// Untagged wire wrapper so `load_toml_or_default` accepts both v2 and legacy `tabs.toml`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum PersistedTabsFile {
+    V2(PersistedTabs),
+    Legacy(PersistedTabsLegacy),
+}
+
+impl Default for PersistedTabsFile {
+    fn default() -> Self {
+        Self::V2(PersistedTabs::default())
+    }
+}
+
+impl PersistedTabsFile {
+    pub fn into_persisted(self) -> PersistedTabs {
+        match self {
+            Self::V2(v2) => v2,
+            Self::Legacy(leg) => PersistedTabs::from_legacy(leg),
+        }
+    }
 }
 
 const MAX_CLOSED_HISTORY: usize = 50;
@@ -836,5 +924,60 @@ mod tests {
             mgr.close_tab(idx);
         }
         assert!(mgr.closed_history.len() <= MAX_CLOSED_HISTORY);
+    }
+
+    #[test]
+    fn persisted_tabs_migrates_legacy_and_roundtrips_v2() {
+        let mut left_tab = TabState::new(TabId(1), VfsPath::Local("/left".into()));
+        left_tab.set_lock_mode(TabLockMode::Locked);
+        let right_tab = TabState::new(TabId(2), VfsPath::Local("/right".into()));
+        let legacy = PersistedTabsLegacy {
+            left_active: 0,
+            right_active: 0,
+            left: vec![left_tab.clone()],
+            right: vec![right_tab.clone()],
+        };
+        let legacy_toml = toml::to_string_pretty(&legacy).unwrap();
+        let parsed: PersistedTabsFile = toml::from_str(&legacy_toml).unwrap();
+        let migrated = parsed.into_persisted();
+        assert_eq!(migrated.version, PersistedTabs::CURRENT_VERSION);
+        assert_eq!(migrated.active_pane, PaneId::SLOT_1);
+        assert_eq!(migrated.last_active_pane, Some(PaneId::SLOT_2));
+        assert_eq!(
+            migrated.pane_tabs(PaneId::SLOT_1).unwrap().tabs[0].lock_mode,
+            TabLockMode::Locked
+        );
+        assert_eq!(
+            migrated.pane_tabs(PaneId::SLOT_2).unwrap().tabs[0].current_path,
+            VfsPath::Local("/right".into())
+        );
+
+        // V2 roundtrip preserves dormant pane slots (#3 / #4).
+        let mut v2 = migrated;
+        v2.active_pane = PaneId::SLOT_3;
+        v2.last_active_pane = Some(PaneId::SLOT_1);
+        v2.panes.insert(
+            PaneId::SLOT_3.as_key(),
+            PersistedPaneTabs {
+                active: 0,
+                tabs: vec![TabState::new(TabId(3), VfsPath::Local("/p3".into()))],
+            },
+        );
+        v2.panes.insert(
+            PaneId::SLOT_4.as_key(),
+            PersistedPaneTabs {
+                active: 0,
+                tabs: vec![TabState::new(TabId(4), VfsPath::Local("/p4".into()))],
+            },
+        );
+        let v2_toml = toml::to_string_pretty(&v2).unwrap();
+        let loaded: PersistedTabsFile = toml::from_str(&v2_toml).unwrap();
+        let roundtrip = loaded.into_persisted();
+        assert_eq!(roundtrip.active_pane, PaneId::SLOT_3);
+        assert_eq!(roundtrip.last_active_pane, Some(PaneId::SLOT_1));
+        assert_eq!(
+            roundtrip.pane_tabs(PaneId::SLOT_4).unwrap().tabs[0].current_path,
+            VfsPath::Local("/p4".into())
+        );
     }
 }

@@ -9,7 +9,7 @@ use gpui::{
 };
 use gpui_component::Root;
 use rc_core::{
-    load_toml_or_default, AppConfig, HotlistConfig, KeymapConfig, PersistedTabs, PortablePaths,
+    load_toml_or_default, AppConfig, HotlistConfig, KeymapConfig, PersistedTabsFile, PortablePaths,
     WindowStartMode,
 };
 use rc_platform::{InstanceMessage, SingleInstanceGuard};
@@ -235,7 +235,7 @@ fn main() {
     let config: AppConfig = load_toml_or_default(&paths.config_file());
     let hotlist: HotlistConfig = load_toml_or_default(&paths.hotlist_file());
     let keymap: KeymapConfig = load_toml_or_default(&paths.keymap_file());
-    let tabs: PersistedTabs = load_toml_or_default(&paths.tabs_file());
+    let tabs = load_toml_or_default::<PersistedTabsFile>(&paths.tabs_file()).into_persisted();
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

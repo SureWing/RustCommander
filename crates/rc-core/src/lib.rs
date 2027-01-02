@@ -37,7 +37,8 @@ pub use sort_filter::{
     sort_entries, sort_entries_with_sizes, QuickFilter, SortDirection, SortField, SortSpec,
 };
 pub use tabs::{
-    PaneTabManager, PersistedTabs, TabCloseResult, TabColor, TabId, TabLockMode, TabState,
+    PaneTabManager, PersistedPaneTabs, PersistedTabs, PersistedTabsFile, PersistedTabsLegacy,
+    TabCloseResult, TabColor, TabId, TabLockMode, TabState,
 };
 pub use transfer::{
     calculate_folder_size, calculate_items_size_with_progress, folder_size_cancellable_sync,
