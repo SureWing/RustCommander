@@ -216,7 +216,16 @@ pub fn hotlist<'a>(app: &App, new_label: &str) -> Element<'a, Message> {
                 row![
                     button(
                         column![
-                            text(format!("★ {}", item.title)).size(12),
+                            row![
+                                crate::widgets::icon::svg_icon(
+                                    crate::widgets::icon::IconName::Star,
+                                    13.0,
+                                    pal.accent,
+                                ),
+                                text(item.title.clone()).size(12),
+                            ]
+                            .spacing(6)
+                            .align_y(iced::Alignment::Center),
                             text(item.path.to_string_lossy().into_owned())
                                 .size(10)
                                 .color(pal.text_muted)

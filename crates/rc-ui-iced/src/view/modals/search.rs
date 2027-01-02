@@ -62,7 +62,21 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 RowKind::Normal
             };
             let line = row![
-                text(if hit.entry.is_dir() { "📁" } else { "📄" }).size(12),
+                crate::widgets::icon::svg_icon(
+                    crate::widgets::icon::entry_icon_name(&hit.entry),
+                    14.0,
+                    if is_sel {
+                        if hit.entry.is_dir() {
+                            pal.folder_icon_on_selected
+                        } else {
+                            pal.text_on_selected
+                        }
+                    } else if hit.entry.is_dir() {
+                        pal.folder_icon
+                    } else {
+                        pal.file_icon
+                    },
+                ),
                 text(hit.entry.name.clone())
                     .size(12)
                     .width(Length::FillPortion(35))

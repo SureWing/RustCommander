@@ -23,7 +23,7 @@ rc-ui = { path = "crates/rc-ui" }
 rc-ui-iced = { path = "crates/rc-ui-iced" }
 
 # UI (strictly confined to rc-ui / rc-app and rc-ui-iced / rc-app-iced)
-iced = { version = "0.14", features = ["tokio", "image", "advanced", "canvas", "sysinfo"] }
+iced = { version = "0.14", features = ["tokio", "image", "svg", "advanced", "canvas", "sysinfo"] }
 gpui = "=0.3.0"
 gpui_platform = { version = "=0.3.0", features = ["font-kit"] }
 gpui-component = "1.2"

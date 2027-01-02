@@ -1,5 +1,5 @@
-//! Bottom status line: selection stats, active transfer/archive progress bars with
-//! pause/cancel buttons, free space, and transient status notes.
+//! 1:1 GPUI replica status bar: `|`-separated stats (selected/total items, free/total space,
+//! transient note) plus compact inline transfer/archive progress bars with accent/danger controls.
 
 use iced::widget::{button, container, progress_bar, row, space, text};
 use iced::{Alignment, Element, Length};
@@ -7,50 +7,65 @@ use rc_core::{t, TextKey, TransferStatus};
 
 use crate::app::App;
 use crate::message::Message;
+use crate::state::layout::STATUS_BAR_HEIGHT;
 use crate::state::UiAction;
 use crate::theme::{self, Palette};
 
 pub fn view(app: &App) -> Element<'_, Message> {
     let locale = app.state.locale();
     let pal = Palette::for_mode(app.state.config.theme);
+    let ui_fs = app.state.config.ui_font_size;
+    let bar_fs = (ui_fs - 1.0).max(10.5);
     let pane = app.state.model.active_pane();
+    let total_items = pane.visible_len();
     let (sel_count, sel_bytes) = pane.selected_stats();
 
-    let summary = if pane.is_loading {
-        t(locale, TextKey::StatusLoading).to_string()
+    let mut parts = Vec::new();
+    if pane.is_loading {
+        parts.push(t(locale, TextKey::StatusLoading).to_string());
     } else if sel_count > 0 {
-        format!(
-            "{} {} · {} {} ({})",
-            pane.visible_len(),
-            t(locale, TextKey::StatusItems),
+        parts.push(format!(
+            "{} {sel_count} / {total_items} {} ({})",
             t(locale, TextKey::StatusSelected),
-            sel_count,
+            t(locale, TextKey::StatusItems),
             super::file_list::format_size(sel_bytes)
-        )
+        ));
     } else {
-        format!("{} {}", pane.visible_len(), t(locale, TextKey::StatusItems))
-    };
-
-    let mut content = row![text(summary)
-        .size(12)
-        .color(pal.text_secondary)
-        .wrapping(text::Wrapping::None)]
-    .spacing(10)
-    .align_y(Alignment::Center);
-
-    if !pane.quick_filter().is_empty() {
-        content = content.push(
-            text(format!(
-                "{}: {}",
-                t(locale, TextKey::StatusFilterPrefix),
-                pane.quick_filter()
-            ))
-            .size(12)
-            .color(pal.accent),
-        );
+        parts.push(format!("{total_items} {}", t(locale, TextKey::StatusItems)));
     }
 
-    // Active transfer progress bar
+    if let Some(cur_local) = pane.current_path().as_local() {
+        let matching_drive = app
+            .state
+            .drives
+            .iter()
+            .filter(|d| cur_local.starts_with(&d.path))
+            .max_by_key(|d| d.path.as_os_str().len());
+        if let Some(drv) = matching_drive {
+            if let (Some(free), Some(total)) = (drv.free_bytes, drv.total_bytes) {
+                parts.push(format!(
+                    "{} {} / {}",
+                    t(locale, TextKey::StatusFreeSpace),
+                    super::file_list::format_size(free),
+                    super::file_list::format_size(total)
+                ));
+            }
+        }
+    }
+
+    if let Some(status) = &app.state.status {
+        if !status.is_empty() {
+            parts.push(status.clone());
+        }
+    }
+
+    let mut content = row![text(parts.join("  |  "))
+        .size(bar_fs)
+        .color(pal.text_secondary)
+        .wrapping(text::Wrapping::None)]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
     if let Some(act) = &app.state.transfer.active {
         let p = &act.progress;
         let pct = if p.bytes_total > 0 {
@@ -68,25 +83,38 @@ pub fn view(app: &App) -> Element<'_, Message> {
             t(locale, TextKey::Pause)
         };
         let status_txt = if q_len > 0 {
-            format!("{}/{} · {speed}/s · +{q_len}", p.files_done, p.files_total)
+            format!(
+                "({}/{}) {:.0}% ({speed}/s) (+{q_len} {})",
+                p.files_done,
+                p.files_total,
+                pct,
+                t(locale, TextKey::StatusQueuePending)
+            )
         } else {
-            format!("{}/{} · {speed}/s", p.files_done, p.files_total)
+            format!(
+                "({}/{}) {:.0}% ({speed}/s)",
+                p.files_done, p.files_total, pct
+            )
         };
         content = content
             .push(space::horizontal())
-            .push(text(status_txt).size(11).color(pal.text_primary))
-            .push(progress_bar(0.0..=100.0, pct).girth(8).length(140))
+            .push(text(status_txt).size(bar_fs).color(pal.text_secondary))
+            .push(progress_bar(0.0..=100.0, pct).girth(6).length(108))
             .push(
-                button(text(pause_label).size(11))
-                    .padding([1, 6])
-                    .style(theme::flat_button)
+                button(text(pause_label).size(bar_fs).color(pal.accent))
+                    .padding([0, 4])
+                    .style(theme::gpui_ghost_button)
                     .on_press(Message::Action(UiAction::PauseOrResumeTransfer)),
             )
             .push(
-                button(text(t(locale, TextKey::Cancel)).size(11))
-                    .padding([1, 6])
-                    .style(theme::danger_button)
-                    .on_press(Message::Action(UiAction::CancelTransfer)),
+                button(
+                    text(t(locale, TextKey::Cancel))
+                        .size(bar_fs)
+                        .color(pal.danger),
+                )
+                .padding([0, 4])
+                .style(theme::gpui_ghost_button)
+                .on_press(Message::Action(UiAction::CancelTransfer)),
             );
     } else if let Some(arch) = &app.state.transfer.active_archive {
         let p = &arch.progress;
@@ -106,32 +134,37 @@ pub fn view(app: &App) -> Element<'_, Message> {
             .push(space::horizontal())
             .push(
                 text(format!(
-                    "{verb}: {} ({}/{})",
-                    p.archive_name, p.files_done, p.files_total
+                    "{verb} {} ({}/{}): {:.0}%",
+                    p.archive_name, p.files_done, p.files_total, pct
                 ))
-                .size(11)
-                .color(pal.text_primary),
+                .size(bar_fs)
+                .color(pal.text_secondary),
             )
-            .push(progress_bar(0.0..=100.0, pct).girth(8).length(120))
+            .push(progress_bar(0.0..=100.0, pct).girth(6).length(108))
             .push(
-                button(text(t(locale, TextKey::Cancel)).size(11))
-                    .padding([1, 6])
-                    .style(theme::danger_button)
-                    .on_press(Message::Action(UiAction::CancelArchive)),
+                button(
+                    text(t(locale, TextKey::Cancel))
+                        .size(bar_fs)
+                        .color(pal.danger),
+                )
+                .padding([0, 4])
+                .style(theme::gpui_ghost_button)
+                .on_press(Message::Action(UiAction::CancelArchive)),
             );
-    } else {
-        let status = app.state.status.clone().unwrap_or_default();
-        content = content.push(space::horizontal()).push(
-            text(status)
-                .size(11)
-                .color(pal.text_muted)
-                .wrapping(text::Wrapping::None),
-        );
     }
 
-    container(content)
-        .padding([3, 8])
-        .width(Length::Fill)
-        .style(theme::bar)
-        .into()
+    iced::widget::column![
+        container("")
+            .width(Length::Fill)
+            .height(1)
+            .style(theme::hairline),
+        container(content)
+            .padding([0, 10])
+            .width(Length::Fill)
+            .height(Length::Fixed(STATUS_BAR_HEIGHT - 1.0))
+            .align_y(Alignment::Center)
+            .style(theme::bar),
+    ]
+    .width(Length::Fill)
+    .into()
 }

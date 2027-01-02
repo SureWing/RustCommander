@@ -2,7 +2,7 @@
 //! quick filter bar, cut dimming, hit-test modes, and context menus.
 
 use iced::widget::{
-    button, column, container, image, mouse_area, row, scrollable, space, text, text_input, Id,
+    button, column, container, image, mouse_area, row, scrollable, space, text, Id,
 };
 use iced::{Alignment, Element, Length};
 use rc_core::{
@@ -16,7 +16,7 @@ use crate::message::{Message, ViewEvent};
 use crate::state::layout::{COLUMN_GRIP_WIDTH, LIST_HEADER_HEIGHT};
 use crate::state::{drive_kind_label, ContextMenuKind, DropTarget, GestureState, Point2, UiAction};
 use crate::theme::{self, Palette, RowKind};
-use crate::widgets::icon::fallback_glyph;
+use crate::widgets::icon::{entry_icon_name, svg_icon, IconName};
 use crate::widgets::virtual_list::visible_range;
 
 pub fn scroll_id(pane: PaneId) -> Id {
@@ -62,37 +62,47 @@ pub fn view(app: &App, pane: PaneId) -> Element<'_, Message> {
 
     let (table_w, name_col_w) = crate::state::layout::list_table_width(&app.state, pane);
 
-    // Sortable column header
+    // Sortable column header (GPUI uses ` ↑` / ` ↓`)
     let arrow = |field: SortField| -> &'static str {
         if state.sort_spec.field == field {
             if state.sort_spec.direction == SortDirection::Asc {
-                " ▲"
+                " ↑"
             } else {
-                " ▼"
+                " ↓"
             }
         } else {
             ""
         }
     };
 
+    let name_hdr_color = if state.sort_spec.field == SortField::Name {
+        pal.text_primary
+    } else {
+        pal.text_secondary
+    };
     let mut header_row = row![button(
         text(format!(
             "{}{}",
-            t(locale, TextKey::ColName),
+            if is_drives {
+                t(locale, TextKey::DrivesSection)
+            } else {
+                t(locale, TextKey::ColName)
+            },
             arrow(SortField::Name)
         ))
-        .size(11)
+        .size((list_fs - 1.5).max(10.0))
+        .color(name_hdr_color)
         .wrapping(text::Wrapping::None)
     )
     .padding([2, 4])
     .width(Length::Fixed(name_col_w))
-    .style(theme::menu_item_button)
+    .style(theme::gpui_ghost_button)
     .on_press(Message::Action(UiAction::SortBy {
         pane,
         field: SortField::Name,
     }))]
     .spacing(4)
-    .padding([2, 6])
+    .padding([0, 6])
     .align_y(Alignment::Center);
 
     if is_drives {
@@ -147,35 +157,50 @@ pub fn view(app: &App, pane: PaneId) -> Element<'_, Message> {
             }
             let w = col_cfg.column_width(col);
             let field = col.sort_field();
-            let label = text(format!("{}{}", column_title(locale, col), arrow(field)))
-                .size(11)
+            let is_sorted = state.sort_spec.field == field;
+            let hdr_color = if is_sorted {
+                pal.text_primary
+            } else {
+                pal.text_secondary
+            };
+            let is_right = col == ColumnKind::Size;
+            let mut label = text(format!("{}{}", column_title(locale, col), arrow(field)))
+                .size((list_fs - 1.5).max(10.0))
+                .color(hdr_color)
                 .wrapping(text::Wrapping::None);
-            // The resize grip is a *nested* mouse area: it captures the press
-            // before the surrounding cell sees it, so a drag starting on the
-            // grip resizes the column while a drag starting on the label
-            // reorders it. (An `iced` mouse area never receives the press of
-            // a child that captured the event.)
+            if is_right {
+                label = label
+                    .width(Length::Fill)
+                    .align_x(iced::alignment::Horizontal::Right);
+            }
+            // The resize grip is a *nested* mouse area with a 1px vertical hairline
+            // matching GPUI's `hdr-rsz` separator.
             let grip = mouse_area(
-                container(text(""))
+                container(container("").width(1).height(12).style(theme::hairline))
                     .width(Length::Fixed(COLUMN_GRIP_WIDTH))
-                    .height(Length::Fixed(LIST_HEADER_HEIGHT - 8.0)),
+                    .height(Length::Fixed(LIST_HEADER_HEIGHT - 8.0))
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center),
             )
+            .interaction(iced::mouse::Interaction::ResizingHorizontally)
             .on_press(Message::Action(UiAction::GestureStartColumnResize {
                 pane,
                 col,
                 origin_x: 0.0,
             }));
+            let cell_row = if is_right {
+                row![label, grip].spacing(2).align_y(Alignment::Center)
+            } else {
+                row![label, space::horizontal(), grip].align_y(Alignment::Center)
+            };
             header_row = header_row.push(
-                mouse_area(
-                    container(row![label, space::horizontal(), grip].align_y(Alignment::Center))
-                        .padding([2, 4])
-                        .width(Length::Fixed(w)),
-                )
-                .on_press(Message::Action(UiAction::GestureStartColumnDrag {
-                    pane,
-                    col,
-                    origin_x: 0.0,
-                })),
+                mouse_area(container(cell_row).padding([0, 4]).width(Length::Fixed(w))).on_press(
+                    Message::Action(UiAction::GestureStartColumnDrag {
+                        pane,
+                        col,
+                        origin_x: 0.0,
+                    }),
+                ),
             );
         }
     }
@@ -199,49 +224,14 @@ pub fn view(app: &App, pane: PaneId) -> Element<'_, Message> {
         position: Point2::new(260.0, 110.0),
     }));
 
-    // Quick filter bar (shown when non-empty or opened via `/`)
-    let q_val = state.quick_filter();
-    let filter_bar: Option<Element<'_, Message>> = if app.state.is_quick_filter_visible(pane) {
-        Some(
-            container(
-                row![
-                    text(t(locale, TextKey::StatusFilterPrefix))
-                        .size(11)
-                        .color(pal.accent),
-                    text_input(t(locale, TextKey::SmartFilterPlaceholder), q_val)
-                        .id(quick_filter_id(pane))
-                        .size(12)
-                        .padding([2, 6])
-                        .on_input(move |s| {
-                            Message::Action(UiAction::SetQuickFilter { pane, query: s })
-                        }),
-                    button(text("×").size(12))
-                        .padding([1, 6])
-                        .style(theme::flat_button)
-                        .on_press(Message::Action(UiAction::ClearQuickFilter(pane))),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center),
-            )
-            .padding([3, 6])
-            .width(Length::Fill)
-            .style(theme::bar)
-            .into(),
-        )
-    } else {
-        None
-    };
-
     if let Some(err) = &state.last_error {
-        let mut col_el = column![header];
-        if let Some(fb) = filter_bar {
-            col_el = col_el.push(fb);
-        }
-        return col_el
-            .push(container(text(err.clone()).size(12).color(pal.danger)).padding(12))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into();
+        return column![
+            header,
+            container(text(err.clone()).size(12).color(pal.danger)).padding(12),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into();
     }
 
     let hover_subfolder = match &app.state.gesture {
@@ -285,22 +275,39 @@ pub fn view(app: &App, pane: PaneId) -> Element<'_, Message> {
                 .filter(|(dir, _)| dir == &entry.path)
                 .map(|(_, is_copy)| *is_copy);
 
+            let row_icon_sz = (list_fs + 2.0).min(row_h - 6.0).max(12.0);
+            let is_active_sel = selected && pane_active;
+            let icon_color = if is_active_sel {
+                if is_drives || !entry.is_dir() {
+                    pal.text_on_selected
+                } else {
+                    pal.folder_icon_on_selected
+                }
+            } else if is_drives {
+                pal.accent
+            } else if entry.is_dir() {
+                pal.folder_icon
+            } else {
+                pal.file_icon
+            };
+            let icon_name = if is_drives {
+                IconName::HardDrive
+            } else {
+                entry_icon_name(entry)
+            };
             let icon_key =
                 rc_platform::native_icon_cache_key(&entry.path, entry.is_dir(), &entry.extension);
-            let icon_el: Element<'_, Message> = if app.state.config.use_native_icons {
+            let icon_el: Element<'_, Message> = if app.state.config.use_native_icons && !is_drives {
                 if let Some(handle) = app.icon_cache.get(&icon_key) {
-                    image(handle.clone()).width(16).height(16).into()
-                } else {
-                    text(fallback_glyph(entry.is_dir(), &entry.extension))
-                        .size(13)
-                        .width(18)
+                    image(handle.clone())
+                        .width(row_icon_sz)
+                        .height(row_icon_sz)
                         .into()
+                } else {
+                    svg_icon(icon_name, row_icon_sz, icon_color).into()
                 }
             } else {
-                text(fallback_glyph(entry.is_dir(), &entry.extension))
-                    .size(13)
-                    .width(18)
-                    .into()
+                svg_icon(icon_name, row_icon_sz, icon_color).into()
             };
 
             let display_name = if ext_separate && !entry.is_dir() && !entry.extension.is_empty() {
@@ -308,18 +315,26 @@ pub fn view(app: &App, pane: PaneId) -> Element<'_, Message> {
             } else {
                 &entry.name
             };
-            let prefix = if is_cut { "✂ " } else { "" };
-            let name_txt = format!("{prefix}{display_name}");
+            let name_color = if is_active_sel {
+                pal.text_on_selected
+            } else {
+                pal.text_primary
+            };
             let name_txt_el = {
-                let mut el = text(name_txt).size(list_fs).wrapping(text::Wrapping::None);
+                let mut el = text(display_name)
+                    .size(list_fs)
+                    .color(name_color)
+                    .wrapping(text::Wrapping::None);
                 if let Some(f) = list_font {
                     el = el.font(f);
                 }
                 el
             };
-            let name_el = row![icon_el, name_txt_el]
-                .spacing(5)
-                .align_y(Alignment::Center);
+            let mut name_row = row![icon_el].spacing(6).align_y(Alignment::Center);
+            if is_cut {
+                name_row = name_row.push(svg_icon(IconName::Scissors, 12.0, pal.text_muted));
+            }
+            let name_el = name_row.push(name_txt_el);
 
             let mut row_cells = row![].spacing(4).align_y(Alignment::Center);
             if hit_name_only {
@@ -386,10 +401,47 @@ pub fn view(app: &App, pane: PaneId) -> Element<'_, Message> {
                         state.folder_sizes.get(&entry.path).copied(),
                         locale,
                     );
+                    let (fs, col_color, align_right) = match col {
+                        ColumnKind::Size => (
+                            (list_fs - 1.0).max(10.0),
+                            if is_active_sel {
+                                pal.text_on_selected_muted
+                            } else {
+                                pal.text_secondary
+                            },
+                            true,
+                        ),
+                        ColumnKind::Extension | ColumnKind::Type => (
+                            (list_fs - 1.0).max(10.0),
+                            if is_active_sel {
+                                pal.text_on_selected_muted
+                            } else {
+                                pal.text_secondary
+                            },
+                            false,
+                        ),
+                        ColumnKind::Modified
+                        | ColumnKind::Created
+                        | ColumnKind::Accessed
+                        | ColumnKind::Attributes
+                        | ColumnKind::ParentPath => (
+                            (list_fs - 1.5).max(10.0),
+                            if is_active_sel {
+                                pal.text_on_selected_muted
+                            } else {
+                                pal.text_muted
+                            },
+                            false,
+                        ),
+                    };
                     let mut el = text(cell_txt)
-                        .size((list_fs - 1.0).max(10.0))
+                        .size(fs)
+                        .color(col_color)
                         .wrapping(text::Wrapping::None)
-                        .width(w);
+                        .width(Length::Fixed(w));
+                    if align_right {
+                        el = el.align_x(iced::alignment::Horizontal::Right);
+                    }
                     if let Some(f) = list_font {
                         el = el.font(f);
                     }
@@ -398,15 +450,39 @@ pub fn view(app: &App, pane: PaneId) -> Element<'_, Message> {
             }
 
             let alt = index % 2 == 1;
-            let row_box = container(row_cells)
+            let row_inner = container(row_cells)
                 .padding([0, 6])
                 .height(row_h)
                 .width(Length::Fixed(table_w))
                 .align_y(Alignment::Center)
                 .style(move |th| theme::row_ex(th, kind, pane_active, alt, is_cut, drop_mode));
+            // 2.5px left accent stripe on unfocused-selection cursor row (GPUI parity).
+            let row_box: Element<'_, Message> = if kind == RowKind::Cursor && pane_active {
+                iced::widget::stack![
+                    row_inner,
+                    container(
+                        container("")
+                            .width(2.5)
+                            .height(Length::Fixed((row_h - 4.0).max(8.0)))
+                            .style(move |_| container::Style {
+                                background: Some(iced::Background::Color(pal.accent)),
+                                border: iced::Border {
+                                    radius: 999.0.into(),
+                                    ..iced::Border::default()
+                                },
+                                ..container::Style::default()
+                            }),
+                    )
+                    .height(row_h)
+                    .align_y(Alignment::Center),
+                ]
+                .into()
+            } else {
+                row_inner.into()
+            };
 
             if hit_name_only {
-                row_box.into()
+                row_box
             } else {
                 mouse_area(row_box)
                     .on_press(Message::Action(UiAction::GesturePressRow {
@@ -487,14 +563,7 @@ pub fn view(app: &App, pane: PaneId) -> Element<'_, Message> {
     .width(Length::Fill)
     .height(Length::Fill);
 
-    let mut out = column![];
-    if let Some(fb) = filter_bar {
-        out = out.push(fb);
-    }
-    out.push(table)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
+    table.into()
 }
 
 fn format_column_cell(

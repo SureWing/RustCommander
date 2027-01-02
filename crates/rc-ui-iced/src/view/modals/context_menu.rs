@@ -11,19 +11,41 @@ use crate::message::Message;
 use crate::state::{ContextMenuKind, Point2, UiAction};
 use crate::theme::{self, Palette};
 use crate::view::file_list::column_title;
+use crate::widgets::icon::{svg_icon, IconName};
 
-fn item<'a>(label: String, action: UiAction, close_first: bool) -> Element<'a, Message> {
+fn item_icon<'a>(
+    icon: Option<IconName>,
+    icon_color: iced::Color,
+    label: String,
+    action: UiAction,
+    close_first: bool,
+) -> Element<'a, Message> {
     let msg = if close_first {
         Message::Action(UiAction::MenuInvoke(Box::new(action)))
     } else {
         Message::Action(action)
     };
-    button(text(label).size(12).wrapping(text::Wrapping::None))
+    let content: Element<'_, Message> = if let Some(ic) = icon {
+        iced::widget::row![
+            svg_icon(ic, 13.0, icon_color),
+            text(label).size(12).wrapping(text::Wrapping::None),
+        ]
+        .spacing(8)
+        .align_y(iced::Alignment::Center)
+        .into()
+    } else {
+        text(label).size(12).wrapping(text::Wrapping::None).into()
+    };
+    button(content)
         .width(Length::Fill)
         .padding([5, 10])
         .style(theme::menu_item_button)
         .on_press(msg)
         .into()
+}
+
+fn item<'a>(label: String, action: UiAction, close_first: bool) -> Element<'a, Message> {
+    item_icon(None, iced::Color::TRANSPARENT, label, action, close_first)
 }
 
 pub fn context_menu<'a>(app: &App, pane: PaneId, kind: &ContextMenuKind) -> Element<'a, Message> {
@@ -35,7 +57,13 @@ pub fn context_menu<'a>(app: &App, pane: PaneId, kind: &ContextMenuKind) -> Elem
         ContextMenuKind::Item { target, is_dir } => {
             let t_path = target.clone();
             let dir_flag = *is_dir;
-            col = col.push(item(
+            col = col.push(item_icon(
+                Some(if dir_flag {
+                    IconName::FolderOpen
+                } else {
+                    IconName::ExternalLink
+                }),
+                pal.text_secondary,
                 t(locale, TextKey::CtxOpen).into(),
                 if dir_flag {
                     UiAction::NavigatePane {
@@ -48,7 +76,9 @@ pub fn context_menu<'a>(app: &App, pane: PaneId, kind: &ContextMenuKind) -> Elem
                 true,
             ));
             if dir_flag {
-                col = col.push(item(
+                col = col.push(item_icon(
+                    Some(IconName::Plus),
+                    pal.text_secondary,
                     t(locale, TextKey::CtxOpenInNewTab).into(),
                     UiAction::NewTabAt {
                         pane,
@@ -56,7 +86,9 @@ pub fn context_menu<'a>(app: &App, pane: PaneId, kind: &ContextMenuKind) -> Elem
                     },
                     true,
                 ));
-                col = col.push(item(
+                col = col.push(item_icon(
+                    Some(IconName::Columns2),
+                    pal.text_secondary,
                     t(locale, TextKey::CtxOpenInOppositePane).into(),
                     UiAction::NavigatePane {
                         pane: pane.opposite(),
@@ -66,28 +98,38 @@ pub fn context_menu<'a>(app: &App, pane: PaneId, kind: &ContextMenuKind) -> Elem
                 ));
             }
             col = col.push(rule::horizontal(1));
-            col = col.push(item(
+            col = col.push(item_icon(
+                Some(IconName::Copy),
+                pal.text_secondary,
                 t(locale, TextKey::CtxCopyToOpposite).into(),
                 UiAction::CopyToOpposite,
                 true,
             ));
-            col = col.push(item(
+            col = col.push(item_icon(
+                Some(IconName::ArrowRight),
+                pal.text_secondary,
                 t(locale, TextKey::CtxMoveToOpposite).into(),
                 UiAction::MoveToOpposite,
                 true,
             ));
-            col = col.push(item(
+            col = col.push(item_icon(
+                Some(IconName::ClipboardCopy),
+                pal.text_secondary,
                 t(locale, TextKey::CtxClipCopy).into(),
                 UiAction::ClipboardCopyOrCut(ClipboardOp::Copy),
                 true,
             ));
-            col = col.push(item(
+            col = col.push(item_icon(
+                Some(IconName::Scissors),
+                pal.text_secondary,
                 t(locale, TextKey::CtxClipCut).into(),
                 UiAction::ClipboardCopyOrCut(ClipboardOp::Cut),
                 true,
             ));
             col = col.push(rule::horizontal(1));
-            col = col.push(item(
+            col = col.push(item_icon(
+                Some(IconName::FileArchive),
+                pal.text_secondary,
                 t(locale, TextKey::CtxCompressZip).into(),
                 UiAction::CompressToZip {
                     pane,
@@ -96,7 +138,9 @@ pub fn context_menu<'a>(app: &App, pane: PaneId, kind: &ContextMenuKind) -> Elem
                 true,
             ));
             if detect_archive_format(&t_path).is_some() {
-                col = col.push(item(
+                col = col.push(item_icon(
+                    Some(IconName::FolderOpen),
+                    pal.text_secondary,
                     t(locale, TextKey::CtxExtractHere).into(),
                     UiAction::ExtractArchive {
                         archive_path: t_path.clone(),
@@ -104,7 +148,9 @@ pub fn context_menu<'a>(app: &App, pane: PaneId, kind: &ContextMenuKind) -> Elem
                     },
                     true,
                 ));
-                col = col.push(item(
+                col = col.push(item_icon(
+                    Some(IconName::FolderPlus),
+                    pal.text_secondary,
                     t(locale, TextKey::CtxExtractToFolder).into(),
                     UiAction::ExtractArchive {
                         archive_path: t_path.clone(),
@@ -114,7 +160,9 @@ pub fn context_menu<'a>(app: &App, pane: PaneId, kind: &ContextMenuKind) -> Elem
                 ));
             }
             col = col.push(rule::horizontal(1));
-            col = col.push(item(
+            col = col.push(item_icon(
+                Some(IconName::Pencil),
+                pal.text_secondary,
                 t(locale, TextKey::CtxRename).into(),
                 UiAction::OpenRenameModalFor {
                     pane,
@@ -123,7 +171,9 @@ pub fn context_menu<'a>(app: &App, pane: PaneId, kind: &ContextMenuKind) -> Elem
                 },
                 true,
             ));
-            col = col.push(item(
+            col = col.push(item_icon(
+                Some(IconName::Trash),
+                pal.warning,
                 t(locale, TextKey::CtxDelete).into(),
                 UiAction::RequestDeletePaths {
                     pane,
@@ -132,7 +182,9 @@ pub fn context_menu<'a>(app: &App, pane: PaneId, kind: &ContextMenuKind) -> Elem
                 },
                 true,
             ));
-            col = col.push(item(
+            col = col.push(item_icon(
+                Some(IconName::TriangleAlert),
+                pal.danger,
                 t(locale, TextKey::CtxPermanentDelete).into(),
                 UiAction::RequestDeletePaths {
                     pane,
@@ -142,7 +194,9 @@ pub fn context_menu<'a>(app: &App, pane: PaneId, kind: &ContextMenuKind) -> Elem
                 true,
             ));
             col = col.push(rule::horizontal(1));
-            col = col.push(item(
+            col = col.push(item_icon(
+                Some(IconName::ChartPie),
+                pal.text_secondary,
                 t(locale, TextKey::BtnFolderSize).into(),
                 UiAction::OpenFolderSize {
                     pane,
@@ -150,7 +204,9 @@ pub fn context_menu<'a>(app: &App, pane: PaneId, kind: &ContextMenuKind) -> Elem
                 },
                 true,
             ));
-            col = col.push(item(
+            col = col.push(item_icon(
+                Some(IconName::Info),
+                pal.text_secondary,
                 t(locale, TextKey::CtxProperties).into(),
                 UiAction::OpenProperties {
                     pane,
@@ -159,7 +215,9 @@ pub fn context_menu<'a>(app: &App, pane: PaneId, kind: &ContextMenuKind) -> Elem
                 true,
             ));
             if cfg!(windows) {
-                col = col.push(item(
+                col = col.push(item_icon(
+                    Some(IconName::ExternalLink),
+                    pal.text_secondary,
                     t(locale, TextKey::CtxSendTo).into(),
                     UiAction::OpenSendToMenu {
                         pane,
@@ -168,7 +226,9 @@ pub fn context_menu<'a>(app: &App, pane: PaneId, kind: &ContextMenuKind) -> Elem
                     },
                     true,
                 ));
-                col = col.push(item(
+                col = col.push(item_icon(
+                    Some(IconName::Settings),
+                    pal.text_secondary,
                     t(locale, TextKey::BtnSystemMenu).into(),
                     UiAction::OpenNativeContextMenu {
                         pane,
@@ -184,7 +244,9 @@ pub fn context_menu<'a>(app: &App, pane: PaneId, kind: &ContextMenuKind) -> Elem
                 } else {
                     TextKey::CtxOpenInFileManager
                 };
-                col = col.push(item(
+                col = col.push(item_icon(
+                    Some(IconName::FolderOpen),
+                    pal.text_secondary,
                     t(locale, reveal_key).into(),
                     UiAction::RevealInSystem(t_path),
                     true,
@@ -192,17 +254,23 @@ pub fn context_menu<'a>(app: &App, pane: PaneId, kind: &ContextMenuKind) -> Elem
             }
         }
         ContextMenuKind::BlankArea => {
-            col = col.push(item(
+            col = col.push(item_icon(
+                Some(IconName::ClipboardPaste),
+                pal.text_secondary,
                 t(locale, TextKey::CtxClipPaste).into(),
                 UiAction::ClipboardPaste,
                 true,
             ));
-            col = col.push(item(
+            col = col.push(item_icon(
+                Some(IconName::FolderPlus),
+                pal.text_secondary,
                 t(locale, TextKey::CtxNewFolder).into(),
                 UiAction::OpenNewItemModal { pane, is_dir: true },
                 true,
             ));
-            col = col.push(item(
+            col = col.push(item_icon(
+                Some(IconName::FilePlus),
+                pal.text_secondary,
                 t(locale, TextKey::CtxNewFile).into(),
                 UiAction::OpenNewItemModal {
                     pane,
@@ -211,27 +279,37 @@ pub fn context_menu<'a>(app: &App, pane: PaneId, kind: &ContextMenuKind) -> Elem
                 true,
             ));
             col = col.push(rule::horizontal(1));
-            col = col.push(item(
+            col = col.push(item_icon(
+                Some(IconName::RefreshCw),
+                pal.text_secondary,
                 t(locale, TextKey::CtxRefresh).into(),
                 UiAction::Refresh(pane),
                 true,
             ));
-            col = col.push(item(
+            col = col.push(item_icon(
+                Some(IconName::Eye),
+                pal.text_secondary,
                 t(locale, TextKey::CtxShowHidden).into(),
                 UiAction::ToggleHidden,
                 true,
             ));
-            col = col.push(item(
+            col = col.push(item_icon(
+                Some(IconName::ClipboardCopy),
+                pal.text_secondary,
                 t(locale, TextKey::CtxCopyCurrentPath).into(),
                 UiAction::CopyCurrentPath(pane),
                 true,
             ));
-            col = col.push(item(
+            col = col.push(item_icon(
+                Some(IconName::Star),
+                pal.text_secondary,
                 t(locale, TextKey::CtxAddToHotlist).into(),
                 UiAction::AddCurrentToHotlist(pane),
                 true,
             ));
-            col = col.push(item(
+            col = col.push(item_icon(
+                Some(IconName::SquareTerminal),
+                pal.text_secondary,
                 t(locale, TextKey::BtnOpenTerminal).into(),
                 UiAction::OpenTerminalAt(pane),
                 true,
@@ -270,17 +348,23 @@ pub fn context_menu<'a>(app: &App, pane: PaneId, kind: &ContextMenuKind) -> Elem
                 .get(idx)
                 .map(|t| t.lock_mode)
                 .unwrap_or(TabLockMode::Unlocked);
-            col = col.push(item(
+            col = col.push(item_icon(
+                Some(IconName::Plus),
+                pal.text_secondary,
                 t(locale, TextKey::CtxNewTab).into(),
                 UiAction::NewTab(pane),
                 true,
             ));
-            col = col.push(item(
+            col = col.push(item_icon(
+                Some(IconName::CopyPlus),
+                pal.text_secondary,
                 t(locale, TextKey::CtxDuplicateTab).into(),
                 UiAction::DuplicateTab { pane, index: idx },
                 true,
             ));
-            col = col.push(item(
+            col = col.push(item_icon(
+                Some(IconName::Pencil),
+                pal.text_secondary,
                 t(locale, TextKey::BtnSetAlias).into(),
                 UiAction::OpenTabAliasModal {
                     pane,
@@ -297,7 +381,9 @@ pub fn context_menu<'a>(app: &App, pane: PaneId, kind: &ContextMenuKind) -> Elem
             ));
             col = col.push(rule::horizontal(1));
             if lock_mode == TabLockMode::Unlocked {
-                col = col.push(item(
+                col = col.push(item_icon(
+                    Some(IconName::Lock),
+                    pal.warning,
                     t(locale, TextKey::BtnLockTab).into(),
                     UiAction::SetTabLockMode {
                         pane,
@@ -306,7 +392,9 @@ pub fn context_menu<'a>(app: &App, pane: PaneId, kind: &ContextMenuKind) -> Elem
                     },
                     true,
                 ));
-                col = col.push(item(
+                col = col.push(item_icon(
+                    Some(IconName::LockOpen),
+                    pal.accent,
                     t(locale, TextKey::BtnLockAllowDir).into(),
                     UiAction::SetTabLockMode {
                         pane,
@@ -316,7 +404,9 @@ pub fn context_menu<'a>(app: &App, pane: PaneId, kind: &ContextMenuKind) -> Elem
                     true,
                 ));
             } else {
-                col = col.push(item(
+                col = col.push(item_icon(
+                    Some(IconName::LockOpen),
+                    pal.text_secondary,
                     t(locale, TextKey::BtnUnlockTab).into(),
                     UiAction::SetTabLockMode {
                         pane,
@@ -327,7 +417,9 @@ pub fn context_menu<'a>(app: &App, pane: PaneId, kind: &ContextMenuKind) -> Elem
                 ));
             }
             col = col.push(rule::horizontal(1));
-            col = col.push(item(
+            col = col.push(item_icon(
+                Some(IconName::X),
+                pal.text_secondary,
                 t(locale, TextKey::CtxCloseOtherTabs).into(),
                 UiAction::CloseOtherTabs {
                     pane,
@@ -335,7 +427,9 @@ pub fn context_menu<'a>(app: &App, pane: PaneId, kind: &ContextMenuKind) -> Elem
                 },
                 true,
             ));
-            col = col.push(item(
+            col = col.push(item_icon(
+                Some(IconName::ArrowRight),
+                pal.text_secondary,
                 t(locale, TextKey::CtxCloseTabsRight).into(),
                 UiAction::CloseTabsToRight {
                     pane,
@@ -343,7 +437,9 @@ pub fn context_menu<'a>(app: &App, pane: PaneId, kind: &ContextMenuKind) -> Elem
                 },
                 true,
             ));
-            col = col.push(item(
+            col = col.push(item_icon(
+                Some(IconName::X),
+                pal.danger,
                 t(locale, TextKey::BtnCloseTab).into(),
                 UiAction::RequestCloseTab { pane, index: idx },
                 true,
@@ -358,16 +454,36 @@ pub fn context_menu<'a>(app: &App, pane: PaneId, kind: &ContextMenuKind) -> Elem
             let col_cfg = app.state.config.columns(pane);
             for &c in &ColumnKind::ALL {
                 let visible = col_cfg.is_column_visible(c);
-                let mark = if visible { "✓ " } else { "   " };
-                col = col.push(item(
-                    format!("{mark}{}", column_title(locale, c)),
-                    UiAction::SetColumnVisible {
+                let mark_el: Element<'_, Message> = if visible {
+                    crate::widgets::icon::svg_icon(
+                        crate::widgets::icon::IconName::Check,
+                        12.0,
+                        pal.accent,
+                    )
+                    .into()
+                } else {
+                    iced::widget::container("").width(12).height(12).into()
+                };
+                col = col.push(
+                    button(
+                        iced::widget::row![
+                            mark_el,
+                            text(column_title(locale, c))
+                                .size(12)
+                                .wrapping(text::Wrapping::None),
+                        ]
+                        .spacing(6)
+                        .align_y(iced::Alignment::Center),
+                    )
+                    .width(Length::Fill)
+                    .padding([5, 10])
+                    .style(theme::menu_item_button)
+                    .on_press(Message::Action(UiAction::SetColumnVisible {
                         pane,
                         col: c,
                         visible: !visible,
-                    },
-                    false,
-                ));
+                    })),
+                );
             }
         }
     }

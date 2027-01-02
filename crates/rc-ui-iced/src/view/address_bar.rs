@@ -1,7 +1,8 @@
-//! Clickable breadcrumb path bar with collapsed segments, Windows Prefix+RootDir
-//! merging, drives shortcut, and edit button.
+//! 1:1 GPUI replica breadcrumb address bar: per-pane Back/Forward/Up SVG buttons,
+//! `This PC` root with HardDrive icon, `>` separated segments, clickable blank space
+//! to open text editor, and trailing Copy Path / Terminal buttons.
 
-use iced::widget::{button, container, row, scrollable, text};
+use iced::widget::{button, column, container, mouse_area, row, scrollable, text};
 use iced::{Alignment, Element, Length};
 use rc_core::{breadcrumb_segments, collapse_breadcrumb_segments, t, PaneId, TextKey};
 use rc_vfs::VfsPath;
@@ -11,64 +12,124 @@ use crate::message::Message;
 use crate::state::layout::ADDRESS_BAR_HEIGHT;
 use crate::state::UiAction;
 use crate::theme::{self, Palette};
+use crate::widgets::icon::{svg_icon, IconName};
 
 pub fn view(app: &App, pane: PaneId) -> Element<'_, Message> {
     let locale = app.state.locale();
     let pal = Palette::for_mode(app.state.config.theme);
-    let current = app.state.pane(pane).current_path();
+    let ui_fs = app.state.config.ui_font_size;
+    let nav_icon_sz = ui_fs.max(12.0);
+    let pane_active = app.state.model.active == pane;
+    let p_state = app.state.pane(pane);
+    let current = p_state.current_path();
+    let can_back = p_state.tabs.can_go_back();
+    let can_fwd = p_state.tabs.can_go_forward();
+    let is_drives = matches!(current, VfsPath::Drives);
 
-    let mut bar_row = row![].spacing(2).align_y(Alignment::Center);
+    let nav_btn = |icon: IconName, enabled: bool, action: UiAction| -> Element<'_, Message> {
+        let color = if enabled {
+            pal.text_primary
+        } else {
+            pal.text_muted
+        };
+        let mut b = button(svg_icon(icon, nav_icon_sz, color))
+            .padding(3)
+            .style(theme::gpui_ghost_button);
+        if enabled {
+            b = b.on_press(Message::Action(action));
+        }
+        b.into()
+    };
 
-    // Quick "This PC" / Drives button
-    bar_row = bar_row.push(
-        button(text("💻").size(12))
-            .padding([2, 5])
-            .style(theme::flat_button)
-            .on_press(Message::Action(UiAction::NavigatePane {
-                pane,
-                path: VfsPath::Drives,
-            })),
-    );
+    let mut bar_row = row![
+        nav_btn(IconName::ArrowLeft, can_back, UiAction::GoBack(pane)),
+        nav_btn(IconName::ArrowRight, can_fwd, UiAction::GoForward(pane)),
+        nav_btn(IconName::ArrowUp, !is_drives, UiAction::GoUp(pane)),
+        button(
+            row![
+                svg_icon(
+                    IconName::HardDrive,
+                    ui_fs.max(11.0),
+                    if is_drives {
+                        pal.accent
+                    } else {
+                        pal.text_secondary
+                    },
+                ),
+                text(t(locale, TextKey::ThisPc))
+                    .size(ui_fs)
+                    .color(if is_drives {
+                        pal.accent
+                    } else {
+                        pal.text_primary
+                    })
+                    .wrapping(text::Wrapping::None),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center),
+        )
+        .padding([2, 4])
+        .style(theme::gpui_ghost_button)
+        .on_press(Message::Action(UiAction::NavigatePane {
+            pane,
+            path: VfsPath::Drives,
+        })),
+    ]
+    .spacing(2)
+    .align_y(Alignment::Center);
 
     match current {
-        VfsPath::Drives => {
-            bar_row = bar_row.push(
-                text(t(locale, TextKey::ThisPc))
-                    .size(12)
-                    .color(pal.text_primary),
-            );
-        }
+        VfsPath::Drives => {}
         VfsPath::VirtualList { title, .. } => {
-            bar_row = bar_row.push(
-                text(format!("🔍 {title}"))
-                    .size(12)
-                    .color(pal.accent)
-                    .wrapping(text::Wrapping::None),
-            );
+            bar_row = bar_row
+                .push(
+                    text(">")
+                        .size((ui_fs - 1.0).max(10.0))
+                        .color(pal.text_muted),
+                )
+                .push(svg_icon(IconName::Search, ui_fs.max(11.0), pal.accent))
+                .push(
+                    text(title.clone())
+                        .size(ui_fs)
+                        .color(pal.accent)
+                        .wrapping(text::Wrapping::None),
+                );
         }
         VfsPath::Local(path) => {
             let segments: Vec<(String, std::path::PathBuf)> = breadcrumb_segments(path);
-
-            let (ellipsis_target, visible_segs) = collapse_breadcrumb_segments(&segments, 6);
-            // Render root segment FIRST, then `…` (when collapsed), then remaining tail segments.
+            let (ellipsis_target, visible_segs) = collapse_breadcrumb_segments(&segments, 4);
             let mut seg_iter = visible_segs.into_iter();
             if let Some((root_label, root_target)) = seg_iter.next() {
                 bar_row = bar_row.push(
-                    button(text(root_label).size(12).wrapping(text::Wrapping::None))
-                        .padding([2, 5])
-                        .style(theme::menu_item_button)
-                        .on_press(Message::Action(UiAction::NavigatePane {
-                            pane,
-                            path: VfsPath::Local(root_target),
-                        })),
+                    text(">")
+                        .size((ui_fs - 1.0).max(10.0))
+                        .color(pal.text_muted),
+                );
+                bar_row = bar_row.push(
+                    button(
+                        text(root_label)
+                            .size(ui_fs)
+                            .color(pal.text_primary)
+                            .wrapping(text::Wrapping::None),
+                    )
+                    .padding([2, 4])
+                    .style(theme::gpui_ghost_button)
+                    .on_press(Message::Action(UiAction::NavigatePane {
+                        pane,
+                        path: VfsPath::Local(root_target),
+                    })),
                 );
             }
             if let Some(parent_path) = ellipsis_target {
-                bar_row = bar_row.push(text("›").size(11).color(pal.text_muted));
                 bar_row = bar_row.push(
-                    button(text("…").size(12).color(pal.text_muted))
-                        .padding([2, 5])
-                        .style(theme::menu_item_button)
+                    text(">")
+                        .size((ui_fs - 1.0).max(10.0))
+                        .color(pal.text_muted),
+                );
+                bar_row = bar_row.push(
+                    button(text("…").size(ui_fs).color(pal.text_secondary))
+                        .padding([2, 4])
+                        .style(theme::gpui_ghost_button)
                         .on_press(Message::Action(UiAction::NavigatePane {
                             pane,
                             path: VfsPath::Local(parent_path),
@@ -76,53 +137,79 @@ pub fn view(app: &App, pane: PaneId) -> Element<'_, Message> {
                 );
             }
             for (label, target) in seg_iter {
-                bar_row = bar_row.push(text("›").size(11).color(pal.text_muted));
                 bar_row = bar_row.push(
-                    button(text(label).size(12).wrapping(text::Wrapping::None))
-                        .padding([2, 5])
-                        .style(theme::menu_item_button)
-                        .on_press(Message::Action(UiAction::NavigatePane {
-                            pane,
-                            path: VfsPath::Local(target),
-                        })),
+                    text(">")
+                        .size((ui_fs - 1.0).max(10.0))
+                        .color(pal.text_muted),
+                );
+                bar_row = bar_row.push(
+                    button(
+                        text(label)
+                            .size(ui_fs)
+                            .color(pal.text_primary)
+                            .wrapping(text::Wrapping::None),
+                    )
+                    .padding([2, 4])
+                    .style(theme::gpui_ghost_button)
+                    .on_press(Message::Action(UiAction::NavigatePane {
+                        pane,
+                        path: VfsPath::Local(target),
+                    })),
                 );
             }
         }
     }
 
-    // The scroller is the only `Fill` child, so it absorbs the remaining width and
-    // pushes the three trailing buttons to the right edge. A second `Fill` spacer
-    // here used to steal ~50% of the bar.
     let left_scroll = scrollable(bar_row)
         .direction(scrollable::Direction::Horizontal(
-            scrollable::Scrollbar::new().width(2).scroller_width(2),
+            scrollable::Scrollbar::hidden(),
         ))
         .width(Length::Fill)
         .height(Length::Fixed(22.0));
 
-    let edit_btn = button(text("✎").size(12))
-        .padding([2, 6])
-        .style(theme::flat_button)
-        .on_press(Message::Action(UiAction::OpenAddressBar(pane)));
+    // Clicking the empty region to the right of breadcrumbs opens the editable address bar (GPUI).
+    let term_btn = button(svg_icon(
+        IconName::SquareTerminal,
+        ui_fs.max(11.0),
+        pal.text_secondary,
+    ))
+    .padding(3)
+    .style(theme::gpui_ghost_button)
+    .on_press(Message::Action(UiAction::OpenTerminalAt(pane)));
 
-    let copy_btn = button(text("📋").size(11))
-        .padding([2, 5])
-        .style(theme::flat_button)
-        .on_press(Message::Action(UiAction::CopyCurrentPath(pane)));
+    let copy_btn = button(svg_icon(
+        IconName::Clipboard,
+        ui_fs.max(11.0),
+        pal.text_secondary,
+    ))
+    .padding(3)
+    .style(theme::gpui_ghost_button)
+    .on_press(Message::Action(UiAction::CopyCurrentPath(pane)));
 
-    let term_btn = button(text(">_").size(11))
-        .padding([2, 5])
-        .style(theme::flat_button)
-        .on_press(Message::Action(UiAction::OpenTerminalAt(pane)));
+    let bar_inner = row![
+        mouse_area(left_scroll)
+            .interaction(iced::mouse::Interaction::Text)
+            .on_press(Message::Action(UiAction::OpenAddressBar(pane))),
+        term_btn,
+        copy_btn,
+    ]
+    .spacing(2)
+    .align_y(Alignment::Center);
 
-    container(
-        row![left_scroll, term_btn, copy_btn, edit_btn]
-            .spacing(3)
-            .align_y(Alignment::Center),
-    )
-    .padding([3, 5])
+    let bar = container(bar_inner)
+        .padding([0, 6])
+        .width(Length::Fill)
+        .height(Length::Fixed(ADDRESS_BAR_HEIGHT - 1.0))
+        .align_y(Alignment::Center)
+        .style(move |th| theme::address_bar(th, pane_active));
+
+    column![
+        bar,
+        container("")
+            .width(Length::Fill)
+            .height(1)
+            .style(theme::hairline),
+    ]
     .width(Length::Fill)
-    .height(Length::Fixed(ADDRESS_BAR_HEIGHT))
-    .style(theme::panel_box)
     .into()
 }

@@ -15,13 +15,15 @@ pub mod toast;
 pub mod toolbar;
 
 use iced::mouse::Interaction;
-use iced::widget::{column, container, mouse_area, row, rule, stack};
+use iced::widget::{column, container, mouse_area, row, stack};
 use iced::{alignment, Element, Length};
 use rc_core::{PaneId, SplitLayout};
 
 use crate::app::App;
 use crate::message::Message;
+use crate::state::layout::{PANE_PADDING, SPLIT_DIVIDER_SIZE};
 use crate::state::UiAction;
+use crate::theme;
 use crate::widgets::gesture_layer;
 
 pub fn root(app: &App) -> Element<'_, Message> {
@@ -35,17 +37,22 @@ pub fn root(app: &App) -> Element<'_, Message> {
 
     let panes: Element<'_, Message> = match app.state.model.split {
         SplitLayout::Vertical => {
-            let divider = mouse_area(
-                container(rule::vertical(1))
-                    .width(5)
-                    .height(Length::Fill)
-                    .align_x(alignment::Horizontal::Center),
+            let grip = container(
+                container("")
+                    .width(2)
+                    .height(32)
+                    .style(theme::splitter_grip),
             )
-            .interaction(Interaction::ResizingHorizontally)
-            .on_press(Message::Action(UiAction::GestureStartSplitResize {
-                origin_x: 0.0,
-                origin_y: 0.0,
-            }));
+            .width(Length::Fixed(SPLIT_DIVIDER_SIZE))
+            .height(Length::Fill)
+            .align_x(alignment::Horizontal::Center)
+            .align_y(alignment::Vertical::Center);
+            let divider = mouse_area(grip)
+                .interaction(Interaction::ResizingHorizontally)
+                .on_press(Message::Action(UiAction::GestureStartSplitResize {
+                    origin_x: 0.0,
+                    origin_y: 0.0,
+                }));
             row![
                 container(pane::view(app, PaneId::Left))
                     .width(Length::FillPortion(first_portion))
@@ -60,17 +67,22 @@ pub fn root(app: &App) -> Element<'_, Message> {
             .into()
         }
         SplitLayout::Horizontal => {
-            let divider = mouse_area(
-                container(rule::horizontal(1))
-                    .width(Length::Fill)
-                    .height(5)
-                    .align_y(alignment::Vertical::Center),
+            let grip = container(
+                container("")
+                    .width(32)
+                    .height(2)
+                    .style(theme::splitter_grip),
             )
-            .interaction(Interaction::ResizingVertically)
-            .on_press(Message::Action(UiAction::GestureStartSplitResize {
-                origin_x: 0.0,
-                origin_y: 0.0,
-            }));
+            .width(Length::Fill)
+            .height(Length::Fixed(SPLIT_DIVIDER_SIZE))
+            .align_x(alignment::Horizontal::Center)
+            .align_y(alignment::Vertical::Center);
+            let divider = mouse_area(grip)
+                .interaction(Interaction::ResizingVertically)
+                .on_press(Message::Action(UiAction::GestureStartSplitResize {
+                    origin_x: 0.0,
+                    origin_y: 0.0,
+                }));
             column![
                 container(pane::view(app, PaneId::Left))
                     .width(Length::Fill)
@@ -87,13 +99,18 @@ pub fn root(app: &App) -> Element<'_, Message> {
         SplitLayout::Single => pane::view(app, app.state.model.active),
     };
 
+    let panes_padded = container(panes)
+        .padding(PANE_PADDING)
+        .width(Length::Fill)
+        .height(Length::Fill);
+
     let middle: Element<'_, Message> = if app.state.config.show_sidebar {
-        row![sidebar::view(app), panes]
+        row![sidebar::view(app), panes_padded]
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
     } else {
-        panes
+        panes_padded.into()
     };
 
     let base = column![toolbar::view(app), middle, status_bar::view(app)]

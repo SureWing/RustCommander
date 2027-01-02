@@ -15,7 +15,9 @@ pub struct Palette {
     pub bg_row_alt: Color,
     pub bg_row_hover: Color,
     pub bg_row_selected: Color,
+    pub bg_row_selected_hover: Color,
     pub bg_row_selected_inactive: Color,
+    pub bg_row_selected_inactive_hover: Color,
     pub bg_cursor_ring: Color,
     pub bg_tab_active: Color,
     pub bg_tab_active_inactive_pane: Color,
@@ -72,7 +74,9 @@ impl Palette {
                 bg_row_alt: rgb(0x1f222a),
                 bg_row_hover: rgb(0x2a2f3a),
                 bg_row_selected: rgb(0x2b5fc7),
+                bg_row_selected_hover: rgb(0x366dd8),
                 bg_row_selected_inactive: rgb(0x273852),
+                bg_row_selected_inactive_hover: rgb(0x304564),
                 bg_cursor_ring: rgb(0x4c8dff),
                 bg_tab_active: rgb(0x273a5a),
                 bg_tab_active_inactive_pane: rgb(0x242934),
@@ -116,7 +120,9 @@ impl Palette {
                 bg_row_alt: rgb(0xf7f8fa),
                 bg_row_hover: rgb(0xeef2f8),
                 bg_row_selected: rgb(0x2563eb),
+                bg_row_selected_hover: rgb(0x1d4ed8),
                 bg_row_selected_inactive: rgb(0xcfe0fc),
+                bg_row_selected_inactive_hover: rgb(0xbfd4f9),
                 bg_cursor_ring: rgb(0x2563eb),
                 bg_tab_active: rgb(0xdbeafe),
                 bg_tab_active_inactive_pane: rgb(0xeef1f6),
@@ -257,11 +263,7 @@ pub fn row(
             pal.text_primary,
             (kind == RowKind::CursorSelected).then_some(pal.border_tab_active_inactive_pane),
         ),
-        RowKind::Cursor if pane_active => (
-            Some(pal.bg_row_hover),
-            pal.text_primary,
-            Some(pal.bg_cursor_ring),
-        ),
+        RowKind::Cursor if pane_active => (Some(pal.bg_row_hover), pal.text_primary, None),
         RowKind::Cursor => (
             if alt {
                 Some(pal.bg_row_alt)
@@ -276,13 +278,11 @@ pub fn row(
     container::Style {
         background: bg.map(Background::Color),
         text_color: Some(text),
-        border: border_c
-            .map(|c| Border {
-                color: c,
-                width: 1.0,
-                radius: 2.0.into(),
-            })
-            .unwrap_or_default(),
+        border: Border {
+            color: border_c.unwrap_or(Color::TRANSPARENT),
+            width: if border_c.is_some() { 1.0 } else { 0.0 },
+            radius: 4.0.into(),
+        },
         ..container::Style::default()
     }
 }
@@ -328,12 +328,161 @@ pub fn bar(theme: &Theme) -> container::Style {
 pub fn sidebar(theme: &Theme) -> container::Style {
     let pal = Palette::from_theme(theme);
     container::Style {
-        background: Some(Background::Color(pal.bg_window)),
+        background: Some(Background::Color(pal.bg_header)),
         text_color: Some(pal.text_primary),
         border: Border {
             color: pal.border,
-            width: 1.0,
+            width: 0.0,
             radius: 0.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+pub fn toolbar_row(theme: &Theme) -> container::Style {
+    let pal = Palette::from_theme(theme);
+    container::Style {
+        background: Some(Background::Color(pal.bg_header)),
+        text_color: Some(pal.text_primary),
+        border: Border::default(),
+        ..container::Style::default()
+    }
+}
+
+pub fn drive_row(theme: &Theme) -> container::Style {
+    let pal = Palette::from_theme(theme);
+    container::Style {
+        background: Some(Background::Color(pal.bg_window)),
+        text_color: Some(pal.text_primary),
+        border: Border::default(),
+        ..container::Style::default()
+    }
+}
+
+pub fn hairline(theme: &Theme) -> container::Style {
+    let pal = Palette::from_theme(theme);
+    container::Style {
+        background: Some(Background::Color(pal.border)),
+        ..container::Style::default()
+    }
+}
+
+pub fn accent_bar(color: Color) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(color)),
+        ..container::Style::default()
+    }
+}
+
+pub fn tab_strip(theme: &Theme) -> container::Style {
+    let pal = Palette::from_theme(theme);
+    container::Style {
+        background: Some(Background::Color(pal.bg_tab_inactive)),
+        text_color: Some(pal.text_tab_inactive),
+        ..container::Style::default()
+    }
+}
+
+pub fn address_bar(theme: &Theme, active: bool) -> container::Style {
+    let pal = Palette::from_theme(theme);
+    container::Style {
+        background: Some(Background::Color(if active {
+            pal.bg_header_active
+        } else {
+            pal.bg_header
+        })),
+        text_color: Some(pal.text_primary),
+        ..container::Style::default()
+    }
+}
+
+pub fn gpui_toolbar_button(theme: &Theme, status: button::Status, active: bool) -> button::Style {
+    let pal = Palette::from_theme(theme);
+    let bg = match status {
+        button::Status::Hovered => pal.bg_button_hover,
+        button::Status::Pressed => pal.bg_button_active,
+        button::Status::Disabled => pal.bg_header,
+        button::Status::Active => {
+            if active {
+                pal.bg_button_active
+            } else {
+                pal.bg_button
+            }
+        }
+    };
+    let text = match status {
+        button::Status::Disabled => pal.text_muted,
+        _ => pal.text_primary,
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: text,
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 4.0.into(),
+        },
+        ..button::Style::default()
+    }
+}
+
+pub fn gpui_ghost_button(theme: &Theme, status: button::Status) -> button::Style {
+    let pal = Palette::from_theme(theme);
+    let (bg, text) = match status {
+        button::Status::Hovered => (Some(pal.bg_button_hover), pal.text_primary),
+        button::Status::Pressed => (Some(pal.bg_button_active), pal.text_primary),
+        button::Status::Disabled => (None, pal.text_muted),
+        button::Status::Active => (None, pal.text_primary),
+    };
+    button::Style {
+        background: bg.map(Background::Color),
+        text_color: text,
+        border: Border {
+            radius: 3.0.into(),
+            ..Border::default()
+        },
+        ..button::Style::default()
+    }
+}
+
+pub fn gpui_sidebar_item(theme: &Theme, status: button::Status) -> button::Style {
+    let pal = Palette::from_theme(theme);
+    let bg = match status {
+        button::Status::Hovered => Some(pal.bg_row_hover),
+        button::Status::Pressed => Some(pal.bg_button_active),
+        _ => None,
+    };
+    button::Style {
+        background: bg.map(Background::Color),
+        text_color: pal.text_primary,
+        border: Border {
+            radius: 3.0.into(),
+            ..Border::default()
+        },
+        ..button::Style::default()
+    }
+}
+
+pub fn pill_badge(theme: &Theme) -> container::Style {
+    let pal = Palette::from_theme(theme);
+    container::Style {
+        background: Some(Background::Color(pal.bg_button_active)),
+        text_color: Some(pal.accent),
+        border: Border {
+            radius: 999.0.into(),
+            ..Border::default()
+        },
+        ..container::Style::default()
+    }
+}
+
+pub fn splitter_grip(theme: &Theme) -> container::Style {
+    let pal = Palette::from_theme(theme);
+    container::Style {
+        background: Some(Background::Color(pal.border)),
+        border: Border {
+            radius: 999.0.into(),
+            ..Border::default()
         },
         ..container::Style::default()
     }
@@ -346,26 +495,42 @@ pub fn tab(
     drop_highlight: bool,
 ) -> container::Style {
     let pal = Palette::from_theme(theme);
-    let (bg, text, border_c) = if drop_highlight {
-        (pal.drop_copy_bg, pal.text_primary, pal.drop_copy_border)
+    let (bg, text, border_c, border_w) = if drop_highlight {
+        (
+            pal.drop_copy_bg,
+            pal.text_primary,
+            pal.drop_copy_border,
+            2.0,
+        )
     } else if is_active && pane_active {
-        (pal.bg_tab_active, pal.text_tab_active, pal.border_active)
+        (
+            pal.bg_tab_active,
+            pal.text_tab_active,
+            Color::TRANSPARENT,
+            0.0,
+        )
     } else if is_active {
         (
             pal.bg_tab_active_inactive_pane,
             pal.text_tab_active_inactive_pane,
-            pal.border_tab_active_inactive_pane,
+            Color::TRANSPARENT,
+            0.0,
         )
     } else {
-        (pal.bg_tab_inactive, pal.text_tab_inactive, pal.border)
+        (
+            pal.bg_tab_inactive,
+            pal.text_tab_inactive,
+            Color::TRANSPARENT,
+            0.0,
+        )
     };
     container::Style {
         background: Some(Background::Color(bg)),
         text_color: Some(text),
         border: Border {
             color: border_c,
-            width: 1.0,
-            radius: 3.0.into(),
+            width: border_w,
+            radius: 0.0.into(),
         },
         ..container::Style::default()
     }
@@ -496,6 +661,14 @@ pub fn modal_card(theme: &Theme) -> container::Style {
             width: 1.0,
             radius: 8.0.into(),
         },
+        shadow: iced::Shadow {
+            color: Color {
+                a: 0.45,
+                ..Color::BLACK
+            },
+            offset: iced::Vector::new(0.0, 8.0),
+            blur_radius: 24.0,
+        },
         ..container::Style::default()
     }
 }
@@ -506,9 +679,17 @@ pub fn menu_card(theme: &Theme) -> container::Style {
         background: Some(Background::Color(pal.bg_panel)),
         text_color: Some(pal.text_primary),
         border: Border {
-            color: pal.border_active,
+            color: pal.border,
             width: 1.0,
             radius: 6.0.into(),
+        },
+        shadow: iced::Shadow {
+            color: Color {
+                a: 0.4,
+                ..Color::BLACK
+            },
+            offset: iced::Vector::new(0.0, 6.0),
+            blur_radius: 18.0,
         },
         ..container::Style::default()
     }
@@ -516,22 +697,55 @@ pub fn menu_card(theme: &Theme) -> container::Style {
 
 pub fn toast_card(theme: &Theme, is_error: bool) -> container::Style {
     let pal = Palette::from_theme(theme);
-    let (bg, border_c) = if is_error {
-        (pal.danger_bg, pal.danger)
-    } else {
-        (pal.bg_header_active, pal.border_active)
-    };
+    let border_c = if is_error { pal.danger } else { pal.success };
     container::Style {
-        background: Some(Background::Color(bg)),
-        text_color: Some(if is_error {
-            pal.badge_text
-        } else {
-            pal.text_primary
-        }),
+        background: Some(Background::Color(pal.bg_panel)),
+        text_color: Some(pal.text_primary),
         border: Border {
             color: border_c,
             width: 1.0,
+            radius: 8.0.into(),
+        },
+        shadow: iced::Shadow {
+            color: Color {
+                a: 0.35,
+                ..Color::BLACK
+            },
+            offset: iced::Vector::new(0.0, 4.0),
+            blur_radius: 14.0,
+        },
+        ..container::Style::default()
+    }
+}
+
+pub fn drag_card(border_hex: u32) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(rgb(0x1b2029))),
+        text_color: Some(rgb(0xf0f4f8)),
+        border: Border {
+            color: rgb(border_hex),
+            width: 2.0,
             radius: 6.0.into(),
+        },
+        shadow: iced::Shadow {
+            color: Color {
+                a: 0.4,
+                ..Color::BLACK
+            },
+            offset: iced::Vector::new(0.0, 4.0),
+            blur_radius: 12.0,
+        },
+        ..container::Style::default()
+    }
+}
+
+pub fn drag_pill(bg_hex: u32) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(rgb(bg_hex))),
+        text_color: Some(rgb(0xffffff)),
+        border: Border {
+            radius: 4.0.into(),
+            ..Border::default()
         },
         ..container::Style::default()
     }

@@ -11,28 +11,36 @@ use rc_vfs::VfsPath;
 use super::gesture::{DropTarget, Point2};
 use super::AppState;
 
-pub const TOOLBAR_HEIGHT: f32 = 34.0;
-pub const STATUS_BAR_HEIGHT: f32 = 24.0;
-pub const SIDEBAR_WIDTH: f32 = 190.0;
-/// Height of a single row of tabs (chip only, without the bar padding).
-pub const TAB_CHIP_HEIGHT: f32 = 22.0;
-/// Vertical padding of the tab bar container.
-pub const TAB_BAR_PADDING_Y: f32 = 3.0;
+/// Combined height of GPUI's two-row top bar: `menu_bar` (32) + divider (1) +
+/// `drive_bar` (30) + divider (1).
+pub const TOOLBAR_HEIGHT: f32 = 64.0;
+pub const MENU_BAR_HEIGHT: f32 = 32.0;
+pub const DRIVE_BAR_HEIGHT: f32 = 30.0;
+pub const STATUS_BAR_HEIGHT: f32 = 26.0;
+pub const SIDEBAR_WIDTH: f32 = 184.0;
+pub const PANE_PADDING: f32 = 4.0;
+pub const SPLIT_DIVIDER_SIZE: f32 = 6.0;
+/// Height of a single flush GPUI tab row.
+pub const TAB_CHIP_HEIGHT: f32 = 28.0;
+/// Vertical padding of the tab bar container (flush, matching GPUI).
+pub const TAB_BAR_PADDING_Y: f32 = 0.0;
 /// Height of the tab bar when it holds exactly one row of tabs.
-pub const TAB_BAR_HEIGHT: f32 = TAB_CHIP_HEIGHT + TAB_BAR_PADDING_Y * 2.0;
-/// Vertical gap between two tab rows.
-pub const TAB_ROW_SPACING: f32 = 3.0;
-/// Horizontal padding of the tab bar container.
-pub const TAB_BAR_PADDING_X: f32 = 4.0;
-/// Horizontal gap between two tabs.
-pub const TAB_GAP: f32 = 3.0;
+pub const TAB_BAR_HEIGHT: f32 = TAB_CHIP_HEIGHT + 1.0; // + bottom hairline
+/// Vertical gap between two tab rows (flush, matching GPUI).
+pub const TAB_ROW_SPACING: f32 = 0.0;
+/// Horizontal padding of the tab bar container (flush, matching GPUI).
+pub const TAB_BAR_PADDING_X: f32 = 0.0;
+/// Horizontal gap between two tabs (separated by 1px hairline).
+pub const TAB_GAP: f32 = 0.0;
 /// Reserved width of the trailing `+` (new tab) button.
-pub const TAB_PLUS_WIDTH: f32 = 24.0;
+pub const TAB_PLUS_WIDTH: f32 = 28.0;
 /// Smallest width a tab may shrink to.
-pub const TAB_MIN_WIDTH: f32 = 40.0;
-pub const ADDRESS_BAR_HEIGHT: f32 = 28.0;
+pub const TAB_MIN_WIDTH: f32 = 52.0;
+pub const ADDRESS_BAR_HEIGHT: f32 = 26.0;
 pub const LIST_HEADER_HEIGHT: f32 = 24.0;
-pub const QUICK_FILTER_HEIGHT: f32 = 28.0;
+/// Quick filter now lives inside the global `drive_bar` (matching GPUI),
+/// so it adds zero height inside a pane.
+pub const QUICK_FILTER_HEIGHT: f32 = 0.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rect2 {
@@ -68,10 +76,11 @@ pub fn pane_rects(
     split_ratio: f32,
     active: PaneId,
 ) -> (Option<Rect2>, Option<Rect2>) {
-    let x0 = if show_sidebar { SIDEBAR_WIDTH } else { 0.0 };
-    let y0 = TOOLBAR_HEIGHT;
-    let total_w = (window_size.0 - x0).max(0.0);
-    let total_h = (window_size.1 - TOOLBAR_HEIGHT - STATUS_BAR_HEIGHT).max(0.0);
+    let x0 = if show_sidebar { SIDEBAR_WIDTH } else { 0.0 } + PANE_PADDING;
+    let y0 = TOOLBAR_HEIGHT + PANE_PADDING;
+    let total_w = (window_size.0 - x0 - PANE_PADDING).max(0.0);
+    let total_h =
+        (window_size.1 - TOOLBAR_HEIGHT - STATUS_BAR_HEIGHT - PANE_PADDING * 2.0).max(0.0);
     let ratio = if split_ratio.is_finite() {
         split_ratio.clamp(0.2, 0.8)
     } else {
@@ -80,19 +89,19 @@ pub fn pane_rects(
 
     match split {
         SplitLayout::Vertical => {
-            let lw = (total_w * ratio).round();
-            let rw = (total_w - lw - 1.0).max(0.0);
+            let lw = ((total_w - SPLIT_DIVIDER_SIZE) * ratio).round();
+            let rw = (total_w - lw - SPLIT_DIVIDER_SIZE).max(0.0);
             (
                 Some(Rect2::new(x0, y0, lw, total_h)),
-                Some(Rect2::new(x0 + lw + 1.0, y0, rw, total_h)),
+                Some(Rect2::new(x0 + lw + SPLIT_DIVIDER_SIZE, y0, rw, total_h)),
             )
         }
         SplitLayout::Horizontal => {
-            let lh = (total_h * ratio).round();
-            let rh = (total_h - lh - 1.0).max(0.0);
+            let lh = ((total_h - SPLIT_DIVIDER_SIZE) * ratio).round();
+            let rh = (total_h - lh - SPLIT_DIVIDER_SIZE).max(0.0);
             (
                 Some(Rect2::new(x0, y0, total_w, lh)),
-                Some(Rect2::new(x0, y0 + lh + 1.0, total_w, rh)),
+                Some(Rect2::new(x0, y0 + lh + SPLIT_DIVIDER_SIZE, total_w, rh)),
             )
         }
         SplitLayout::Single => match active {
@@ -621,10 +630,10 @@ mod tests {
         );
         let l = l.unwrap();
         let r = r.unwrap();
-        assert_eq!(l.x, 0.0);
-        assert_eq!(l.width, 500.0);
-        assert_eq!(r.x, 501.0);
-        assert_eq!(r.width, 499.0);
+        assert_eq!(l.x, PANE_PADDING);
+        assert_eq!(l.width, 493.0);
+        assert_eq!(r.x, PANE_PADDING + 493.0 + SPLIT_DIVIDER_SIZE);
+        assert_eq!(r.width, 493.0);
 
         let (ls, _) = pane_rects(
             (1000.0, 600.0),
@@ -633,7 +642,7 @@ mod tests {
             0.5,
             PaneId::Left,
         );
-        assert_eq!(ls.unwrap().x, SIDEBAR_WIDTH);
+        assert_eq!(ls.unwrap().x, SIDEBAR_WIDTH + PANE_PADDING);
     }
 
     #[test]

@@ -90,7 +90,16 @@ pub fn close_locked_tab<'a>(
             .size(16)
             .color(pal.warning),
         rule::horizontal(1),
-        text(format!("🔒 {title}")).size(13),
+        iced::widget::row![
+            crate::widgets::icon::svg_icon(
+                crate::widgets::icon::IconName::Lock,
+                14.0,
+                pal.warning,
+            ),
+            text(title.to_string()).size(13),
+        ]
+        .spacing(6)
+        .align_y(iced::Alignment::Center),
         text(t(locale, TextKey::ConfirmCloseLockedTabBody))
             .size(12)
             .color(pal.text_secondary),
