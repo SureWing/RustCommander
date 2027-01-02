@@ -89,15 +89,21 @@ fn socket_fs_path(key: &str) -> PathBuf {
     }
 }
 
+fn uses_fs_socket() -> bool {
+    // On Windows, `GenericNamespaced` uses named pipes (no file).
+    // On Linux, `GenericNamespaced` uses abstract namespace sockets (no file).
+    // On macOS / other Unix, `GenericNamespaced` silently creates a real file in `/tmp`
+    // even though `is_supported()` always returns `true`, leaving stale sockets behind
+    // that fail with `EADDRINUSE` and disable persistence! Always track a filesystem path there.
+    cfg!(all(unix, not(target_os = "linux"))) || !GenericNamespaced::is_supported()
+}
+
 fn make_name<'a>(key: &'a str, socket_path: Option<&'a Path>) -> Result<Name<'a>, PlatformError> {
-    if GenericNamespaced::is_supported() {
-        key.to_ns_name::<GenericNamespaced>()
+    if let Some(path) = socket_path {
+        path.to_fs_name::<GenericFilePath>()
             .map_err(|e| PlatformError::Ipc(e.to_string()))
     } else {
-        let path = socket_path
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| socket_fs_path(key));
-        path.to_fs_name::<GenericFilePath>()
+        key.to_ns_name::<GenericNamespaced>()
             .map_err(|e| PlatformError::Ipc(e.to_string()))
     }
 }
@@ -138,7 +144,15 @@ impl SingleInstanceGuard {
         key: &str,
         msg: &InstanceMessage,
     ) -> Result<Option<Self>, PlatformError> {
-        let socket_path = (!GenericNamespaced::is_supported()).then(|| socket_fs_path(key));
+        let socket_path = uses_fs_socket().then(|| socket_fs_path(key));
+        Self::acquire_or_forward_inner(key, socket_path, msg)
+    }
+
+    fn acquire_or_forward_inner(
+        key: &str,
+        socket_path: Option<PathBuf>,
+        msg: &InstanceMessage,
+    ) -> Result<Option<Self>, PlatformError> {
         let name = make_name(key, socket_path.as_deref())?;
         if let Ok(mut stream) = connect_with_retry(&name) {
             let line = serde_json_line(msg);
@@ -156,10 +170,21 @@ impl SingleInstanceGuard {
             let _ = std::fs::remove_file(sp);
         }
 
-        let listener = ListenerOptions::new()
-            .name(name)
-            .create_sync()
-            .map_err(|e| PlatformError::Ipc(e.to_string()))?;
+        let listener = match ListenerOptions::new().name(name).create_sync() {
+            Ok(l) => l,
+            Err(first_err)
+                if socket_path.is_some() && first_err.kind() == std::io::ErrorKind::AddrInUse =>
+            {
+                let sp = socket_path.as_deref().unwrap();
+                let _ = std::fs::remove_file(sp);
+                let retry_name = make_name(key, Some(sp))?;
+                ListenerOptions::new()
+                    .name(retry_name)
+                    .create_sync()
+                    .map_err(|e| PlatformError::Ipc(e.to_string()))?
+            }
+            Err(e) => return Err(PlatformError::Ipc(e.to_string())),
+        };
 
         let (tx, rx) = mpsc::channel();
         let socket_key = key.to_string();
@@ -379,5 +404,28 @@ mod tests {
         assert_eq!(k1, k2);
         assert!(k1.starts_with("rustcommander-"));
         assert!(k1.ends_with(".sock"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_fs_socket_is_removed_and_reclaimed() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("stale.sock");
+        // Create a stale socket file left behind after an unclean exit.
+        {
+            let _bound = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+        }
+        assert!(sock_path.exists());
+
+        let guard = SingleInstanceGuard::acquire_or_forward_inner(
+            "stale.sock",
+            Some(sock_path.clone()),
+            &InstanceMessage::default(),
+        )
+        .expect("stale fs socket should not fail with EADDRINUSE")
+        .expect("should become primary instance");
+        assert!(sock_path.exists());
+        drop(guard);
+        assert!(!sock_path.exists());
     }
 }

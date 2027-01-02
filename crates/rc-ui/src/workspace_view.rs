@@ -2238,19 +2238,35 @@ impl RustCommanderWorkspace {
         }
         let mut cfg_snapshot = self.config.clone();
         cfg_snapshot.record_layout_state(self.model.preset, &self.model.root, self.model.maximized);
-        let _ = atomic_write_toml(&self.paths.config_file(), &cfg_snapshot);
+        if let Err(err) = atomic_write_toml(&self.paths.config_file(), &cfg_snapshot) {
+            tracing::warn!(error = %err, "failed to persist config.toml");
+        }
         // Never persist ephemeral in-memory VirtualList tabs across restarts.
+        // If a locked tab is temporarily viewing a VirtualList, save it snapped back to its locked_root.
         let sanitize_tabs = |mgr: &PaneTabManager| -> (Vec<TabState>, usize) {
             let mut kept = Vec::new();
             let mut new_active = 0usize;
             for (i, t) in mgr.tabs().iter().enumerate() {
-                if matches!(t.current_path, VfsPath::VirtualList { .. }) {
-                    continue;
+                let mut tab_copy = t.clone();
+                if matches!(tab_copy.current_path, VfsPath::VirtualList { .. }) {
+                    if tab_copy.lock_mode.is_locked() {
+                        if let Some(root) = tab_copy
+                            .locked_root
+                            .clone()
+                            .filter(|r| !matches!(r, VfsPath::VirtualList { .. }))
+                        {
+                            tab_copy.current_path = root;
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        continue;
+                    }
                 }
                 if i == mgr.active_index() {
                     new_active = kept.len();
                 }
-                kept.push(t.clone());
+                kept.push(tab_copy);
             }
             if kept.is_empty() {
                 kept.push(TabState::new(TabId(1), VfsPath::Drives));
@@ -2269,8 +2285,12 @@ impl RustCommanderWorkspace {
             last_active_pane: self.model.last_active,
             panes: persisted_panes,
         };
-        let _ = atomic_write_toml(&self.paths.tabs_file(), &tabs);
-        let _ = atomic_write_toml(&self.paths.hotlist_file(), &self.hotlist);
+        if let Err(err) = atomic_write_toml(&self.paths.tabs_file(), &tabs) {
+            tracing::warn!(error = %err, "failed to persist tabs.toml");
+        }
+        if let Err(err) = atomic_write_toml(&self.paths.hotlist_file(), &self.hotlist) {
+            tracing::warn!(error = %err, "failed to persist hotlist.toml");
+        }
     }
 
     pub(crate) fn start_transfer(
