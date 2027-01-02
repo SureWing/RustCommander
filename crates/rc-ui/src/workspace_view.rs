@@ -7686,7 +7686,7 @@ impl Render for RustCommanderWorkspace {
                                 }
                                 let entity_done = entity.clone();
                                 let done_paths = paths.clone();
-                                cx.spawn(async move |_weak, cx| {
+                                cx.spawn(async move |cx| {
                                     let res = rx
                                         .recv_async()
                                         .await
