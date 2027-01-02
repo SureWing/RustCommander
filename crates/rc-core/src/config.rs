@@ -385,7 +385,7 @@ impl AppConfig {
     /// - v2: default `hit_test_mode` to `FullRow`
     /// - v3: copy legacy global `visible_columns` / `column_widths` into both panes
     /// - v4: migrate `split_layout` / `split_ratio` / `left_columns` / `right_columns`
-    ///       into `layout_preset` / `layout_tree` / `maximized_pane` / `pane_columns`
+    ///   into `layout_preset` / `layout_tree` / `maximized_pane` / `pane_columns`
     ///
     /// Returns `true` if the config was updated and should be persisted.
     pub fn migrate_if_needed(&mut self) -> bool {
@@ -660,10 +660,7 @@ impl AppConfig {
             PaneId::SLOT_3,
             PaneId::SLOT_4,
         ] {
-            let key = id.as_key();
-            if !self.pane_columns.contains_key(&key) {
-                self.pane_columns.insert(key, PaneColumnConfig::default());
-            }
+            self.pane_columns.entry(id.as_key()).or_default();
         }
         for cols in self
             .pane_columns

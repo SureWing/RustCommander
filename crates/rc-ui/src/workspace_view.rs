@@ -533,6 +533,9 @@ pub(crate) enum ActiveModal {
         targets: Vec<SendToTarget>,
         position: Point<Pixels>,
     },
+    LayoutPicker {
+        position: Point<Pixels>,
+    },
 }
 
 pub(crate) struct PaneUiState {
@@ -1139,7 +1142,10 @@ impl RustCommanderWorkspace {
     }
 
     fn dismiss_context_menu(&mut self) {
-        if matches!(self.modal, ActiveModal::ContextMenu { .. }) {
+        if matches!(
+            self.modal,
+            ActiveModal::ContextMenu { .. } | ActiveModal::LayoutPicker { .. }
+        ) {
             self.modal = ActiveModal::None;
         }
     }
@@ -1277,15 +1283,6 @@ impl RustCommanderWorkspace {
         self.pending_sync_filter = true;
         self.sync_watched_dirs();
         self.persist_state();
-    }
-
-    pub(crate) fn cycle_layout_preset(&mut self) {
-        let idx = LayoutPreset::ALL
-            .iter()
-            .position(|&p| p == self.model.preset)
-            .unwrap_or(0);
-        let next = LayoutPreset::ALL[(idx + 1) % LayoutPreset::ALL.len()];
-        self.apply_layout_preset(next);
     }
 
     pub(crate) fn swap_active_with_target(&mut self) {
@@ -1812,7 +1809,9 @@ impl RustCommanderWorkspace {
                 TransferEvent::Conflict { info, respond } => {
                     let can_replace = matches!(
                         self.modal,
-                        ActiveModal::None | ActiveModal::ContextMenu { .. }
+                        ActiveModal::None
+                            | ActiveModal::ContextMenu { .. }
+                            | ActiveModal::LayoutPicker { .. }
                     );
                     if can_replace {
                         self.modal_pos = None;
@@ -5211,6 +5210,10 @@ impl RustCommanderWorkspace {
                     ),
             );
 
+        let visible_pane_count = self.model.visible_panes().len();
+        let is_target_pane =
+            !is_active && visible_pane_count >= 3 && self.model.target_pane() == Some(pane);
+        let is_maximized_pane = self.model.maximized == Some(pane);
         // Breadcrumb bar
         let nav_icon_sz = (ui_fs).max(12.0);
         let mut bread = div()
@@ -5229,6 +5232,81 @@ impl RustCommanderWorkspace {
             .border_b_1()
             .border_color(pal.border)
             .overflow_hidden()
+            .when(visible_pane_count >= 3, |d| {
+                let badge_label = if is_target_pane {
+                    format!("#{} →", pane.display_number())
+                } else {
+                    format!("#{}", pane.display_number())
+                };
+                d.child(
+                    div()
+                        .id(SharedString::from(format!("pane-badge-{}", pane.0)))
+                        .flex_shrink_0()
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .mr(px(2.0))
+                        .rounded(px(3.0))
+                        .border_1()
+                        .border_color(if is_active || is_target_pane {
+                            pal.accent
+                        } else {
+                            pal.border
+                        })
+                        .bg(if is_active {
+                            pal.accent
+                        } else if is_target_pane {
+                            pal.bg_button_active
+                        } else {
+                            pal.bg_button
+                        })
+                        .text_size(px((ui_fs - 2.0).max(9.5)))
+                        .text_color(if is_active {
+                            pal.bg_window
+                        } else if is_target_pane {
+                            pal.accent
+                        } else {
+                            pal.text_secondary
+                        })
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev, _w, cx| {
+                                this.model.set_active(pane);
+                                this.pending_sync_filter = true;
+                                cx.notify();
+                            }),
+                        )
+                        .child(SharedString::from(badge_label)),
+                )
+            })
+            .when(is_maximized_pane, |d| {
+                d.child(
+                    div()
+                        .id(SharedString::from(format!("pane-restore-{}", pane.0)))
+                        .flex_shrink_0()
+                        .px(px(6.0))
+                        .py(px(1.0))
+                        .mr(px(3.0))
+                        .rounded(px(3.0))
+                        .bg(pal.bg_button_active)
+                        .border_1()
+                        .border_color(pal.accent)
+                        .text_size(px((ui_fs - 2.0).max(9.5)))
+                        .text_color(pal.accent)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(pal.bg_button_hover))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev, _w, cx| {
+                                this.model.set_maximized(None);
+                                this.persist_state();
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
+                        .child(t(locale, TextKey::LayoutRestoreSplit)),
+                )
+            })
             .child(
                 div()
                     .id(SharedString::from(format!("nav-back-{pane:?}")))
@@ -6661,7 +6739,10 @@ impl RustCommanderWorkspace {
                 cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
                     this.pending_item_click = None;
                     window.focus(&this.focus_handle, cx);
-                    if matches!(this.modal, ActiveModal::ContextMenu { .. }) {
+                    if matches!(
+                        this.modal,
+                        ActiveModal::ContextMenu { .. } | ActiveModal::LayoutPicker { .. }
+                    ) {
                         // Dismissing a context menu must not clear selection or start a marquee.
                         this.modal = ActiveModal::None;
                         cx.stop_propagation();
@@ -7308,12 +7389,23 @@ impl Render for RustCommanderWorkspace {
                 "act-split",
                 t(locale, TextKey::BtnSplitLayout),
                 Some(IconName::Columns2),
-                false,
+                self.model.maximized.is_some()
+                    || self.model.visible_panes().len() >= 3
+                    || matches!(self.modal, ActiveModal::LayoutPicker { .. }),
                 ui_fs,
                 pal,
-                cx.listener(|this, _ev, _w, cx| {
-                    this.cycle_layout_preset();
-                    cx.notify();
+                cx.listener(|this, ev: &gpui::MouseDownEvent, _w, cx| {
+                    if !this.has_conflict_modal() {
+                        if matches!(this.modal, ActiveModal::LayoutPicker { .. }) {
+                            this.modal = ActiveModal::None;
+                        } else {
+                            this.modal = ActiveModal::LayoutPicker {
+                                position: ev.position,
+                            };
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
                 }),
             ))
             .child(toolbar_btn(
@@ -7806,7 +7898,10 @@ impl Render for RustCommanderWorkspace {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _ev, _w, cx| {
-                    if matches!(this.modal, ActiveModal::ContextMenu { .. }) {
+                    if matches!(
+                        this.modal,
+                        ActiveModal::ContextMenu { .. } | ActiveModal::LayoutPicker { .. }
+                    ) {
                         this.modal = ActiveModal::None;
                         cx.notify();
                     }
@@ -7815,7 +7910,10 @@ impl Render for RustCommanderWorkspace {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, _ev, _w, cx| {
-                    if matches!(this.modal, ActiveModal::ContextMenu { .. }) {
+                    if matches!(
+                        this.modal,
+                        ActiveModal::ContextMenu { .. } | ActiveModal::LayoutPicker { .. }
+                    ) {
                         this.modal = ActiveModal::None;
                         cx.notify();
                     }
@@ -8430,6 +8528,19 @@ impl Render for RustCommanderWorkspace {
                     }
                 } else if primary && !m.shift && key == "u" {
                     this.swap_active_with_target();
+                } else if primary && m.shift && key == "m" {
+                    this.model.toggle_maximize(pane);
+                    this.persist_state();
+                } else if primary && !m.shift && !m.alt && matches!(key, "1" | "2" | "3" | "4") {
+                    let slot = match key {
+                        "1" => PaneId::SLOT_1,
+                        "2" => PaneId::SLOT_2,
+                        "3" => PaneId::SLOT_3,
+                        _ => PaneId::SLOT_4,
+                    };
+                    if this.model.set_active(slot) {
+                        this.pending_sync_filter = true;
+                    }
                 } else if primary && (key == "=" || key == "+") {
                     if let Some(target) = this.model.target_pane_for(pane) {
                         let cur = this.model.active_pane().current_path().clone();

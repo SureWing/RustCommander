@@ -1061,6 +1061,7 @@ impl RustCommanderWorkspace {
                             div()
                                 .flex()
                                 .flex_row()
+                                .flex_wrap()
                                 .items_center()
                                 .gap(px(8.0))
                                 .child(
@@ -1070,35 +1071,56 @@ impl RustCommanderWorkspace {
                                         .text_color(pal.text_secondary)
                                         .child(t(locale, TextKey::SettingsSplitMode)),
                                 )
-                                .child(pill_btn(
-                                    "st-sp-v".into(),
-                                    t(locale, TextKey::SettingsSplitVert),
-                                    self.model.preset == rc_core::LayoutPreset::DualColumns
-                                        && self.model.maximized.is_none(),
-                                    ui_fs,
-                                    pal,
-                                    cx.listener(|this, _ev, _w, cx| {
-                                        this.apply_layout_preset(
+                                .children(
+                                    [
+                                        (
+                                            "st-sp-col2",
                                             rc_core::LayoutPreset::DualColumns,
-                                        );
-                                        cx.notify();
-                                    }),
-                                ))
+                                            TextKey::LayoutDualColumns,
+                                        ),
+                                        (
+                                            "st-sp-row2",
+                                            rc_core::LayoutPreset::DualRows,
+                                            TextKey::LayoutDualRows,
+                                        ),
+                                        (
+                                            "st-sp-t2b1",
+                                            rc_core::LayoutPreset::Top2Bottom1,
+                                            TextKey::LayoutTop2Bottom1,
+                                        ),
+                                        (
+                                            "st-sp-t1b2",
+                                            rc_core::LayoutPreset::Top1Bottom2,
+                                            TextKey::LayoutTop1Bottom2,
+                                        ),
+                                        (
+                                            "st-sp-quad",
+                                            rc_core::LayoutPreset::Quad,
+                                            TextKey::LayoutQuad,
+                                        ),
+                                    ]
+                                    .into_iter()
+                                    .map(
+                                        |(id, preset, label_key)| {
+                                            let active = self.model.preset == preset
+                                                && self.model.maximized.is_none();
+                                            pill_btn(
+                                                id.into(),
+                                                t(locale, label_key),
+                                                active,
+                                                ui_fs,
+                                                pal,
+                                                cx.listener(move |this, _ev, _w, cx| {
+                                                    this.apply_layout_preset(preset);
+                                                    cx.notify();
+                                                }),
+                                            )
+                                        },
+                                    ),
+                                )
                                 .child(pill_btn(
-                                    "st-sp-h".into(),
-                                    t(locale, TextKey::SettingsSplitHoriz),
-                                    self.model.preset == rc_core::LayoutPreset::DualRows
-                                        && self.model.maximized.is_none(),
-                                    ui_fs,
-                                    pal,
-                                    cx.listener(|this, _ev, _w, cx| {
-                                        this.apply_layout_preset(rc_core::LayoutPreset::DualRows);
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(pill_btn(
-                                    "st-sp-s".into(),
-                                    t(locale, TextKey::SettingsSplitSingle),
+                                    "st-sp-max".into(),
+                                    t(locale, TextKey::LayoutMaximizePane),
                                     self.model.maximized.is_some(),
                                     ui_fs,
                                     pal,
@@ -5732,9 +5754,25 @@ impl RustCommanderWorkspace {
                             (
                                 primary_shortcut("U"),
                                 if locale == Locale::ZhCn {
-                                    "交换左右面板"
+                                    "交换当前与目标面板"
                                 } else {
-                                    "Swap panes"
+                                    "Swap active & target"
+                                },
+                            ),
+                            (
+                                primary_shortcut("Shift+M"),
+                                if locale == Locale::ZhCn {
+                                    "最大化 / 还原分屏"
+                                } else {
+                                    "Maximize / restore split"
+                                },
+                            ),
+                            (
+                                primary_shortcut("1–4"),
+                                if locale == Locale::ZhCn {
+                                    "切换面板 #1–#4"
+                                } else {
+                                    "Focus pane #1–#4"
                                 },
                             ),
                             (
@@ -6803,6 +6841,247 @@ impl RustCommanderWorkspace {
                     cx.listener(|this, _ev, window, cx| {
                         this.close_modal(window, cx);
                         this.open_sendto_folder();
+                        cx.notify();
+                    }),
+                ));
+
+                Some(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, window, cx| {
+                                this.close_modal(window, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this, _ev, window, cx| {
+                                this.close_modal(window, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .child(card),
+                )
+            }
+            ActiveModal::LayoutPicker { position } => {
+                let locale = self.config.locale;
+                let ui_fs = self.config.ui_font_size;
+                let vp = window.viewport_size();
+                let menu_w = 228.0_f32;
+                let menu_h = 248.0_f32;
+                let x = f32::from(position.x)
+                    .min(f32::from(vp.width) - menu_w - 8.0)
+                    .max(8.0);
+                let y = (f32::from(position.y) + 12.0)
+                    .min(f32::from(vp.height) - menu_h - 8.0)
+                    .max(8.0);
+                let is_max = self.model.maximized.is_some();
+                let cur_preset = self.model.preset;
+                let presets = [
+                    (
+                        "lp-col2",
+                        rc_core::LayoutPreset::DualColumns,
+                        TextKey::LayoutDualColumns,
+                    ),
+                    (
+                        "lp-row2",
+                        rc_core::LayoutPreset::DualRows,
+                        TextKey::LayoutDualRows,
+                    ),
+                    (
+                        "lp-t2b1",
+                        rc_core::LayoutPreset::Top2Bottom1,
+                        TextKey::LayoutTop2Bottom1,
+                    ),
+                    (
+                        "lp-t1b2",
+                        rc_core::LayoutPreset::Top1Bottom2,
+                        TextKey::LayoutTop1Bottom2,
+                    ),
+                    ("lp-quad", rc_core::LayoutPreset::Quad, TextKey::LayoutQuad),
+                ];
+
+                let mini_cell = |border: gpui::Hsla, fill: gpui::Hsla| {
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .min_h(px(0.0))
+                        .rounded(px(1.5))
+                        .border_1()
+                        .border_color(border)
+                        .bg(fill)
+                };
+                let render_mini_layout = |preset: rc_core::LayoutPreset, selected: bool| {
+                    let border = if selected { pal.accent } else { pal.text_muted };
+                    let fill = if selected {
+                        pal.bg_button_active
+                    } else {
+                        pal.bg_window
+                    };
+                    let outer = div()
+                        .w(px(22.0))
+                        .h(px(14.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .gap(px(1.5));
+                    match preset {
+                        rc_core::LayoutPreset::DualColumns => outer
+                            .flex_row()
+                            .child(mini_cell(border, fill))
+                            .child(mini_cell(border, fill)),
+                        rc_core::LayoutPreset::DualRows => outer
+                            .flex_col()
+                            .child(mini_cell(border, fill))
+                            .child(mini_cell(border, fill)),
+                        rc_core::LayoutPreset::Top2Bottom1 => outer
+                            .flex_col()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_1()
+                                    .gap(px(1.5))
+                                    .child(mini_cell(border, fill))
+                                    .child(mini_cell(border, fill)),
+                            )
+                            .child(mini_cell(border, fill)),
+                        rc_core::LayoutPreset::Top1Bottom2 => {
+                            outer.flex_col().child(mini_cell(border, fill)).child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_1()
+                                    .gap(px(1.5))
+                                    .child(mini_cell(border, fill))
+                                    .child(mini_cell(border, fill)),
+                            )
+                        }
+                        rc_core::LayoutPreset::Quad => outer
+                            .flex_col()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_1()
+                                    .gap(px(1.5))
+                                    .child(mini_cell(border, fill))
+                                    .child(mini_cell(border, fill)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_1()
+                                    .gap(px(1.5))
+                                    .child(mini_cell(border, fill))
+                                    .child(mini_cell(border, fill)),
+                            ),
+                    }
+                };
+
+                let mut card = div()
+                    .id("layout-picker-card")
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(menu_w))
+                    .p(px(4.0))
+                    .rounded(px(6.0))
+                    .bg(pal.bg_header)
+                    .border_1()
+                    .border_color(pal.border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+
+                for (id, preset, label_key) in presets {
+                    let selected = !is_max && cur_preset == preset;
+                    card = card.child(
+                        div()
+                            .id(SharedString::from(id))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .rounded(px(4.0))
+                            .bg(if selected {
+                                pal.bg_button_active
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .hover(|s| s.bg(pal.bg_row_hover))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _ev, window, cx| {
+                                    this.apply_layout_preset(preset);
+                                    this.close_modal(window, cx);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(render_mini_layout(preset, selected))
+                                    .child(
+                                        div()
+                                            .text_size(px(ui_fs))
+                                            .text_color(if selected {
+                                                pal.accent
+                                            } else {
+                                                pal.text_primary
+                                            })
+                                            .child(t(locale, label_key)),
+                                    ),
+                            )
+                            .when(selected, |d| {
+                                d.child(
+                                    Icon::new(IconName::Check)
+                                        .size(px(13.0))
+                                        .text_color(pal.accent),
+                                )
+                            }),
+                    );
+                }
+
+                let max_label = if is_max {
+                    t(locale, TextKey::LayoutRestoreSplit)
+                } else {
+                    t(locale, TextKey::LayoutMaximizePane)
+                };
+                let max_shortcut = if cfg!(target_os = "macos") {
+                    "⌘⇧M"
+                } else {
+                    "Ctrl+Shift+M"
+                };
+                card = card.child(ctx_divider(pal)).child(ctx_menu_item(
+                    "lp-toggle-max",
+                    Some(if is_max {
+                        IconName::Minimize
+                    } else {
+                        IconName::Maximize
+                    }),
+                    max_label,
+                    Some(SharedString::from(max_shortcut)),
+                    is_max,
+                    ui_fs,
+                    pal,
+                    cx.listener(|this, _ev, window, cx| {
+                        let active = this.model.active;
+                        this.model.toggle_maximize(active);
+                        this.persist_state();
+                        this.close_modal(window, cx);
                         cx.notify();
                     }),
                 ));
