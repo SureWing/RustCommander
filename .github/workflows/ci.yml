@@ -62,7 +62,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test -p rc-vfs -p rc-core -p rc-platform
+      - run: cargo test -p rc-vfs -p rc-core -p rc-platform -p rc-ui-iced
       - run: cargo build --release -p rc-app
       - run: cargo build --release -p rc-app-iced
       - name: Package portable zip
@@ -111,6 +111,7 @@ jobs:
           mkdir -p dist/RustCommander-iced/config
           cp target/release/rust-commander-iced dist/RustCommander-iced/
           cp crates/rc-app/resources/icons/rust-commander-512.png dist/RustCommander-iced/rust-commander.png
+          sed -e 's/^Name=.*/Name=RustCommander (iced)/' -e 's/^Exec=.*/Exec=rust-commander-iced %F/' crates/rc-app/resources/linux/rust-commander.desktop > dist/RustCommander-iced/rust-commander-iced.desktop
           cp README.md LICENSE-MIT LICENSE-APACHE dist/RustCommander-iced/
           tar -czf RustCommander-iced-linux-x86_64-portable.tar.gz -C dist RustCommander-iced
       - uses: actions/upload-artifact@v4
@@ -130,7 +131,7 @@ jobs:
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test -p rc-vfs -p rc-core -p rc-platform
+      - run: cargo test -p rc-vfs -p rc-core -p rc-platform -p rc-ui-iced
       - name: Build macOS iced arm64
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"

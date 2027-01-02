@@ -15,3 +15,6 @@ rc-ui-iced.workspace = true
 iced.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[build-dependencies]
+embed-resource = "3"

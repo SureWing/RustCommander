@@ -75,7 +75,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         content = content
             .push(space::horizontal())
             .push(text(status_txt).size(11).color(pal.text_primary))
-            .push(progress_bar(0.0..=100.0, pct).length(140))
+            .push(progress_bar(0.0..=100.0, pct).girth(8).length(140))
             .push(
                 button(text(pause_label).size(11))
                     .padding([1, 6])
@@ -112,7 +112,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 .size(11)
                 .color(pal.text_primary),
             )
-            .push(progress_bar(0.0..=100.0, pct).length(120))
+            .push(progress_bar(0.0..=100.0, pct).girth(8).length(120))
             .push(
                 button(text(t(locale, TextKey::Cancel)).size(11))
                     .padding([1, 6])

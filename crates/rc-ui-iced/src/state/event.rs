@@ -99,7 +99,7 @@ pub enum BackendEvent {
     PropsFolderSizeReady {
         generation: u64,
         path: PathBuf,
-        size: u64,
+        size: Option<u64>,
     },
     NativeIconReady {
         key: String,

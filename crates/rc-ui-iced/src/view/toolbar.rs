@@ -39,17 +39,17 @@ pub fn view(app: &App) -> Element<'_, Message> {
 
     let file_group = row![
         btn(
-            format!("F5 {}", t(locale, TextKey::BtnCopy)),
+            t(locale, TextKey::BtnCopy).to_string(),
             UiAction::CopyToOpposite,
             true
         ),
         btn(
-            format!("F6 {}", t(locale, TextKey::BtnMove)),
+            t(locale, TextKey::BtnMove).to_string(),
             UiAction::MoveToOpposite,
             true
         ),
         btn(
-            format!("F7 {}", t(locale, TextKey::BtnNewFolder)),
+            t(locale, TextKey::BtnNewFolder).to_string(),
             UiAction::OpenNewItemModal {
                 pane: active,
                 is_dir: true,
@@ -57,12 +57,12 @@ pub fn view(app: &App) -> Element<'_, Message> {
             true,
         ),
         btn(
-            format!("F2 {}", t(locale, TextKey::BtnRename)),
+            t(locale, TextKey::BtnRename).to_string(),
             UiAction::OpenRenameModal(active),
             true,
         ),
         btn(
-            format!("Del {}", t(locale, TextKey::BtnDelete)),
+            t(locale, TextKey::BtnDelete).to_string(),
             UiAction::RequestDelete { permanent: false },
             true,
         ),
@@ -136,15 +136,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
     // Wrap it in a fixed-height box so the separator stays a short hairline.
     let divider = || container(rule::vertical(1)).width(1).height(16);
 
-    let bar_content = row![
-        nav_group,
-        divider(),
-        file_group,
-        divider(),
-        tools_group,
-    ]
-    .spacing(6)
-    .align_y(Alignment::Center);
+    let bar_content = row![nav_group, divider(), file_group, divider(), tools_group,]
+        .spacing(6)
+        .align_y(Alignment::Center);
 
     // Only the left group scrolls; `right_group` stays pinned to the right edge.
     let scroller = scrollable(bar_content)

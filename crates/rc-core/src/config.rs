@@ -489,6 +489,38 @@ impl AppConfig {
         self.set_column_visible(col, next);
     }
 
+    /// Show or hide the extension column in **both** panes.
+    ///
+    /// The extension column is a global feature: either it is rendered as its
+    /// own column in every pane (and the file name is shown without the
+    /// extension) or it is folded into the file name column. Keeping both
+    /// panes' column lists in sync with `ext_column_mode` avoids a state in
+    /// which the mode and the visible column lists disagree.
+    pub fn set_ext_column_visible(&mut self, visible: bool) {
+        self.ext_column_mode = if visible {
+            ExtensionColumnMode::Separate
+        } else {
+            ExtensionColumnMode::Combined
+        };
+        for pane in [PaneId::Left, PaneId::Right] {
+            let cols = self.columns_mut(pane);
+            if visible {
+                if !cols.visible_columns.contains(&ColumnKind::Extension) {
+                    // `ColumnKind::ALL` lists the extension first, so this is
+                    // the canonical position of the column.
+                    cols.visible_columns.insert(0, ColumnKind::Extension);
+                }
+            } else {
+                cols.visible_columns.retain(|c| *c != ColumnKind::Extension);
+            }
+        }
+    }
+
+    /// Switch the extension column mode and keep both panes in sync.
+    pub fn set_ext_column_mode(&mut self, mode: ExtensionColumnMode) {
+        self.set_ext_column_visible(mode == ExtensionColumnMode::Separate);
+    }
+
     pub fn column_width(&self, col: ColumnKind) -> f32 {
         self.column_widths
             .get(&col)

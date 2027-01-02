@@ -5933,6 +5933,7 @@ dependencies = [
 name = "rc-app-iced"
 version = "0.2.10"
 dependencies = [
+ "embed-resource",
  "iced",
  "rc-core",
  "rc-platform",

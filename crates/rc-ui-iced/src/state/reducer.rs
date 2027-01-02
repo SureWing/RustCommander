@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use rc_core::{
     detect_archive_format, hits_to_virtual_entries, rename_stem_range, resolve_drop_intent, t,
-    AppConfig, ConflictChoice, ConflictDecision, DragButton, DragModifiers, DropIntent,
+    AppConfig, ColumnKind, ConflictChoice, ConflictDecision, DragButton, DragModifiers, DropIntent,
     DropTargetKind, FolderSizeStats, Locale, PaneId, QuickJumpScope, SearchEvent, SearchQuery,
     SortDirection, SortField, TabCloseResult, TabId, TextKey, ThemeMode, TransferKind,
     TransferStatus,
@@ -340,10 +340,13 @@ pub fn reduce(state: &mut AppState, action: UiAction) -> Vec<Effect> {
             persist_only(state)
         }
         UiAction::ToggleExtensionMode => {
-            state.config.ext_column_mode = match state.config.ext_column_mode {
+            let next = match state.config.ext_column_mode {
                 rc_core::ExtensionColumnMode::Separate => rc_core::ExtensionColumnMode::Combined,
                 rc_core::ExtensionColumnMode::Combined => rc_core::ExtensionColumnMode::Separate,
             };
+            // The mode and the column lists of both panes must stay in sync,
+            // otherwise the header and the column list disagree.
+            state.config.set_ext_column_mode(next);
             persist_only(state)
         }
         UiAction::ToggleTheme => {
@@ -366,10 +369,17 @@ pub fn reduce(state: &mut AppState, action: UiAction) -> Vec<Effect> {
             persist_only(state)
         }
         UiAction::SetColumnVisible { pane, col, visible } => {
-            state
-                .config
-                .columns_mut(pane)
-                .set_column_visible(col, visible);
+            if col == ColumnKind::Extension {
+                // The extension column is a global feature: it is either shown
+                // as its own column in both panes or folded into the name
+                // column.
+                state.config.set_ext_column_visible(visible);
+            } else {
+                state
+                    .config
+                    .columns_mut(pane)
+                    .set_column_visible(col, visible);
+            }
             persist_only(state)
         }
         UiAction::MoveColumn {
@@ -1515,7 +1525,7 @@ pub fn reduce(state: &mut AppState, action: UiAction) -> Vec<Effect> {
             vec![]
         }
         UiAction::SetSettingsExtMode(m) => {
-            state.config.ext_column_mode = m;
+            state.config.set_ext_column_mode(m);
             vec![]
         }
         UiAction::SetSettingsShowHidden(v) => {
@@ -1915,6 +1925,15 @@ pub fn reduce(state: &mut AppState, action: UiAction) -> Vec<Effect> {
             vec![]
         }
         UiAction::GestureCursorLeftWindow(modifiers) => {
+            // A column resize / reorder gesture must not stay stuck when the
+            // pointer leaves the window (the release event never arrives).
+            if matches!(
+                state.gesture,
+                GestureState::ResizingColumn { .. } | GestureState::DraggingColumn { .. }
+            ) {
+                state.gesture.reset();
+                return vec![];
+            }
             if cfg!(any(target_os = "macos", windows)) {
                 if let GestureState::Dragging {
                     button: DragButton::Left,
@@ -2081,6 +2100,9 @@ pub fn apply(state: &mut AppState, event: BackendEvent) -> Vec<Effect> {
             effects
         }
         BackendEvent::DrivesLoaded(drives) => {
+            if state.drives == drives {
+                return vec![];
+            }
             state.drives = drives;
             let mut effects = vec![];
             for pane in [PaneId::Left, PaneId::Right] {
@@ -2425,8 +2447,10 @@ pub fn apply(state: &mut AppState, event: BackendEvent) -> Vec<Effect> {
             if generation != state.generations.props_measure {
                 return vec![];
             }
-            state.model.left.folder_sizes.insert(path.clone(), size);
-            state.model.right.folder_sizes.insert(path.clone(), size);
+            if let Some(bytes) = size {
+                state.model.left.folder_sizes.insert(path.clone(), bytes);
+                state.model.right.folder_sizes.insert(path.clone(), bytes);
+            }
             if let ModalState::Properties {
                 path: mp,
                 folder_size,
@@ -2434,8 +2458,10 @@ pub fn apply(state: &mut AppState, event: BackendEvent) -> Vec<Effect> {
                 ..
             } = &mut state.modal
             {
-                if *mp == path {
-                    *folder_size = Some(size);
+                if paths_equal(mp, &path) {
+                    if let Some(bytes) = size {
+                        *folder_size = Some(bytes);
+                    }
                     *measuring = false;
                 }
             }
@@ -2601,7 +2627,11 @@ fn remove_path_from_set(set: &mut HashSet<PathBuf>, path: &Path) -> bool {
         return true;
     }
     let mut removed = false;
-    let candidates: Vec<PathBuf> = set.iter().filter(|p| paths_equal(p, path)).cloned().collect();
+    let candidates: Vec<PathBuf> = set
+        .iter()
+        .filter(|p| paths_equal(p, path))
+        .cloned()
+        .collect();
     for c in candidates {
         set.remove(&c);
         removed = true;
@@ -2614,7 +2644,11 @@ fn remove_path_from_map(map: &mut HashMap<PathBuf, u64>, path: &Path) -> Option<
     if let Some(v) = map.remove(path) {
         return Some(v);
     }
-    let candidates: Vec<PathBuf> = map.keys().filter(|p| paths_equal(p, path)).cloned().collect();
+    let candidates: Vec<PathBuf> = map
+        .keys()
+        .filter(|p| paths_equal(p, path))
+        .cloned()
+        .collect();
     let mut removed = None;
     for c in candidates {
         if let Some(v) = map.remove(&c) {
@@ -2663,6 +2697,9 @@ fn reload(state: &mut AppState, pane: PaneId) -> Effect {
 }
 
 fn navigate_pane(state: &mut AppState, pane: PaneId, target: VfsPath) -> Vec<Effect> {
+    // Drop any in-flight row/blank gesture so the release event of a double-click
+    // never lands on the same index in the newly opened directory.
+    state.gesture.reset();
     state.model.active = pane;
     let p = state.pane_mut(pane);
     p.tabs.navigate(target);
@@ -2676,6 +2713,7 @@ fn navigate_pane(state: &mut AppState, pane: PaneId, target: VfsPath) -> Vec<Eff
 }
 
 fn open_tab_at(state: &mut AppState, pane: PaneId, path: VfsPath) -> Vec<Effect> {
+    state.gesture.reset();
     state.model.active = pane;
     let p = state.pane_mut(pane);
     p.tabs.open_tab(path, true);
@@ -3508,6 +3546,27 @@ fn handle_gesture_move(
             hover,
             ..
         } => {
+            // On macOS (AppKit + winit 0.30), `mouseExited:` (`CursorLeft`) is not reliably
+            // delivered while a mouse button is held down; instead winit continues emitting
+            // out-of-bounds `CursorMoved` events. Launch the native outbound drag session as
+            // soon as the pointer crosses the window edge so files can be dropped onto the
+            // Dock Trash, Finder, or other apps.
+            let out_of_window = position.x < 0.0
+                || position.y < 0.0
+                || position.x > state.window_size.0
+                || position.y > state.window_size.1;
+            if cfg!(any(target_os = "macos", windows))
+                && out_of_window
+                && button == DragButton::Left
+                && !sources.is_empty()
+            {
+                state.gesture.reset();
+                return vec![Effect::StartExternalDrag {
+                    paths: sources,
+                    allow_move: modifiers.shift,
+                }];
+            }
+
             let intent = match &hover {
                 Some(t) if is_valid_paths_drop(&sources, t.dir()) => {
                     let target_kind = match t {
@@ -3654,10 +3713,18 @@ fn handle_gesture_move(
             col,
             origin_x,
             active,
-            target_slot,
             ..
         } => {
-            let now_active = active || (position.x - origin_x).abs() >= DRAG_THRESHOLD_PX;
+            let dx = position.x - origin_x;
+            let now_active = active || dx.abs() >= DRAG_THRESHOLD_PX;
+            // The insertion slot is recomputed on every move: the dragged column
+            // is virtually moved by `dx` and inserted before the first column
+            // whose center lies to the right of the virtual center.
+            let target_slot = if now_active {
+                super::layout::column_drop_slot(state, pane, col, dx)
+            } else {
+                None
+            };
             state.gesture = GestureState::DraggingColumn {
                 pane,
                 col,
@@ -3817,6 +3884,38 @@ fn handle_gesture_release(
             state.config.columns_mut(pane).move_column(col, slot);
             persist_only(state)
         }
+        GestureState::DraggingColumn {
+            pane,
+            col,
+            active: true,
+            target_slot: None,
+            ..
+        } => {
+            // The drag never moved far enough to compute a slot: treat it as a
+            // plain click on the column header.
+            reduce(
+                state,
+                UiAction::SortBy {
+                    pane,
+                    field: col.sort_field(),
+                },
+            )
+        }
+        GestureState::DraggingColumn {
+            pane,
+            col,
+            active: false,
+            ..
+        } => {
+            // A click (without drag) on a column header sorts by that column.
+            reduce(
+                state,
+                UiAction::SortBy {
+                    pane,
+                    field: col.sort_field(),
+                },
+            )
+        }
         _ => vec![],
     }
 }
@@ -3825,11 +3924,20 @@ fn handle_modal_key(state: &mut AppState, key: ModalKey) -> Vec<Effect> {
     match key {
         ModalKey::Escape => reduce(state, UiAction::CloseModal),
         ModalKey::Enter => match &state.modal {
-            // Only handle Enter for modals without a focused `text_input::on_submit`,
-            // preventing double-submit and IME candidate confirmation hijacking.
-            ModalState::ConfirmDelete { .. } | ModalState::ConfirmCloseLockedTab { .. } => {
-                submit_modal(state)
-            }
+            // `Enter` reaches this handler only when nothing captured it: a focused
+            // `text_input` consumes it (and fires its own `on_submit`), and a focused
+            // button consumes it to activate itself. When the user clicked a neutral
+            // part of the dialog, `Enter` used to be a no-op ("dead key") — it now
+            // submits the dialog like the OK button does.
+            ModalState::Rename { .. }
+            | ModalState::NewItem { .. }
+            | ModalState::AddressBar { .. }
+            | ModalState::TabAlias { .. }
+            | ModalState::QuickJump { .. }
+            | ModalState::Search { .. }
+            | ModalState::Hotlist { .. }
+            | ModalState::ConfirmDelete { .. }
+            | ModalState::ConfirmCloseLockedTab { .. } => submit_modal(state),
             _ => vec![],
         },
         ModalKey::F2 => reduce(state, UiAction::ToggleRenameStemSelection),

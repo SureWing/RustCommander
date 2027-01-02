@@ -2590,7 +2590,7 @@ impl RustCommanderWorkspace {
                                 pal,
                                 cx.listener(move |this, _ev, window, cx| {
                                     this.close_modal(window, cx);
-                                    this.open_properties(pane, p_props.clone());
+                                    this.open_properties(pane, p_props.clone(), cx);
                                     cx.notify();
                                 }),
                             ))
@@ -5683,29 +5683,31 @@ impl RustCommanderWorkspace {
                             t(locale, TextKey::AboutOpenReleases),
                             cx,
                         ))
-                        .child(
-                            div()
-                                .p(px(8.0))
-                                .rounded(px(6.0))
-                                .bg(pal.bg_header)
-                                .border_1()
-                                .border_color(pal.border)
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .child(
-                                    div()
-                                        .text_size(px(ui_fs - 0.5))
-                                        .text_color(pal.text_primary)
-                                        .child(t(locale, TextKey::AboutListaryTipTitle)),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px((ui_fs - 1.5).max(10.0)))
-                                        .text_color(pal.text_secondary)
-                                        .child(t(locale, TextKey::AboutListaryTipBody)),
-                                ),
-                        )
+                        .when(cfg!(windows), |col| {
+                            col.child(
+                                div()
+                                    .p(px(8.0))
+                                    .rounded(px(6.0))
+                                    .bg(pal.bg_header)
+                                    .border_1()
+                                    .border_color(pal.border)
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(ui_fs - 0.5))
+                                            .text_color(pal.text_primary)
+                                            .child(t(locale, TextKey::AboutListaryTipTitle)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px((ui_fs - 1.5).max(10.0)))
+                                            .text_color(pal.text_secondary)
+                                            .child(t(locale, TextKey::AboutListaryTipBody)),
+                                    ),
+                            )
+                        })
                 } else {
                     let g1 = shortcut_group(
                         t(locale, TextKey::ShortcutSecFile),

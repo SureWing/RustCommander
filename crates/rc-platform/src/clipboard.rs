@@ -517,7 +517,33 @@ fn parse_macos_clipboard_json(raw: &str) -> (i64, Vec<PathBuf>) {
                             Some('u') => {
                                 let hex: String = (0..4).filter_map(|_| chars.next()).collect();
                                 if let Ok(code) = u16::from_str_radix(&hex, 16) {
-                                    if let Some(c) = char::from_u32(code as u32) {
+                                    if (0xD800..=0xDBFF).contains(&code) {
+                                        // High surrogate: consume paired `\uXXXX` low surrogate so
+                                        // emoji and supplementary CJK characters in filenames survive.
+                                        let mut low_code = None;
+                                        if chars.peek() == Some(&'\\') {
+                                            let mut look = chars.clone();
+                                            let _ = look.next(); // '\\'
+                                            if look.next() == Some('u') {
+                                                let lhex: String =
+                                                    (0..4).filter_map(|_| look.next()).collect();
+                                                if let Ok(low) = u16::from_str_radix(&lhex, 16) {
+                                                    if (0xDC00..=0xDFFF).contains(&low) {
+                                                        low_code = Some(low);
+                                                        chars = look;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if let Some(low) = low_code {
+                                            let hi = (code - 0xD800) as u32;
+                                            let lo = (low - 0xDC00) as u32;
+                                            let cp = 0x10000 + ((hi << 10) | lo);
+                                            if let Some(c) = char::from_u32(cp) {
+                                                s.push(c);
+                                            }
+                                        }
+                                    } else if let Some(c) = char::from_u32(code as u32) {
                                         s.push(c);
                                     }
                                 }
@@ -714,7 +740,7 @@ mod tests {
 
     #[test]
     fn parse_macos_clipboard_json_preserves_whitespace_and_escapes() {
-        let raw = r#"{"changeCount":42,"paths":[" /tmp/ lead and trail ","/tmp/a\"b\\c\nd"]}"#;
+        let raw = r#"{"changeCount":42,"paths":[" /tmp/ lead and trail ","/tmp/a\"b\\c\nd","/tmp/\uD83D\uDCC1 folder/\uD83D\uDE00.txt"]}"#;
         let (cc, paths) = parse_macos_clipboard_json(raw);
         assert_eq!(cc, 42);
         assert_eq!(
@@ -722,6 +748,7 @@ mod tests {
             vec![
                 PathBuf::from(" /tmp/ lead and trail "),
                 PathBuf::from("/tmp/a\"b\\c\nd"),
+                PathBuf::from("/tmp/📁 folder/😀.txt"),
             ]
         );
     }

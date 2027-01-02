@@ -475,6 +475,42 @@ impl DualPaneModel {
     }
 }
 
+/// Build the clickable breadcrumb segments of a local path.
+///
+/// On Windows the `Prefix("C:")` + `RootDir("\\")` pair is merged into a single
+/// `C:\` segment so clicking the drive root never navigates to the relative
+/// path `C:`. Shared by the address bar view and by the drag-and-drop
+/// hit-testing so both agree on the segment list.
+pub fn breadcrumb_segments(path: &Path) -> Vec<(String, PathBuf)> {
+    use std::path::Component;
+
+    let mut segments: Vec<(String, PathBuf)> = Vec::new();
+    let mut acc = PathBuf::new();
+    let mut comps = path.components().peekable();
+    while let Some(comp) = comps.next() {
+        match comp {
+            Component::Prefix(p) => {
+                acc.push(p.as_os_str());
+                let mut label = p.as_os_str().to_string_lossy().into_owned();
+                if let Some(Component::RootDir) = comps.peek() {
+                    if let Some(root) = comps.next() {
+                        acc.push(root.as_os_str());
+                        label.push_str(&root.as_os_str().to_string_lossy());
+                    }
+                }
+                segments.push((label, acc.clone()));
+            }
+            other => {
+                acc.push(other.as_os_str());
+                let label = other.as_os_str().to_string_lossy().into_owned();
+                let label = if label.is_empty() { "/".into() } else { label };
+                segments.push((label, acc.clone()));
+            }
+        }
+    }
+    segments
+}
+
 /// Collapse deep breadcrumb segments so the drive/root and trailing current directories remain visible.
 ///
 /// Returns `(ellipsis_jump_path, visible_segments)`: when collapsed, `visible_segments[0]` is the root

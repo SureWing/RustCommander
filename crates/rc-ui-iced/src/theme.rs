@@ -129,12 +129,12 @@ impl Palette {
                 bg_button_hover: rgb(0xd4dae6),
                 bg_button_active: rgb(0xc4d3f5),
                 bg_drop_highlight: rgb(0xcdf5dd),
-                drop_copy_border: rgb(0x16a34a),
+                drop_copy_border: rgb(0x15803d),
                 drop_copy_bg: rgb(0xdcfce7),
-                drop_copy_badge_bg: rgb(0x16a34a),
+                drop_copy_badge_bg: rgb(0x15803d),
                 drop_move_border: rgb(0xd97706),
                 drop_move_bg: rgb(0xfef3c7),
-                drop_move_badge_bg: rgb(0xa85500),
+                drop_move_badge_bg: rgb(0x9a4e00),
                 badge_text: rgb(0xffffff),
                 border: rgb(0xd0d7e2),
                 border_active: rgb(0x2563eb),
@@ -146,7 +146,7 @@ impl Palette {
                 accent: rgb(0x2563eb),
                 danger: rgb(0xb82d3d),
                 danger_bg: rgb(0xc93b4b),
-                warning: rgb(0xb47b00),
+                warning: rgb(0x9a6700),
                 success: rgb(0x1a7f37),
                 folder_icon: rgb(0xd98a1c),
                 folder_icon_on_selected: rgb(0xfde047),
@@ -419,16 +419,17 @@ pub fn flat_button(theme: &Theme, status: button::Status) -> button::Style {
 
 pub fn primary_button(theme: &Theme, status: button::Status) -> button::Style {
     let pal = Palette::from_theme(theme);
-    let bg = match status {
-        button::Status::Hovered => pal.border_active,
-        button::Status::Pressed => pal.bg_row_selected,
-        _ => pal.accent,
+    let (bg, text_c, border_c) = match status {
+        button::Status::Hovered => (pal.border_active, pal.badge_text, pal.accent),
+        button::Status::Pressed => (pal.bg_row_selected, pal.badge_text, pal.accent),
+        button::Status::Disabled => (pal.bg_header, pal.text_muted, pal.border),
+        button::Status::Active => (pal.accent, pal.badge_text, pal.accent),
     };
     button::Style {
         background: Some(Background::Color(bg)),
-        text_color: pal.badge_text,
+        text_color: text_c,
         border: Border {
-            color: pal.accent,
+            color: border_c,
             width: 1.0,
             radius: 4.0.into(),
         },
@@ -438,15 +439,16 @@ pub fn primary_button(theme: &Theme, status: button::Status) -> button::Style {
 
 pub fn danger_button(theme: &Theme, status: button::Status) -> button::Style {
     let pal = Palette::from_theme(theme);
-    let bg = match status {
-        button::Status::Hovered => pal.danger,
-        _ => pal.danger_bg,
+    let (bg, text_c, border_c) = match status {
+        button::Status::Hovered => (pal.danger, pal.badge_text, pal.danger),
+        button::Status::Disabled => (pal.bg_header, pal.text_muted, pal.border),
+        _ => (pal.danger_bg, pal.badge_text, pal.danger_bg),
     };
     button::Style {
         background: Some(Background::Color(bg)),
-        text_color: pal.badge_text,
+        text_color: text_c,
         border: Border {
-            color: pal.danger_bg,
+            color: border_c,
             width: 1.0,
             radius: 4.0.into(),
         },

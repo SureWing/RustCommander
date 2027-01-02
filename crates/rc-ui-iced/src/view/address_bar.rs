@@ -1,11 +1,9 @@
 //! Clickable breadcrumb path bar with collapsed segments, Windows Prefix+RootDir
 //! merging, drives shortcut, and edit button.
 
-use std::path::Component;
-
 use iced::widget::{button, container, row, scrollable, text};
 use iced::{Alignment, Element, Length};
-use rc_core::{collapse_breadcrumb_segments, t, PaneId, TextKey};
+use rc_core::{breadcrumb_segments, collapse_breadcrumb_segments, t, PaneId, TextKey};
 use rc_vfs::VfsPath;
 
 use crate::app::App;
@@ -49,32 +47,7 @@ pub fn view(app: &App, pane: PaneId) -> Element<'_, Message> {
             );
         }
         VfsPath::Local(path) => {
-            let mut segments: Vec<(String, std::path::PathBuf)> = Vec::new();
-            let mut acc = std::path::PathBuf::new();
-            let mut comps = path.components().peekable();
-            while let Some(comp) = comps.next() {
-                match comp {
-                    // On Windows, merge `Prefix("C:")` + `RootDir("\\")` into a single `C:\` segment
-                    // so clicking the drive root never navigates to relative `C:`.
-                    Component::Prefix(p) => {
-                        acc.push(p.as_os_str());
-                        let mut label = p.as_os_str().to_string_lossy().into_owned();
-                        if let Some(Component::RootDir) = comps.peek() {
-                            if let Some(root) = comps.next() {
-                                acc.push(root.as_os_str());
-                                label.push_str(&root.as_os_str().to_string_lossy());
-                            }
-                        }
-                        segments.push((label, acc.clone()));
-                    }
-                    other => {
-                        acc.push(other.as_os_str());
-                        let label = other.as_os_str().to_string_lossy().into_owned();
-                        let label = if label.is_empty() { "/".into() } else { label };
-                        segments.push((label, acc.clone()));
-                    }
-                }
-            }
+            let segments: Vec<(String, std::path::PathBuf)> = breadcrumb_segments(path);
 
             let (ellipsis_target, visible_segs) = collapse_breadcrumb_segments(&segments, 6);
             // Render root segment FIRST, then `…` (when collapsed), then remaining tail segments.

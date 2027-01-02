@@ -7,12 +7,26 @@
 //!      specifically omitting `Enter` on text-input modals so IME confirmation & `on_submit`
 //!      never double-fire.
 
-use iced::keyboard::{key::Named, Event, Key};
+use iced::keyboard::{key::Named, Event, Key, Modifiers};
 use rc_core::keymap::{Action as KeymapAction, KeyStroke};
 use rc_core::{KeymapConfig, PaneId};
 use rc_platform::ClipboardOp;
 
 use crate::state::{ModalKey, UiAction};
+
+/// AltGr detection.
+///
+/// * Windows / Linux: AltGr is reported as **Ctrl+Alt**.
+/// * macOS: AltGr is **Ctrl+Option**, while `Modifiers::command()` is the **Cmd** key.
+///
+/// `Modifiers::control()` is the physical Ctrl bit on every platform, so
+/// `control() && alt()` identifies AltGr correctly everywhere. Using
+/// `command() && alt()` instead would classify the very common macOS
+/// **Cmd+Option** chord as AltGr and silently drop it.
+#[inline]
+fn is_altgr(modifiers: Modifiers) -> bool {
+    modifiers.control() && modifiers.alt()
+}
 
 fn event_matches_stroke(event: &Event, stroke: &KeyStroke) -> bool {
     let Event::KeyPressed { key, modifiers, .. } = event else {
@@ -21,8 +35,8 @@ fn event_matches_stroke(event: &Event, stroke: &KeyStroke) -> bool {
     let ctrl_or_cmd = modifiers.command();
     let alt = modifiers.alt();
     let shift = modifiers.shift();
-    // Never treat AltGr (Ctrl+Alt on Windows) as a Ctrl shortcut.
-    if ctrl_or_cmd && alt {
+    // Never treat AltGr as a Ctrl shortcut.
+    if is_altgr(*modifiers) {
         return false;
     }
     if ctrl_or_cmd != stroke.ctrl || alt != stroke.alt || shift != stroke.shift {
@@ -95,12 +109,16 @@ pub fn map_key(
         return None;
     };
 
-    // AltGr arrives as Ctrl+Alt on Windows; never treat it as a Ctrl/Alt shortcut,
-    // but still allow printable AltGr characters (`@`, `€`, `\`, `{`, `[`, etc.) in quick filter.
-    let altgr = modifiers.command() && modifiers.alt();
+    // AltGr arrives as Ctrl+Alt (Windows/Linux) or Ctrl+Option (macOS); never treat it as a
+    // Ctrl/Alt shortcut, but still allow printable AltGr characters
+    // (`@`, `€`, `\`, `{`, `[`, etc.) in quick filter.
+    let altgr = is_altgr(*modifiers);
     let primary = modifiers.command() && !modifiers.alt();
     let alt_only = modifiers.alt() && !modifiers.command();
     let no_cmd_alt = !modifiers.command() && !modifiers.alt();
+    // Physical Ctrl without Cmd/Alt — on macOS this is the only way to reach Ctrl+Tab,
+    // since `command()` is the Cmd key there.
+    let ctrl_only = modifiers.control() && !modifiers.command() && !modifiers.alt();
     let shift = modifiers.shift();
 
     // 1. Check user-configurable bindings from `keymap.toml` first (skipping CloseTab,
@@ -158,6 +176,14 @@ pub fn map_key(
     // 2. Non-configurable / navigation defaults.
     match key.as_ref() {
         Key::Named(named) => {
+            if ctrl_only {
+                return match named {
+                    Named::Tab => Some(UiAction::CycleTab {
+                        delta: if shift { -1 } else { 1 },
+                    }),
+                    _ => None,
+                };
+            }
             if primary {
                 return match named {
                     Named::Tab => Some(UiAction::CycleTab {
@@ -205,14 +231,19 @@ pub fn map_key(
         Key::Character(c) => {
             if primary {
                 return match c.to_ascii_lowercase().as_str() {
-                    "," => Some(UiAction::OpenSettings),
+                    "," if !shift => Some(UiAction::OpenSettings),
                     "f" if !shift => Some(UiAction::OpenQuickJump),
-                    "l" => Some(UiAction::OpenAddressBar(active)),
-                    "u" => Some(UiAction::SwapPanes),
-                    "=" | "+" => Some(UiAction::SyncOppositeToActive),
-                    "c" if !is_drives => Some(UiAction::ClipboardCopyOrCut(ClipboardOp::Copy)),
-                    "x" if !is_drives => Some(UiAction::ClipboardCopyOrCut(ClipboardOp::Cut)),
-                    "v" if !is_drives => Some(UiAction::ClipboardPaste),
+                    "l" if !shift => Some(UiAction::OpenAddressBar(active)),
+                    "u" if !shift => Some(UiAction::SwapPanes),
+                    "=" if !shift => Some(UiAction::SyncOppositeToActive),
+                    "+" => Some(UiAction::SyncOppositeToActive),
+                    "c" if !shift && !is_drives => {
+                        Some(UiAction::ClipboardCopyOrCut(ClipboardOp::Copy))
+                    }
+                    "x" if !shift && !is_drives => {
+                        Some(UiAction::ClipboardCopyOrCut(ClipboardOp::Cut))
+                    }
+                    "v" if !shift && !is_drives => Some(UiAction::ClipboardPaste),
                     _ => None,
                 };
             }

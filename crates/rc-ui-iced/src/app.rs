@@ -51,6 +51,11 @@ pub struct App {
     pub icon_cache: IconCache,
     pub current_modifiers: keyboard::Modifiers,
     pub last_cursor: crate::state::Point2,
+    /// Whether `last_cursor` reflects a real, recent pointer position inside
+    /// the window. iced 0.14 delivers no position for external file drops, so
+    /// the drop target can only be derived from the pointer position when it
+    /// is still trustworthy; otherwise the active pane is used.
+    cursor_known: bool,
     pub renderer_info: Option<String>,
     pub list_font: Option<iced::Font>,
     list_font_cache: HashMap<String, &'static str>,
@@ -79,6 +84,7 @@ impl App {
             icon_cache: IconCache::default(),
             current_modifiers: keyboard::Modifiers::empty(),
             last_cursor: crate::state::Point2::new(240.0, 180.0),
+            cursor_known: false,
             renderer_info: None,
             list_font: None,
             list_font_cache: HashMap::new(),
@@ -140,6 +146,10 @@ impl App {
                     UiAction::GestureStartSplitResize { origin_x, origin_y } => {
                         *origin_x = self.last_cursor.x;
                         *origin_y = self.last_cursor.y;
+                    }
+                    UiAction::GestureStartColumnResize { origin_x, .. }
+                    | UiAction::GestureStartColumnDrag { origin_x, .. } => {
+                        *origin_x = self.last_cursor.x;
                     }
                     UiAction::GesturePressBlank {
                         pane,
@@ -323,6 +333,7 @@ impl App {
             iced::mouse::Event::CursorMoved { position } => {
                 let pt = crate::state::Point2::new(position.x, position.y);
                 self.last_cursor = pt;
+                self.cursor_known = true;
                 if !self.state.gesture.is_idle() {
                     let modifiers = rc_core::DragModifiers {
                         shift: self.current_modifiers.shift(),
@@ -337,6 +348,9 @@ impl App {
                 Task::none()
             }
             iced::mouse::Event::CursorLeft => {
+                // The pointer is no longer over the window: any remembered
+                // position is now meaningless for drop-target resolution.
+                self.cursor_known = false;
                 if !self.state.gesture.is_idle() {
                     let modifiers = rc_core::DragModifiers {
                         shift: self.current_modifiers.shift(),
@@ -391,8 +405,17 @@ impl App {
             }
             window::Event::Unfocused => {
                 self.current_modifiers = keyboard::Modifiers::empty();
+                // Another app took the focus: the pointer position we remember
+                // no longer tells us anything about where the user will drop.
+                self.cursor_known = false;
                 let effects = reducer::reduce(&mut self.state, UiAction::WindowUnfocused);
                 self.run_effects(effects)
+            }
+            window::Event::FileHovered(_) => {
+                // A drag is hovering over the window but no position is
+                // reported: our remembered pointer position is stale.
+                self.cursor_known = false;
+                Task::none()
             }
             window::Event::FileDropped(path) => {
                 self.pending_file_drops.push(path);
@@ -411,12 +434,22 @@ impl App {
         if paths.is_empty() {
             return Task::none();
         }
-        let target_dir = crate::state::layout::hit_test_drop_target(
-            &self.state,
-            self.last_cursor,
-            [self.viewports[0].offset_y, self.viewports[1].offset_y],
-        )
-        .map(|t| t.dir().clone())
+        // iced 0.14 does not report where an external drop happened, so the
+        // pointer position is the only hint we have. When it is not
+        // trustworthy (pointer left the window, another app took the focus,
+        // or no move was ever seen) we deliberately fall back to the active
+        // pane instead of guessing with a stale position - a stale hit test
+        // could drop files into an unrelated subfolder of the other pane.
+        let target_dir = if self.cursor_known {
+            crate::state::layout::hit_test_drop_target(
+                &self.state,
+                self.last_cursor,
+                [self.viewports[0].offset_y, self.viewports[1].offset_y],
+            )
+            .map(|t| t.dir().clone())
+        } else {
+            None
+        }
         .or_else(|| {
             self.state
                 .model
@@ -904,6 +937,10 @@ impl App {
     }
 
     fn sync_list_font(&mut self) {
+        // Avoid leaking intermediate keystrokes while the user is typing in Settings.
+        if matches!(self.state.modal, ModalState::Settings(_)) {
+            return;
+        }
         let name = self.state.config.list_font_family.trim();
         if name.is_empty() {
             self.list_font = None;

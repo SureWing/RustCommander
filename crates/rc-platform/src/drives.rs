@@ -260,13 +260,17 @@ fn list_drives_macos() -> Vec<DriveInfo> {
                 continue;
             }
             let p = entry.path();
-            if !p.is_dir() {
-                continue;
-            }
-            if std::fs::canonicalize(&p).is_ok_and(|c| c == root_path) {
-                continue; // Skip symlink to `/` (e.g. Macintosh HD).
-            }
+            // Check mount locality *before* calling `is_dir()` or `canonicalize()` so
+            // an unreachable SMB/NFS share never blocks drive enumeration.
             let is_local = macos_is_local_mount(&p);
+            if is_local {
+                if !p.is_dir() {
+                    continue;
+                }
+                if std::fs::canonicalize(&p).is_ok_and(|c| c == root_path) {
+                    continue; // Skip symlink to `/` (e.g. Macintosh HD).
+                }
+            }
             let (free_bytes, total_bytes) = if is_local {
                 unix_disk_space(&p)
             } else {

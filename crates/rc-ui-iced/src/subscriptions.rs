@@ -46,18 +46,29 @@ pub fn all(app: &App) -> Subscription<Message> {
 
     if app.state.modal.is_open() {
         // Only intercept modal keys when no `text_input` is already consuming them via
-        // IME or `on_submit` — except `Escape` / `Tab` / `F2` / `Arrows`.
+        // IME or `on_submit`.
+        //
+        // `text_input` captures Enter / Backspace / Delete / Home / End / ArrowLeft /
+        // ArrowRight / Escape. When such an event arrives with `Status::Captured` the
+        // widget already handled it, so the modal must not act on it a second time
+        // (e.g. `Enter` would submit twice, `ArrowLeft`/`ArrowRight` would move the
+        // caret *and* the modal selection at the same time).
+        //
+        // `ArrowUp` / `ArrowDown` are never captured by `text_input`, so they always
+        // reach the modal — that is how the result list and the QuickJump action menu
+        // are navigated while the query input keeps the focus.
         subs.push(event::listen_with(|event, status, _window| {
             let Event::Keyboard(k_ev) = event else {
                 return None;
             };
             let mk = keymap::map_modal_key(&k_ev)?;
-            if matches!(
-                mk,
-                crate::state::ModalKey::Enter
-                    | crate::state::ModalKey::ArrowUp
-                    | crate::state::ModalKey::ArrowDown
-            ) && status == event::Status::Captured
+            if status == event::Status::Captured
+                && matches!(
+                    mk,
+                    crate::state::ModalKey::Enter
+                        | crate::state::ModalKey::ArrowLeft
+                        | crate::state::ModalKey::ArrowRight
+                )
             {
                 return None;
             }

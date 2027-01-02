@@ -215,9 +215,10 @@ mod macos_impl {
 
         unsafe impl NSObjectProtocol for RcDragSource {}
 
+        #[allow(non_snake_case)]
         unsafe impl NSDraggingSource for RcDragSource {
             #[unsafe(method(draggingSession:sourceOperationMaskForDraggingContext:))]
-            fn dragging_session_source_operation_mask_for_dragging_context(
+            fn draggingSession_sourceOperationMaskForDraggingContext(
                 &self,
                 _session: &NSDraggingSession,
                 context: NSDraggingContext,
@@ -231,7 +232,7 @@ mod macos_impl {
             }
 
             #[unsafe(method(draggingSession:endedAtPoint:operation:))]
-            fn dragging_session_ended_at_point_operation(
+            fn draggingSession_endedAtPoint_operation(
                 &self,
                 _session: &NSDraggingSession,
                 _screen_point: NSPoint,
@@ -247,19 +248,28 @@ mod macos_impl {
                         .filter(|p| std::fs::symlink_metadata(p).is_ok())
                         .collect();
                     if let Some(cb) = cb {
-                        if !remaining.is_empty() {
+                        if remaining.is_empty() {
+                            // Everything is already gone from the source folder.
+                            cb(ExternalDragResult::Moved);
+                        } else {
                             let _ = std::thread::Builder::new()
                                 .name("rc-mac-trash-drop".into())
                                 .spawn(move || {
-                                    if let Err(err) = crate::system::trash_paths(&remaining) {
-                                        eprintln!(
-                                            "RustCommander macOS drag-to-trash failed: {err}"
-                                        );
-                                    }
-                                    cb(ExternalDragResult::Moved);
+                                    // Only report `Moved` when the Trash operation really
+                                    // succeeded. Reporting `Moved` on failure would remove the
+                                    // entries from the file list even though the files are still
+                                    // in place.
+                                    let result = match crate::system::trash_paths(&remaining) {
+                                        Ok(()) => ExternalDragResult::Moved,
+                                        Err(err) => {
+                                            eprintln!(
+                                                "RustCommander macOS drag-to-trash failed: {err}"
+                                            );
+                                            ExternalDragResult::Cancelled
+                                        }
+                                    };
+                                    cb(result);
                                 });
-                        } else {
-                            cb(ExternalDragResult::Moved);
                         }
                     } else if !remaining.is_empty() {
                         let _ = crate::system::trash_paths(&remaining);
@@ -271,6 +281,15 @@ mod macos_impl {
                         ExternalDragResult::Copied
                     } else if operation.contains(NSDragOperation::Link) {
                         ExternalDragResult::Linked
+                    } else if operation.contains(NSDragOperation::Generic) {
+                        // The drop target did not report a specific operation. Derive the
+                        // outcome from the files themselves: when they are gone the drop
+                        // moved them, otherwise nothing happened.
+                        if paths.iter().all(|p| std::fs::symlink_metadata(p).is_err()) {
+                            ExternalDragResult::Moved
+                        } else {
+                            ExternalDragResult::Cancelled
+                        }
                     } else {
                         ExternalDragResult::Cancelled
                     };
@@ -377,6 +396,9 @@ mod macos_impl {
         let workspace = NSWorkspace::sharedWorkspace();
         let mut items: Vec<Retained<NSDraggingItem>> = Vec::with_capacity(paths.len());
         let mut valid_paths: Vec<PathBuf> = Vec::with_capacity(paths.len());
+        // Only resolve individual file icons for the visible fanned stack (first 8 items)
+        // so dragging hundreds of files never stalls the macOS main thread.
+        let mut fallback_icon = None;
         for (i, path) in paths.iter().enumerate() {
             if std::fs::symlink_metadata(path).is_err() {
                 continue;
@@ -386,8 +408,20 @@ mod macos_impl {
             let url = NSURL::fileURLWithPath(&ns_path);
             let writer: &ProtocolObject<dyn NSPasteboardWriting> = ProtocolObject::from_ref(&*url);
             let item = NSDraggingItem::initWithPasteboardWriter(NSDraggingItem::alloc(), writer);
-            let icon = workspace.iconForFile(&ns_path);
-            icon.setSize(NSSize::new(32.0, 32.0));
+            let icon = if i < 8 {
+                let ic = workspace.iconForFile(&ns_path);
+                ic.setSize(NSSize::new(32.0, 32.0));
+                if fallback_icon.is_none() {
+                    fallback_icon = Some(ic.clone());
+                }
+                ic
+            } else {
+                fallback_icon.clone().unwrap_or_else(|| {
+                    let ic = workspace.iconForFile(&ns_path);
+                    ic.setSize(NSSize::new(32.0, 32.0));
+                    ic
+                })
+            };
             let offset = (i.min(8) as f64) * 3.0;
             let frame = NSRect::new(
                 NSPoint::new(origin.x - 16.0 + offset, origin.y - 16.0 - offset),
@@ -412,8 +446,29 @@ mod macos_impl {
             cell.borrow_mut().push(source.clone());
         });
 
-        let session =
-            view.beginDraggingSessionWithItems_event_source(&ns_items, &drag_event, source_proto);
+        // `beginDraggingSessionWithItems:event:source:` returns nil when AppKit refuses to
+        // start the session (for example when the view is no longer in a window). The
+        // generated objc2 binding panics on a nil return, so the message is sent manually
+        // and a nil session is treated as "the drag never started".
+        let session: Option<Retained<NSDraggingSession>> = unsafe {
+            objc2::msg_send![
+                view,
+                beginDraggingSessionWithItems: &*ns_items,
+                event: &*drag_event,
+                source: source_proto,
+            ]
+        };
+        let Some(session) = session else {
+            // The session never started: drop the source again and report the failure so
+            // the caller does not wait forever for a drag result.
+            ACTIVE_DRAG_SOURCES.with(|cell| {
+                cell.borrow_mut().retain(|s| !std::ptr::eq(&**s, &*source));
+            });
+            if let Some(cb) = source.ivars().on_end.borrow_mut().take() {
+                cb(ExternalDragResult::NotStarted);
+            }
+            return false;
+        };
         session.setAnimatesToStartingPositionsOnCancelOrFail(true);
         session.setDraggingFormation(NSDraggingFormation::Pile);
         true

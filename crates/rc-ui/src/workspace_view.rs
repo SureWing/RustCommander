@@ -30,17 +30,20 @@ use rc_core::{
     TransferControl, TransferEngine, TransferEvent, TransferJob, TransferKind, TransferProgress,
     TransferStatus, WatchEvent,
 };
+#[cfg(windows)]
+use rc_platform::start_external_file_drag;
+#[cfg(target_os = "macos")]
+use rc_platform::start_external_file_drag_in_window;
 use rc_platform::{
     create_desktop_shortcuts, detect_index_backend, extract_native_icon, is_default_file_manager,
     launch_sendto_target, list_drives, list_sendto_targets, native_icon_cache_key, open_default,
     open_terminal_at, read_file_clipboard, restore_default_file_manager, reveal_in_system_explorer,
-    search_index, sendto_folder_path, set_default_file_manager, show_file_properties,
-    show_native_context_menu_ex, trash_paths, user_documents_dir, write_file_clipboard,
-    ClipboardFiles, ClipboardOp, DriveInfo, DriveKind, IndexBackend, InstanceMessage,
-    NativeIconData, SendToKind, SendToTarget,
+    search_index, sendto_folder_path, set_default_file_manager, show_native_context_menu_ex,
+    trash_paths, user_documents_dir, write_file_clipboard, ClipboardFiles, ClipboardOp, DriveInfo,
+    DriveKind, IndexBackend, InstanceMessage, NativeIconData, SendToKind, SendToTarget,
 };
-#[cfg(windows)]
-use rc_platform::{start_external_file_drag, ExternalDragResult};
+#[cfg(any(windows, target_os = "macos"))]
+use rc_platform::{show_file_properties, ExternalDragResult};
 use rc_vfs::{
     EntryKind, FileEntry, FileFlags, FileSystem, LocalFs, ReadDirOptions, VfsPath, VirtualListFs,
 };
@@ -4147,13 +4150,48 @@ impl RustCommanderWorkspace {
         }
     }
 
-    pub(crate) fn open_properties(&mut self, pane: PaneId, path: PathBuf) {
+    pub(crate) fn open_properties(&mut self, pane: PaneId, path: PathBuf, cx: &mut Context<Self>) {
         if self.has_conflict_modal() {
             return;
         }
-        if let Ok(true) = show_file_properties(&path) {
-            return;
+        #[cfg(windows)]
+        {
+            if let Ok(true) = show_file_properties(&path) {
+                return;
+            }
+            self.open_in_app_properties(pane, path);
+            let _ = cx;
         }
+        #[cfg(target_os = "macos")]
+        {
+            // On macOS, Finder "Get Info" runs `osascript`; keep it off the UI thread so the
+            // window never freezes while AppleScript launches.
+            let entity = cx.entity().clone();
+            let path_bg = path.clone();
+            let (tx, rx) = flume::bounded::<bool>(1);
+            std::thread::spawn(move || {
+                let opened = matches!(show_file_properties(&path_bg), Ok(true));
+                let _ = tx.send(opened);
+            });
+            cx.spawn(async move |_weak, cx| {
+                let opened = rx.recv_async().await.unwrap_or(false);
+                if !opened {
+                    let _ = entity.update(cx, |ws, cx| {
+                        ws.open_in_app_properties(pane, path);
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            let _ = cx;
+            self.open_in_app_properties(pane, path);
+        }
+    }
+
+    fn open_in_app_properties(&mut self, pane: PaneId, path: PathBuf) {
         match LocalFs::stat_sync(&path) {
             Ok(entry) => {
                 self.cancel_modal_workers();
@@ -7574,7 +7612,7 @@ impl Render for RustCommanderWorkspace {
                     let payload = ev.drag(cx);
                     this.drag_active_feedback = Some(payload.feedback.clone());
                     this.drag_active_source = Some((payload.source_pane, payload.button));
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "macos"))]
                     {
                         let vp = window.viewport_size();
                         let px_pos = f32::from(ev.event.position.x);
@@ -7595,6 +7633,7 @@ impl Render for RustCommanderWorkspace {
                             this.clear_drag_hover();
                             cx.stop_active_drag(window);
                             let entity = cx.entity().clone();
+                            #[cfg(windows)]
                             window.defer(cx, move |_w, cx| {
                                 let res = start_external_file_drag(&paths, allow_move);
                                 entity.update(cx, |ws, cx| {
@@ -7614,9 +7653,66 @@ impl Render for RustCommanderWorkspace {
                                     }
                                 });
                             });
+                            #[cfg(target_os = "macos")]
+                            window.defer(cx, move |w, cx| {
+                                use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                                let ns_view = match HasWindowHandle::window_handle(w)
+                                    .ok()
+                                    .map(|h| h.as_raw())
+                                {
+                                    Some(RawWindowHandle::AppKit(h)) => h.ns_view.as_ptr() as isize,
+                                    _ => 0,
+                                };
+                                if ns_view == 0 {
+                                    entity.update(cx, |ws, _cx| {
+                                        ws.external_drag_dispatched = false;
+                                    });
+                                    return;
+                                }
+                                let (tx, rx) = flume::bounded::<ExternalDragResult>(1);
+                                let started = start_external_file_drag_in_window(
+                                    ns_view,
+                                    &paths,
+                                    allow_move,
+                                    move |r| {
+                                        let _ = tx.send(r);
+                                    },
+                                );
+                                if !started {
+                                    entity.update(cx, |ws, _cx| {
+                                        ws.external_drag_dispatched = false;
+                                    });
+                                    return;
+                                }
+                                let entity_done = entity.clone();
+                                let done_paths = paths.clone();
+                                cx.spawn(async move |_weak, cx| {
+                                    let res = rx
+                                        .recv_async()
+                                        .await
+                                        .unwrap_or(ExternalDragResult::Cancelled);
+                                    let _ = entity_done.update(cx, |ws, cx| {
+                                        ws.external_drag_dispatched = false;
+                                        if res == ExternalDragResult::Moved {
+                                            ws.invalidate_folder_sizes_for(&done_paths);
+                                            let candidates: Vec<PathBuf> = ws
+                                                .cut_paths
+                                                .iter()
+                                                .filter(|p| done_paths.contains(p))
+                                                .cloned()
+                                                .collect();
+                                            ws.spawn_prune_cut_paths(candidates);
+                                            ws.reload_pane(PaneId::Left);
+                                            ws.reload_pane(PaneId::Right);
+                                            cx.notify();
+                                        }
+                                    });
+                                })
+                                .detach();
+                            });
                         }
                     }
-                    #[cfg(not(windows))]
+                    #[cfg(not(any(windows, target_os = "macos")))]
                     let _ = window;
                 },
             ))
@@ -7913,7 +8009,7 @@ impl Render for RustCommanderWorkspace {
                 } else if m.alt && !m.shift && key == "enter" {
                     if !is_drives {
                         if let Some(entry) = this.model.pane(pane).cursor_entry().cloned() {
-                            this.open_properties(pane, entry.path);
+                            this.open_properties(pane, entry.path, cx);
                         }
                     }
                 } else if key == "enter" {

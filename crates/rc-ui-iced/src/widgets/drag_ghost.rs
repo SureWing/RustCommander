@@ -21,14 +21,8 @@ pub fn file_drag_ghost<'a>(
     locale: Locale,
 ) -> Element<'a, Message> {
     let (label, is_move) = match intent {
-        DropIntent::Copy(_) => (
-            format!("+ {} ({count})", t(locale, TextKey::DragCopy)),
-            false,
-        ),
-        DropIntent::Move(_) => (
-            format!("→ {} ({count})", t(locale, TextKey::DragMove)),
-            true,
-        ),
+        DropIntent::Copy(_) => (format!("{} ({count})", t(locale, TextKey::DragCopy)), false),
+        DropIntent::Move(_) => (format!("{} ({count})", t(locale, TextKey::DragMove)), true),
         DropIntent::ContextMenu(_) => (
             format!("⋮ {} ({count})", t(locale, TextKey::DragMenu)),
             false,

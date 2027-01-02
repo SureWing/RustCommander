@@ -60,16 +60,33 @@ fn socket_key_for_config(config_dir: &Path) -> String {
 }
 
 fn socket_fs_path(key: &str) -> PathBuf {
+    // Unix `sockaddr_un.sun_path` is only 104 bytes on macOS (108 on Linux).
+    // Long `$TMPDIR` values (e.g. `/var/folders/...`) can exceed that limit and
+    // trigger `ENAMETOOLONG`, which would silently disable persistence in `main.rs`.
+    #[cfg(unix)]
+    const MAX_SUN_PATH_BYTES: usize = 100;
+
     #[cfg(unix)]
     {
         if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR") {
             let dir = PathBuf::from(xdg);
             if dir.is_absolute() && dir.is_dir() {
-                return dir.join(key);
+                let candidate = dir.join(key);
+                if candidate.as_os_str().len() <= MAX_SUN_PATH_BYTES {
+                    return candidate;
+                }
             }
         }
+        let temp_candidate = std::env::temp_dir().join(key);
+        if temp_candidate.as_os_str().len() <= MAX_SUN_PATH_BYTES {
+            return temp_candidate;
+        }
+        PathBuf::from("/tmp").join(key)
     }
-    std::env::temp_dir().join(key)
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir().join(key)
+    }
 }
 
 fn make_name<'a>(key: &'a str, socket_path: Option<&'a Path>) -> Result<Name<'a>, PlatformError> {

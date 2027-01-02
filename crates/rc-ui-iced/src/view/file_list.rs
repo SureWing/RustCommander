@@ -6,14 +6,14 @@ use iced::widget::{
 };
 use iced::{Alignment, Element, Length};
 use rc_core::{
-    format_entry_attributes, format_entry_type, t, ColumnKind, ExtensionColumnMode, HitTestMode,
-    Locale, PaneId, SortDirection, SortField, TextKey,
+    format_entry_attributes, format_entry_type, t, ColumnKind, HitTestMode, Locale, PaneId,
+    SortDirection, SortField, TextKey,
 };
 use rc_vfs::{FileEntry, VfsPath};
 
 use crate::app::{pane_slot, App};
 use crate::message::{Message, ViewEvent};
-use crate::state::layout::LIST_HEADER_HEIGHT;
+use crate::state::layout::{COLUMN_GRIP_WIDTH, LIST_HEADER_HEIGHT};
 use crate::state::{drive_kind_label, ContextMenuKind, DropTarget, GestureState, Point2, UiAction};
 use crate::theme::{self, Palette, RowKind};
 use crate::widgets::icon::fallback_glyph;
@@ -57,39 +57,10 @@ pub fn view(app: &App, pane: PaneId) -> Element<'_, Message> {
     let list_font = app.list_font;
     let vp = app.viewports[pane_slot(pane)];
     let col_cfg = app.state.config.columns(pane);
-    let ext_separate = app.state.config.ext_column_mode == ExtensionColumnMode::Separate;
+    let ext_separate = crate::state::layout::ext_column_separate(&app.state, pane);
     let hit_name_only = app.state.config.hit_test_mode == HitTestMode::NameOnly;
 
-    let other_cols_w: f32 = if is_drives {
-        110.0 + 96.0 + 96.0 + 3.0 * 4.0 + 12.0
-    } else {
-        let mut sum = 0.0;
-        let mut count = 0usize;
-        for &col in &col_cfg.visible_columns {
-            if col == ColumnKind::Extension && !ext_separate {
-                continue;
-            }
-            sum += col_cfg.column_width(col);
-            count += 1;
-        }
-        sum + count as f32 * 4.0 + 12.0
-    };
-    let min_name_w = 180.0;
-    let (left_rect, right_rect) = crate::state::layout::pane_rects(
-        app.state.window_size,
-        app.state.config.show_sidebar,
-        app.state.model.split,
-        app.state.config.split_ratio,
-        app.state.model.active,
-    );
-    let pane_inner_w = match pane {
-        PaneId::Left => left_rect,
-        PaneId::Right => right_rect,
-    }
-    .map(|r| (r.width - 6.0).max(160.0))
-    .unwrap_or(600.0);
-    let table_w = pane_inner_w.max(min_name_w + other_cols_w);
-    let name_col_w = (table_w - other_cols_w).max(min_name_w);
+    let (table_w, name_col_w) = crate::state::layout::list_table_width(&app.state, pane);
 
     // Sortable column header
     let arrow = |field: SortField| -> &'static str {
@@ -176,16 +147,35 @@ pub fn view(app: &App, pane: PaneId) -> Element<'_, Message> {
             }
             let w = col_cfg.column_width(col);
             let field = col.sort_field();
+            let label = text(format!("{}{}", column_title(locale, col), arrow(field)))
+                .size(11)
+                .wrapping(text::Wrapping::None);
+            // The resize grip is a *nested* mouse area: it captures the press
+            // before the surrounding cell sees it, so a drag starting on the
+            // grip resizes the column while a drag starting on the label
+            // reorders it. (An `iced` mouse area never receives the press of
+            // a child that captured the event.)
+            let grip = mouse_area(
+                container(text(""))
+                    .width(Length::Fixed(COLUMN_GRIP_WIDTH))
+                    .height(Length::Fixed(LIST_HEADER_HEIGHT - 8.0)),
+            )
+            .on_press(Message::Action(UiAction::GestureStartColumnResize {
+                pane,
+                col,
+                origin_x: 0.0,
+            }));
             header_row = header_row.push(
-                button(
-                    text(format!("{}{}", column_title(locale, col), arrow(field)))
-                        .size(11)
-                        .wrapping(text::Wrapping::None),
+                mouse_area(
+                    container(row![label, space::horizontal(), grip].align_y(Alignment::Center))
+                        .padding([2, 4])
+                        .width(Length::Fixed(w)),
                 )
-                .padding([2, 4])
-                .width(w)
-                .style(theme::menu_item_button)
-                .on_press(Message::Action(UiAction::SortBy { pane, field })),
+                .on_press(Message::Action(UiAction::GestureStartColumnDrag {
+                    pane,
+                    col,
+                    origin_x: 0.0,
+                })),
             );
         }
     }

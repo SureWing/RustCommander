@@ -23,6 +23,7 @@ pub fn view(app: &App) -> Option<Element<'_, Message>> {
         .align_y(Alignment::Center),
     )
     .padding([8, 12])
+    .max_width(420.0)
     .style(move |t| theme::toast_card(t, is_error));
 
     Some(

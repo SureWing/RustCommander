@@ -9,8 +9,8 @@ pub mod local;
 pub mod virtual_list;
 
 pub use local::{
-    is_symlink_or_junction, is_symlink_or_junction_at, normalize_long_path, paths_equal, same_parent,
-    strip_extended_path_prefix, LocalFs,
+    is_symlink_or_junction, is_symlink_or_junction_at, normalize_long_path, paths_equal,
+    same_parent, strip_extended_path_prefix, LocalFs,
 };
 pub use virtual_list::VirtualListFs;
 

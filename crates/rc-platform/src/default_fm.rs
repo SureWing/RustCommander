@@ -312,7 +312,9 @@ mod macos_impl {
             rest = &rest[pos + key.len()..];
             let Some(open) = rest.find('<') else { break };
             rest = &rest[open + 1..];
-            let Some(close) = rest.find("</string>") else { break };
+            let Some(close) = rest.find("</string>") else {
+                break;
+            };
             let value = rest[..close].trim();
             if !value.is_empty() {
                 return Some(value.to_string());
@@ -334,7 +336,7 @@ mod macos_impl {
 
     pub fn set_default() -> Result<(), PlatformError> {
         let status = Command::new("defaults")
-            .args(["write", "-g", "NSFileViewer", "-string", bundle_id()])
+            .args(["write", "-g", "NSFileViewer", "-string", &bundle_id()])
             .status()?;
         if !status.success() {
             return Err(PlatformError::Io(std::io::Error::other(

@@ -60,30 +60,34 @@ pub fn run_folder_size(
                         }
                     }
                     res = &mut worker => {
-                        if let Ok((stats, cancelled)) = res {
-                            let _ = output
-                                .send(Message::Backend(BackendEvent::FolderSizeProgress {
-                                    generation,
-                                    stats,
-                                    done: !cancelled,
-                                    cancelled,
-                                }))
-                                .await;
-                        }
+                        let (stats, done, cancelled) = match res {
+                            Ok((stats, cancelled)) => (stats, !cancelled, cancelled),
+                            Err(_) => (Default::default(), false, true),
+                        };
+                        let _ = output
+                            .send(Message::Backend(BackendEvent::FolderSizeProgress {
+                                generation,
+                                stats,
+                                done,
+                                cancelled,
+                            }))
+                            .await;
                         return;
                     }
                 }
             }
-            if let Ok((stats, cancelled)) = worker.await {
-                let _ = output
-                    .send(Message::Backend(BackendEvent::FolderSizeProgress {
-                        generation,
-                        stats,
-                        done: !cancelled,
-                        cancelled,
-                    }))
-                    .await;
-            }
+            let (stats, done, cancelled) = match worker.await {
+                Ok((stats, cancelled)) => (stats, !cancelled, cancelled),
+                Err(_) => (Default::default(), false, true),
+            };
+            let _ = output
+                .send(Message::Backend(BackendEvent::FolderSizeProgress {
+                    generation,
+                    stats,
+                    done,
+                    cancelled,
+                }))
+                .await;
         }),
         |m| m,
     )
@@ -101,15 +105,11 @@ pub fn run_props_measure(generation: u64, path: PathBuf, cancel: Arc<AtomicBool>
             (path, size)
         },
         move |(path, size)| {
-            if let Some(bytes) = size {
-                Message::Backend(BackendEvent::PropsFolderSizeReady {
-                    generation,
-                    path,
-                    size: bytes,
-                })
-            } else {
-                Message::Action(crate::state::UiAction::Noop)
-            }
+            Message::Backend(BackendEvent::PropsFolderSizeReady {
+                generation,
+                path,
+                size,
+            })
         },
     )
 }

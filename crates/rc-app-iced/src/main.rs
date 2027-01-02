@@ -104,6 +104,26 @@ fn parse_args() -> CliArgs {
                     config_dir = Some(PathBuf::from(rest));
                 }
             }
+            "--help" | "-h" => {
+                println!(
+                    "RustCommander (iced) {}\n\
+                     Usage: rust-commander-iced [OPTIONS] [LEFT_PATH] [RIGHT_PATH]\n\
+                     Options:\n\
+                       --config-dir <DIR>   Override configuration directory\n\
+                       --new-window         Open a new independent window\n\
+                       --select, -s         Reveal/select the given file path\n\
+                       --new-tab, -t        Open path(s) in a new tab\n\
+                       --software           Force software rendering (tiny-skia)\n\
+                       -h, --help           Show this help message\n\
+                       -V, --version        Show version information",
+                    env!("CARGO_PKG_VERSION")
+                );
+                std::process::exit(0);
+            }
+            "--version" | "-V" => {
+                println!("rust-commander-iced {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
             "--new-window" => new_window = true,
             "--software" => software = true,
             "--select" | "-s" => select = true,
@@ -177,16 +197,17 @@ fn init_logging(paths: &PortablePaths) {
 
 fn main() -> iced::Result {
     let cli = parse_args();
-    if cli.software && std::env::var_os("ICED_BACKEND").is_none() {
-        // Must happen before iced creates its compositor (single-threaded here).
+    if cli.software {
+        // Explicit `--software` flag always overrides any inherited ICED_BACKEND
+        // (must happen before iced creates its compositor while single-threaded).
         std::env::set_var("ICED_BACKEND", "tiny-skia");
     }
 
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("."));
     let paths = PortablePaths::resolve(&exe, cli.config_dir.clone()).ensure_writable();
-    init_logging(&paths);
 
     let mut persist_enabled = !cli.new_window;
+    let mut single_instance_err: Option<String> = None;
     let mut instance_guard = if cli.new_window {
         None
     } else {
@@ -201,12 +222,16 @@ fn main() -> iced::Result {
             Ok(Some(guard)) => Some(guard),
             Ok(None) => return Ok(()),
             Err(e) => {
-                tracing::warn!(error = %e, "single-instance IPC unavailable; persistence off");
+                single_instance_err = Some(e.to_string());
                 persist_enabled = false;
                 None
             }
         }
     };
+    init_logging(&paths);
+    if let Some(err) = single_instance_err {
+        tracing::warn!(error = %err, "single-instance IPC unavailable; persistence off");
+    }
     let incoming_rx = instance_guard.as_mut().and_then(|g| g.take_incoming());
 
     let mut config: AppConfig = load_toml_or_default(&paths.config_file());

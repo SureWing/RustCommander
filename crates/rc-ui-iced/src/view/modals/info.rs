@@ -70,22 +70,123 @@ pub fn about<'a>(app: &App, active_tab: usize) -> Element<'a, Message> {
         }
         info_col.into()
     } else {
+        let mod_k = if cfg!(target_os = "macos") {
+            "Cmd"
+        } else {
+            "Ctrl"
+        };
+        let del_k = if cfg!(target_os = "macos") {
+            "Cmd+Backspace"
+        } else {
+            "Del"
+        };
+        let zh = locale == rc_core::Locale::ZhCn;
         let rows = [
-            ("F2", "Rename"),
-            ("F5 / F6", "Copy / Move to opposite pane"),
-            ("F7 / Shift+F4", "New folder / New file"),
-            ("Del / Shift+Del", "Trash / Permanent delete"),
-            ("Tab / Ctrl+U", "Switch pane / Swap panes"),
-            ("Backspace", "Go up (or pop quick filter)"),
-            ("Double-click blank", "Go up (Directory Opus style)"),
-            ("Ctrl+T / Ctrl+W / Ctrl+Shift+T", "New / Close / Reopen tab"),
-            ("Ctrl+F / Ctrl+Shift+F", "QuickJump / Global search"),
+            ("F2".to_string(), if zh { "重命名" } else { "Rename" }),
             (
-                "Ctrl+D / Ctrl+L / Ctrl+H",
-                "Hotlist / Address bar / Hidden files",
+                "F5 / F6".to_string(),
+                if zh {
+                    "复制 / 移动到对侧面板"
+                } else {
+                    "Copy / Move to opposite pane"
+                },
             ),
-            ("Ctrl+, / F1", "Settings / Shortcuts"),
-            ("Alt+Shift+Enter", "Calculate folder size"),
+            (
+                "F7 / Shift+F4".to_string(),
+                if zh {
+                    "新建文件夹 / 新建文件"
+                } else {
+                    "New folder / New file"
+                },
+            ),
+            (
+                format!("{del_k} / Shift+{del_k}"),
+                if zh {
+                    if cfg!(target_os = "macos") {
+                        "移到废纸篓 / 永久删除"
+                    } else {
+                        "移到回收站 / 永久删除"
+                    }
+                } else if cfg!(target_os = "macos") {
+                    "Move to Trash / Permanent delete"
+                } else {
+                    "Trash / Permanent delete"
+                },
+            ),
+            (
+                format!("Tab / {mod_k}+U"),
+                if zh {
+                    "切换面板 / 互换左右面板"
+                } else {
+                    "Switch pane / Swap panes"
+                },
+            ),
+            (
+                "Backspace".to_string(),
+                if zh {
+                    "返回上级（或退格快速筛选）"
+                } else {
+                    "Go up (or pop quick filter)"
+                },
+            ),
+            (
+                if zh {
+                    "双击空白处"
+                } else {
+                    "Double-click blank"
+                }
+                .to_string(),
+                if zh {
+                    "返回上级目录 (Directory Opus 风格)"
+                } else {
+                    "Go up (Directory Opus style)"
+                },
+            ),
+            (
+                format!("{mod_k}+T / {mod_k}+W / {mod_k}+Shift+T"),
+                if zh {
+                    "新建 / 关闭 / 恢复标签"
+                } else {
+                    "New / Close / Reopen tab"
+                },
+            ),
+            (
+                format!("{mod_k}+F / {mod_k}+Shift+F"),
+                if zh {
+                    "快速跳转 / 全局搜索"
+                } else {
+                    "QuickJump / Global search"
+                },
+            ),
+            (
+                format!("{mod_k}+D / {mod_k}+L / {mod_k}+H"),
+                if zh {
+                    "收藏夹 / 地址栏 / 隐藏文件"
+                } else {
+                    "Hotlist / Address bar / Hidden files"
+                },
+            ),
+            (
+                format!("{mod_k}+, / F1"),
+                if zh {
+                    "设置 / 快捷键"
+                } else {
+                    "Settings / Shortcuts"
+                },
+            ),
+            (
+                if cfg!(target_os = "macos") {
+                    "Option+Shift+Enter"
+                } else {
+                    "Alt+Shift+Enter"
+                }
+                .to_string(),
+                if zh {
+                    "统计文件夹大小"
+                } else {
+                    "Calculate folder size"
+                },
+            ),
         ];
         let mut sc = column![].spacing(4);
         for (k, desc) in rows {
