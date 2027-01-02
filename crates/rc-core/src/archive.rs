@@ -1072,6 +1072,13 @@ fn validate_tar_archive(archive_path: &Path, cancel: &AtomicBool) -> Result<(), 
             }
             'l' => {
                 if let Some((left, target)) = line.rsplit_once(" -> ") {
+                    if let Some((_, first_target)) = line.split_once(" -> ") {
+                        if first_target.trim() != target.trim() {
+                            return Err(ArchiveError::CommandFailed(format!(
+                                "refusing ambiguous symlink entry in tar archive: {line}"
+                            )));
+                        }
+                    }
                     let name = left.split_whitespace().last().unwrap_or("");
                     if link_target_escapes(name, target.trim()) {
                         return Err(ArchiveError::CommandFailed(format!(
@@ -1082,6 +1089,13 @@ fn validate_tar_archive(archive_path: &Path, cancel: &AtomicBool) -> Result<(), 
             }
             'h' => {
                 if let Some((left, target)) = line.rsplit_once(" link to ") {
+                    if let Some((_, first_target)) = line.split_once(" link to ") {
+                        if first_target.trim() != target.trim() {
+                            return Err(ArchiveError::CommandFailed(format!(
+                                "refusing ambiguous hardlink entry in tar archive: {line}"
+                            )));
+                        }
+                    }
                     let name = left.split_whitespace().last().unwrap_or("");
                     if link_target_escapes(name, target.trim()) {
                         return Err(ArchiveError::CommandFailed(format!(

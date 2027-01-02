@@ -473,6 +473,9 @@ impl FileSystem for LocalFs {
 #[cfg(windows)]
 fn clear_readonly_if_windows(path: &Path) -> bool {
     if let Ok(meta) = fs::symlink_metadata(path) {
+        if is_symlink_or_junction_at(path, &meta) {
+            return false;
+        }
         let mut perms = meta.permissions();
         if perms.readonly() {
             perms.set_readonly(false);
@@ -490,6 +493,9 @@ fn clear_readonly_if_windows(_path: &Path) -> bool {
 #[cfg(windows)]
 fn restore_readonly_if_windows(path: &Path) {
     if let Ok(meta) = fs::symlink_metadata(path) {
+        if is_symlink_or_junction_at(path, &meta) {
+            return;
+        }
         let mut perms = meta.permissions();
         perms.set_readonly(true);
         let _ = fs::set_permissions(path, perms);

@@ -273,8 +273,22 @@ mod windows_impl {
     }
 }
 
+/// Minimal extraction of `CFBundleIdentifier` from an `Info.plist`.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn parse_bundle_identifier(plist: &str) -> Option<String> {
+    let key_tag = "<key>CFBundleIdentifier</key>";
+    let key_pos = plist.find(key_tag)?;
+    let after_key = &plist[key_pos + key_tag.len()..];
+    let str_open = after_key.find("<string>")?;
+    let after_open = &after_key[str_open + "<string>".len()..];
+    let str_close = after_open.find("</string>")?;
+    let value = after_open[..str_close].trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
 #[cfg(target_os = "macos")]
 mod macos_impl {
+    use super::parse_bundle_identifier;
     use std::process::Command;
 
     use super::MACOS_BUNDLE_ID;
@@ -302,26 +316,6 @@ mod macos_impl {
             }
         }
         MACOS_BUNDLE_ID.to_string()
-    }
-
-    /// Minimal extraction of `CFBundleIdentifier` from an `Info.plist`.
-    fn parse_bundle_identifier(plist: &str) -> Option<String> {
-        let key = "CFBundleIdentifier";
-        let mut rest = plist;
-        while let Some(pos) = rest.find(key) {
-            rest = &rest[pos + key.len()..];
-            let Some(open) = rest.find('<') else { break };
-            rest = &rest[open + 1..];
-            let Some(close) = rest.find("</string>") else {
-                break;
-            };
-            let value = rest[..close].trim();
-            if !value.is_empty() {
-                return Some(value.to_string());
-            }
-            rest = &rest[close..];
-        }
-        None
     }
 
     pub fn is_default() -> bool {
@@ -496,7 +490,7 @@ MimeType=inode/directory;\n"
 
 #[cfg(test)]
 mod tests {
-    use super::escape_desktop_exec_path;
+    use super::{escape_desktop_exec_path, parse_bundle_identifier};
 
     #[test]
     fn desktop_exec_escape_handles_special_chars_and_rejects_control() {
@@ -506,5 +500,22 @@ mod tests {
         );
         assert_eq!(escape_desktop_exec_path("/opt/bad\nname"), None);
         assert_eq!(escape_desktop_exec_path("/opt/bad\0name"), None);
+    }
+
+    #[test]
+    fn parse_bundle_identifier_extracts_clean_id_from_plist() {
+        let plist = r#"
+  <key>CFBundleExecutable</key>
+  <string>rust-commander</string>
+  <key>CFBundleIdentifier</key>
+  <string>com.rustcommander.app</string>
+  <key>CFBundleName</key>
+  <string>RustCommander</string>
+"#;
+        assert_eq!(
+            parse_bundle_identifier(plist).as_deref(),
+            Some("com.rustcommander.app")
+        );
+        assert_eq!(parse_bundle_identifier("<dict></dict>"), None);
     }
 }

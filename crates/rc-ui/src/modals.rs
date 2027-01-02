@@ -3459,9 +3459,13 @@ impl RustCommanderWorkspace {
                                                 this.show_toast(msg, true);
                                             }
                                             this.close_modal(window, cx);
-                                        } else if !(is_dir
-                                            && this.model.active_pane().tabs.active_tab().lock_mode
-                                                == TabLockMode::Locked)
+                                        } else if this
+                                            .model
+                                            .active_pane()
+                                            .tabs
+                                            .active_tab()
+                                            .lock_mode
+                                            != TabLockMode::Locked
                                         {
                                             if let Some(parent) = p_c.parent() {
                                                 this.model.active_pane_mut().pending_cursor_name =
@@ -5804,7 +5808,11 @@ impl RustCommanderWorkspace {
                             (primary_shortcut("T"), t(locale, TextKey::CtxNewTab)),
                             (primary_shortcut("W"), t(locale, TextKey::BtnCloseTab)),
                             (
-                                primary_shortcut("Tab"),
+                                if cfg!(target_os = "macos") {
+                                    "Ctrl+Tab".into()
+                                } else {
+                                    primary_shortcut("Tab")
+                                },
                                 if locale == Locale::ZhCn {
                                     "切换标签"
                                 } else {

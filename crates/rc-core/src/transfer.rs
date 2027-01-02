@@ -506,8 +506,12 @@ fn auto_rename_dest(dst: &Path, src_is_dir: bool) -> PathBuf {
         } else {
             format!(" ({i}).{ext}")
         };
+        let suffix_utf16 = suffix.encode_utf16().count();
+        if suffix.len() >= 255 || suffix_utf16 >= 255 {
+            break;
+        }
         let max_bytes = 255usize.saturating_sub(suffix.len());
-        let max_utf16 = 255usize.saturating_sub(suffix.encode_utf16().count());
+        let max_utf16 = 255usize.saturating_sub(suffix_utf16);
         let trunc_stem = truncate_to_filename_limit(&stem, max_bytes, max_utf16);
         let candidate = format!("{trunc_stem}{suffix}");
         let path = parent.join(candidate);

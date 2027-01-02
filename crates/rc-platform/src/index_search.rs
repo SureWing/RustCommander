@@ -170,13 +170,18 @@ pub fn search_index(
         if !case_sensitive {
             cmd.arg("-i");
         }
-        // Only apply a global `-l` cap when not client-side filtering by `scope_dir`,
-        // otherwise hits outside `scope_dir` can prematurely exhaust the cap.
-        if scope_dir.is_none() {
+        // Only apply a global `-l` cap when not client-side filtering by `scope_dir`
+        // or multi-term AND (GNU `locate` ORs multiple positional terms).
+        if scope_dir.is_none() && terms.len() == 1 {
             cmd.arg("-l").arg(max_results.to_string());
         }
+        let terms_lower: Vec<String> = if case_sensitive {
+            Vec::new()
+        } else {
+            terms.iter().map(|t| t.to_lowercase()).collect()
+        };
         cmd.arg("--");
-        for t in terms {
+        for t in &terms {
             cmd.arg(t);
         }
         cmd.stdout(Stdio::piped()).stderr(Stdio::null());
@@ -198,6 +203,21 @@ pub fn search_index(
             let path = PathBuf::from(OsStr::from_bytes(&bytes));
             if let Some(dir) = scope_dir {
                 if !path.starts_with(dir) {
+                    continue;
+                }
+            }
+            if terms.len() > 1 {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy())
+                    .unwrap_or_default();
+                let matches_all = if case_sensitive {
+                    terms.iter().all(|t| name.contains(t))
+                } else {
+                    let name_lower = name.to_lowercase();
+                    terms_lower.iter().all(|t| name_lower.contains(t.as_str()))
+                };
+                if !matches_all {
                     continue;
                 }
             }

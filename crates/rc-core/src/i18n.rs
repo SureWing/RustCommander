@@ -442,7 +442,13 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
             TextKey::DragCopyHere => "+ 复制到此",
             TextKey::DragMoveHere => "→ 移动到此",
             TextKey::DragHintShiftMove => "按住 Shift 移动",
-            TextKey::DragHintCtrlCopy => "按住 Ctrl 复制",
+            TextKey::DragHintCtrlCopy => {
+                if cfg!(target_os = "macos") {
+                    "按住 ⌘ 复制"
+                } else {
+                    "按住 Ctrl 复制"
+                }
+            }
             TextKey::DragHintPickTarget => "拖到文件夹或另一面板",
             TextKey::CtxOpenInNewTab => "在新标签页打开",
             TextKey::CtxOpenInOppositePane => "在另一面板打开",
@@ -506,7 +512,13 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
             TextKey::ShortcutSecTabSel => "标签与选择",
             TextKey::ShortcutSecTools => "搜索与工具",
             TextKey::ConfirmPermDeleteTitle => "确认永久删除",
-            TextKey::ConfirmPermDeleteBody => "以下项目将被彻底删除，无法从回收站恢复：",
+            TextKey::ConfirmPermDeleteBody => {
+                if cfg!(target_os = "macos") {
+                    "以下项目将被彻底删除，无法从废纸篓恢复："
+                } else {
+                    "以下项目将被彻底删除，无法从回收站恢复："
+                }
+            }
             TextKey::ConfirmPermDeleteBtn => "永久删除",
             TextKey::StatusSelected => "已选",
             TextKey::StatusFreeSpace => "可用",
@@ -542,10 +554,34 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
             TextKey::SettingsTabWidthCompact => "紧凑贴合",
             TextKey::SettingsTabFixedWidth => "标签固定宽度",
             TextKey::SettingsTabMultiRow => "标签过多时自动多行折行",
-            TextKey::SettingsConfirmTrashDelete => "移至回收站前需要确认",
-            TextKey::ConfirmTrashDeleteTitle => "确认移至回收站",
-            TextKey::ConfirmTrashDeleteBody => "确认将选中的项目移至回收站？",
-            TextKey::ConfirmTrashDeleteBtn => "移至回收站",
+            TextKey::SettingsConfirmTrashDelete => {
+                if cfg!(target_os = "macos") {
+                    "移至废纸篓前需要确认"
+                } else {
+                    "移至回收站前需要确认"
+                }
+            }
+            TextKey::ConfirmTrashDeleteTitle => {
+                if cfg!(target_os = "macos") {
+                    "确认移至废纸篓"
+                } else {
+                    "确认移至回收站"
+                }
+            }
+            TextKey::ConfirmTrashDeleteBody => {
+                if cfg!(target_os = "macos") {
+                    "确认将选中的项目移至废纸篓？"
+                } else {
+                    "确认将选中的项目移至回收站？"
+                }
+            }
+            TextKey::ConfirmTrashDeleteBtn => {
+                if cfg!(target_os = "macos") {
+                    "移至废纸篓"
+                } else {
+                    "移至回收站"
+                }
+            }
             TextKey::CtxPermanentDelete => "永久删除",
             TextKey::StatusTransferQueued => "已加入传输队列",
             TextKey::StatusQueuePending => "排队中",
@@ -595,7 +631,13 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
             TextKey::SettingsUseNativeIcons => "使用系统原生文件图标",
             TextKey::SettingsDefaultFmTitle => "默认文件管理器关联",
             TextKey::SettingsDefaultFmDesc => {
-                "仅写入当前用户级关联（无需管理员权限，不替换 explorer.exe 外壳/任务栏），可随时一键恢复系统默认。"
+                if cfg!(windows) {
+                    "仅写入当前用户级关联（无需管理员权限，不替换 explorer.exe 外壳/任务栏），可随时一键恢复系统默认。"
+                } else if cfg!(target_os = "macos") {
+                    "通过当前用户级 NSFileViewer 关联打开文件夹（无需管理员权限），可随时一键恢复系统默认访达。"
+                } else {
+                    "通过当前用户级 xdg-mime (inode/directory) 关联打开文件夹，可随时一键恢复系统默认。"
+                }
             }
             TextKey::SettingsDefaultFmActive => "已设为默认",
             TextKey::SettingsDefaultFmInactive => "未设为默认",
@@ -745,7 +787,13 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
             TextKey::DragCopyHere => "+ Copy here",
             TextKey::DragMoveHere => "→ Move here",
             TextKey::DragHintShiftMove => "Shift = Move",
-            TextKey::DragHintCtrlCopy => "Ctrl = Copy",
+            TextKey::DragHintCtrlCopy => {
+                if cfg!(target_os = "macos") {
+                    "⌘ = Copy"
+                } else {
+                    "Ctrl = Copy"
+                }
+            }
             TextKey::DragHintPickTarget => "Drop on folder or other pane",
             TextKey::CtxOpenInNewTab => "Open in New Tab",
             TextKey::CtxOpenInOppositePane => "Open in Other Pane",
@@ -898,7 +946,13 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
             TextKey::SettingsUseNativeIcons => "Use native system file icons",
             TextKey::SettingsDefaultFmTitle => "Default File Manager",
             TextKey::SettingsDefaultFmDesc => {
-                "Updates per-user folder association only (no admin required, does not replace explorer.exe shell/taskbar). Can be restored anytime."
+                if cfg!(windows) {
+                    "Updates per-user folder association only (no admin required, does not replace explorer.exe shell/taskbar). Can be restored anytime."
+                } else if cfg!(target_os = "macos") {
+                    "Updates per-user NSFileViewer folder handler (no admin required). Can be restored to Finder anytime."
+                } else {
+                    "Updates per-user xdg-mime (inode/directory) handler. Can be restored anytime."
+                }
             }
             TextKey::SettingsDefaultFmActive => "Active",
             TextKey::SettingsDefaultFmInactive => "Not set",

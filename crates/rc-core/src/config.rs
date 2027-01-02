@@ -514,6 +514,13 @@ impl AppConfig {
                 cols.visible_columns.retain(|c| *c != ColumnKind::Extension);
             }
         }
+        if visible {
+            if !self.visible_columns.contains(&ColumnKind::Extension) {
+                self.visible_columns.insert(0, ColumnKind::Extension);
+            }
+        } else {
+            self.visible_columns.retain(|c| *c != ColumnKind::Extension);
+        }
     }
 
     /// Switch the extension column mode and keep both panes in sync.

@@ -201,10 +201,12 @@ fn main() {
     let cli = parse_args();
     let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("."));
     let paths = PortablePaths::resolve(&exe_path, cli.config_dir).ensure_writable();
-    init_portable_logging(&paths);
 
     // Single-instance enforcement unless `--new-window` is explicitly requested.
+    // Run this before creating log files or installing the panic hook so secondary
+    // CLI forwarding invocations exit cleanly with zero log contention.
     let mut persist_enabled = !cli.new_window;
+    let mut ipc_err: Option<String> = None;
     let mut instance_guard = if cli.new_window {
         None
     } else {
@@ -219,12 +221,16 @@ fn main() {
             Ok(Some(guard)) => Some(guard),
             Ok(None) => return, // Forwarded CLI paths to active window; exit cleanly.
             Err(e) => {
-                tracing::warn!(error = %e, "single-instance IPC unavailable; disabling config persistence to avoid concurrent clobber");
+                ipc_err = Some(e.to_string());
                 persist_enabled = false;
                 None
             }
         }
     };
+    init_portable_logging(&paths);
+    if let Some(err) = ipc_err {
+        tracing::warn!(error = %err, "single-instance IPC unavailable; disabling config persistence to avoid concurrent clobber");
+    }
 
     let config: AppConfig = load_toml_or_default(&paths.config_file());
     let hotlist: HotlistConfig = load_toml_or_default(&paths.hotlist_file());
@@ -238,9 +244,9 @@ fn main() {
         .expect("failed to start tokio runtime");
     let rt_handle = rt.handle().clone();
 
-    let initial_left = cli.paths.first().cloned();
-    let initial_right = cli.paths.get(1).cloned();
+    let initial_paths = cli.paths;
     let initial_select = cli.select;
+    let initial_new_tab = cli.new_tab;
     let incoming_rx = instance_guard.as_mut().and_then(|g| g.take_incoming());
 
     gpui_platform::application()
@@ -265,8 +271,7 @@ fn main() {
             let hotlist_c = hotlist.clone();
             let keymap_c = keymap.clone();
             let tabs_c = tabs.clone();
-            let left_c = initial_left.clone();
-            let right_c = initial_right.clone();
+            let initial_paths_c = initial_paths.clone();
             let rt_h = rt_handle.clone();
 
             let window_bounds = initial_window_bounds(&config_c, cx);
@@ -297,9 +302,9 @@ fn main() {
                                 hotlist_c,
                                 keymap_c,
                                 tabs_c,
-                                left_c,
-                                right_c,
+                                initial_paths_c,
                                 initial_select,
+                                initial_new_tab,
                                 incoming_rx,
                                 persist_enabled,
                                 rt_h,

@@ -18,6 +18,17 @@ fn is_per_file_icon_ext(ext_lower: &str) -> bool {
     matches!(ext_lower, "exe" | "lnk" | "ico" | "scr" | "cur" | "app")
 }
 
+/// Returns whether a directory path is a macOS `.app` bundle (note: `rc_vfs::split_name_ext`
+/// yields an empty extension for directories, so we inspect `path.extension()` directly).
+fn is_app_bundle_dir(path: &Path, is_dir: bool, ext_lower: &str) -> bool {
+    is_dir
+        && (ext_lower == "app"
+            || path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("app")))
+}
+
 /// Build a stable cache key for an entry's OS-native icon.
 pub fn native_icon_cache_key(path: &Path, is_dir: bool, extension: &str) -> String {
     let ext_lower = extension
@@ -25,7 +36,7 @@ pub fn native_icon_cache_key(path: &Path, is_dir: bool, extension: &str) -> Stri
         .trim_start_matches('.')
         .to_ascii_lowercase();
     if is_dir {
-        if ext_lower == "app" {
+        if is_app_bundle_dir(path, true, &ext_lower) {
             return format!("path:{}", path.to_string_lossy().to_ascii_lowercase());
         }
         return "dir".to_string();
@@ -324,8 +335,8 @@ mod macos_impl {
         let tmp_png =
             std::env::temp_dir().join(format!("rc-icon-{}-{seq}.png", std::process::id()));
         let tmp_str = tmp_png.to_string_lossy().into_owned();
-        let use_real_path =
-            is_dir && ext_lower == "app" || (!is_dir && is_per_file_icon_ext(&ext_lower));
+        let use_real_path = super::is_app_bundle_dir(path, is_dir, &ext_lower)
+            || (!is_dir && is_per_file_icon_ext(&ext_lower));
 
         let script = if use_real_path {
             "use framework \"AppKit\"\n\

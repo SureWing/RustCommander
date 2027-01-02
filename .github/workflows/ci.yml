@@ -45,16 +45,12 @@ jobs:
       - run: cargo fmt --all --check
       - name: Architecture guards
         run: |
-          if grep -rnE '^\s*(pub\s+)?use\s+iced\b|\biced::' crates/rc-ui-iced/src/state; then
-            echo "ERROR: crates/rc-ui-iced/src/state must not import or reference iced"
+          if cargo tree -p rc-core -e normal | grep -qE '(^|[[:space:]])gpui([[:space:]_]|$)'; then
+            echo "ERROR: rc-core must not depend on gpui"
             exit 1
           fi
-          if cargo tree -p rc-core -e normal | grep -qE '(^|[[:space:]])(iced|gpui)([[:space:]_]|$)'; then
-            echo "ERROR: rc-core must not depend on iced or gpui"
-            exit 1
-          fi
-      - run: cargo clippy -p rc-vfs -p rc-core -p rc-platform -p rc-ui-iced -p rc-app-iced --all-targets -- -D warnings
-      - run: cargo test -p rc-vfs -p rc-core -p rc-platform -p rc-ui-iced
+      - run: cargo clippy -p rc-vfs -p rc-core -p rc-platform --all-targets -- -D warnings
+      - run: cargo test -p rc-vfs -p rc-core -p rc-platform
 
   build-windows:
     runs-on: windows-latest
@@ -62,9 +58,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test -p rc-vfs -p rc-core -p rc-platform -p rc-ui-iced
+      - run: cargo test -p rc-vfs -p rc-core -p rc-platform
       - run: cargo build --release -p rc-app
-      - run: cargo build --release -p rc-app-iced
       - name: Package portable zip
         shell: pwsh
         run: |
@@ -72,18 +67,10 @@ jobs:
           Copy-Item target/release/rust-commander.exe dist/RustCommander/
           Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE dist/RustCommander/
           Compress-Archive -Force -Path dist/RustCommander -DestinationPath RustCommander-windows-x86_64-portable.zip
-          New-Item -ItemType Directory -Force -Path dist/RustCommander-iced/config | Out-Null
-          Copy-Item target/release/rust-commander-iced.exe dist/RustCommander-iced/
-          Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE dist/RustCommander-iced/
-          Compress-Archive -Force -Path dist/RustCommander-iced -DestinationPath RustCommander-iced-windows-x86_64-portable.zip
       - uses: actions/upload-artifact@v4
         with:
           name: RustCommander-windows-x86_64-portable
           path: RustCommander-windows-x86_64-portable.zip
-      - uses: actions/upload-artifact@v4
-        with:
-          name: RustCommander-iced-windows-x86_64-portable
-          path: RustCommander-iced-windows-x86_64-portable.zip
 
   build-linux:
     runs-on: ubuntu-latest
@@ -99,7 +86,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release -p rc-app
-      - run: cargo build --release -p rc-app-iced
       - name: Package portable tarball
         run: |
           mkdir -p dist/RustCommander/config
@@ -108,20 +94,10 @@ jobs:
           cp crates/rc-app/resources/linux/rust-commander.desktop dist/RustCommander/rust-commander.desktop
           cp README.md LICENSE-MIT LICENSE-APACHE dist/RustCommander/
           tar -czf RustCommander-linux-x86_64-portable.tar.gz -C dist RustCommander
-          mkdir -p dist/RustCommander-iced/config
-          cp target/release/rust-commander-iced dist/RustCommander-iced/
-          cp crates/rc-app/resources/icons/rust-commander-512.png dist/RustCommander-iced/rust-commander.png
-          sed -e 's/^Name=.*/Name=RustCommander (iced)/' -e 's/^Exec=.*/Exec=rust-commander-iced %F/' crates/rc-app/resources/linux/rust-commander.desktop > dist/RustCommander-iced/rust-commander-iced.desktop
-          cp README.md LICENSE-MIT LICENSE-APACHE dist/RustCommander-iced/
-          tar -czf RustCommander-iced-linux-x86_64-portable.tar.gz -C dist RustCommander-iced
       - uses: actions/upload-artifact@v4
         with:
           name: RustCommander-linux-x86_64-portable
           path: RustCommander-linux-x86_64-portable.tar.gz
-      - uses: actions/upload-artifact@v4
-        with:
-          name: RustCommander-iced-linux-x86_64-portable
-          path: RustCommander-iced-linux-x86_64-portable.tar.gz
 
   build-macos:
     runs-on: macos-15-intel
@@ -131,15 +107,7 @@ jobs:
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test -p rc-vfs -p rc-core -p rc-platform -p rc-ui-iced
-      - name: Build macOS iced arm64
-        env:
-          MACOSX_DEPLOYMENT_TARGET: "11.0"
-        run: cargo build --release -p rc-app-iced --target aarch64-apple-darwin
-      - name: Build macOS iced x86_64
-        env:
-          MACOSX_DEPLOYMENT_TARGET: "10.15"
-        run: cargo build --release -p rc-app-iced --target x86_64-apple-darwin
+      - run: cargo test -p rc-vfs -p rc-core -p rc-platform
       - name: Build macOS arm64
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
@@ -175,29 +143,6 @@ jobs:
           codesign --verify --verbose=2 "$APP_DIR"
           cp README.md LICENSE-MIT LICENSE-APACHE dist/RustCommander/
           ditto -c -k --keepParent dist/RustCommander RustCommander-macos-universal-portable.zip
-          ICED_APP_DIR="dist/RustCommander-iced/RustCommander-iced.app"
-          mkdir -p "$ICED_APP_DIR/Contents/MacOS" "$ICED_APP_DIR/Contents/Resources" dist/RustCommander-iced/config
-          lipo -create \
-            target/aarch64-apple-darwin/release/rust-commander-iced \
-            target/x86_64-apple-darwin/release/rust-commander-iced \
-            -output "$ICED_APP_DIR/Contents/MacOS/rust-commander-iced"
-          chmod +x "$ICED_APP_DIR/Contents/MacOS/rust-commander-iced"
-          python3 -c "
-          import plistlib
-          p = plistlib.load(open('crates/rc-app/resources/macos/Info.plist', 'rb'))
-          p['CFBundleExecutable'] = 'rust-commander-iced'
-          p['CFBundleIdentifier'] = 'com.rustcommander.iced'
-          p['CFBundleName'] = 'RustCommander-iced'
-          p['CFBundleDisplayName'] = 'RustCommander (iced)'
-          plistlib.dump(p, open('$ICED_APP_DIR/Contents/Info.plist', 'wb'))
-          "
-          cp "$APP_DIR/Contents/Resources/AppIcon.icns" "$ICED_APP_DIR/Contents/Resources/AppIcon.icns"
-          codesign --force --deep --sign - "$ICED_APP_DIR"
-          lipo -info "$ICED_APP_DIR/Contents/MacOS/rust-commander-iced"
-          otool -l "$ICED_APP_DIR/Contents/MacOS/rust-commander-iced" | grep -A4 LC_BUILD_VERSION || true
-          codesign --verify --verbose=2 "$ICED_APP_DIR"
-          cp README.md LICENSE-MIT LICENSE-APACHE dist/RustCommander-iced/
-          ditto -c -k --keepParent dist/RustCommander-iced RustCommander-iced-macos-universal-portable.zip
           mkdir -p dmg_stage
           ditto "$APP_DIR" dmg_stage/RustCommander.app
           cp "$APP_DIR/Contents/Resources/AppIcon.icns" dmg_stage/.VolumeIcon.icns
@@ -241,61 +186,12 @@ jobs:
             echo "hdiutil create failed (attempt $attempt/5), retrying in 10s..."
             sleep 10
           done
-          # Build iced DMG
-          rm -rf dmg_stage_iced
-          mkdir -p dmg_stage_iced
-          ditto "$ICED_APP_DIR" dmg_stage_iced/RustCommander-iced.app
-          cp "$ICED_APP_DIR/Contents/Resources/AppIcon.icns" dmg_stage_iced/.VolumeIcon.icns
-          (which SetFile >/dev/null 2>&1 && SetFile -a C dmg_stage_iced) || true
-          ln -s /Applications dmg_stage_iced/Applications
-          codesign --verify --verbose=2 dmg_stage_iced/RustCommander-iced.app
-          ICED_STAGE_MB=$(du -sm dmg_stage_iced | awk '{print $1}')
-          ICED_DMG_MB=$((ICED_STAGE_MB + 40))
-          if [ "$ICED_DMG_MB" -lt 100 ]; then
-            ICED_DMG_MB=100
-          fi
-          echo "Sizing iced DMG to ${ICED_DMG_MB}m (stage=${ICED_STAGE_MB}m)"
-          for attempt in 1 2 3 4 5; do
-            hdiutil detach "/Volumes/RustCommander-iced" -force >/dev/null 2>&1 || true
-            rm -f RustCommander-iced-macos-universal.dmg RustCommander-iced-rw.dmg
-            if hdiutil create \
-              -size "${ICED_DMG_MB}m" \
-              -fs HFS+ \
-              -volname "RustCommander-iced" \
-              -ov \
-              RustCommander-iced-rw.dmg \
-              && hdiutil attach -readwrite -noverify -noautoopen RustCommander-iced-rw.dmg -mountpoint /Volumes/RustCommander-iced \
-              && ditto dmg_stage_iced/RustCommander-iced.app /Volumes/RustCommander-iced/RustCommander-iced.app \
-              && cp dmg_stage_iced/.VolumeIcon.icns /Volumes/RustCommander-iced/.VolumeIcon.icns \
-              && (which SetFile >/dev/null 2>&1 && SetFile -a C /Volumes/RustCommander-iced || true) \
-              && ln -s /Applications /Volumes/RustCommander-iced/Applications \
-              && sync \
-              && hdiutil detach /Volumes/RustCommander-iced -force \
-              && hdiutil convert RustCommander-iced-rw.dmg -format UDZO -o RustCommander-iced-macos-universal.dmg \
-              && rm -f RustCommander-iced-rw.dmg; then
-              break
-            fi
-            hdiutil detach "/Volumes/RustCommander-iced" -force >/dev/null 2>&1 || true
-            rm -f RustCommander-iced-rw.dmg RustCommander-iced-macos-universal.dmg
-            if [ "$attempt" -eq 5 ]; then
-              echo "iced hdiutil create failed after 5 attempts"
-              exit 1
-            fi
-            echo "iced hdiutil create failed (attempt $attempt/5), retrying in 10s..."
-            sleep 10
-          done
       - uses: actions/upload-artifact@v4
         with:
           name: RustCommander-macos-universal
           path: |
             RustCommander-macos-universal-portable.zip
             RustCommander-macos-universal.dmg
-      - uses: actions/upload-artifact@v4
-        with:
-          name: RustCommander-iced-macos-universal
-          path: |
-            RustCommander-iced-macos-universal-portable.zip
-            RustCommander-iced-macos-universal.dmg
 
   release:
     needs: [test-core, build-windows, build-linux, build-macos]
