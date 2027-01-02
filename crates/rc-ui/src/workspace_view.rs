@@ -6,10 +6,10 @@ use std::time::{Duration, Instant};
 
 use flume::{Receiver, Sender};
 use gpui::{
-    canvas, div, img, prelude::*, px, relative, rgba, uniform_list, App, Bounds, ClipboardItem,
-    Context, Entity, ExternalPaths, FocusHandle, Focusable, Image, ImageFormat, Modifiers,
-    MouseButton, NavigationDirection, Pixels, Point, ScrollStrategy, SharedString, StyleRefinement,
-    Subscription, UniformListScrollHandle, Window, WindowBounds,
+    canvas, div, img, prelude::*, px, relative, rgba, uniform_list, AnyElement, App, Bounds,
+    ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, Focusable, Image, ImageFormat,
+    Modifiers, MouseButton, NavigationDirection, Pixels, Point, ScrollStrategy, SharedString,
+    StyleRefinement, Subscription, UniformListScrollHandle, Window, WindowBounds,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::scroll::{Scrollbar, ScrollbarMode};
@@ -22,13 +22,13 @@ use rc_core::{
     format_entry_attributes, format_entry_type, hits_to_virtual_entries,
     rank_and_dedup_quick_jump_hits, rename_stem_range, resolve_drop_intent, t, AppConfig,
     ArchiveError, ArchiveProgress, BuiltinSearchEngine, ColumnKind, ConflictInfo, DirectoryWatcher,
-    DragButton, DragModifiers, DropIntent, DropTargetKind, DualPaneModel, FolderSizeStats,
-    HitTestMode, HotlistConfig, KeymapConfig, Locale, PaneId, PaneState, PaneTabManager,
-    PersistedTabs, PortablePaths, QuickFilter, QuickJumpEngine, QuickJumpHit, QuickJumpScope,
-    SearchEvent, SearchHit, SearchQuery, SortDirection, SortField, SortSpec, SplitLayout,
-    TabCloseResult, TabColor, TabId, TabLockMode, TabState, TabWidthMode, TextKey, ThemeMode,
-    TransferControl, TransferEngine, TransferEvent, TransferJob, TransferKind, TransferProgress,
-    TransferStatus, WatchEvent,
+    DragButton, DragModifiers, DropIntent, DropTargetKind, FolderSizeStats, HitTestMode,
+    HotlistConfig, KeymapConfig, LayoutPreset, Locale, PaneId, PaneNode, PaneState, PaneTabManager,
+    PaneTreeModel, PersistedTabs, PortablePaths, QuickFilter, QuickJumpEngine, QuickJumpHit,
+    QuickJumpScope, SearchEvent, SearchHit, SearchQuery, SortDirection, SortField, SortSpec,
+    SplitDir, TabCloseResult, TabColor, TabId, TabLockMode, TabState, TabWidthMode, TextKey,
+    ThemeMode, TransferControl, TransferEngine, TransferEvent, TransferJob, TransferKind,
+    TransferProgress, TransferStatus, WatchEvent,
 };
 #[cfg(windows)]
 use rc_platform::start_external_file_drag;
@@ -535,7 +535,26 @@ pub(crate) enum ActiveModal {
     },
 }
 
-type PaneListBounds = Arc<RwLock<(Option<Bounds<Pixels>>, Option<Bounds<Pixels>>)>>;
+pub(crate) struct PaneUiState {
+    pub scroll: UniformListScrollHandle,
+    pub last_loaded_path: Option<VfsPath>,
+    pub dir_reload_gen: u64,
+    pub pending_select_cursor: bool,
+}
+
+impl PaneUiState {
+    pub(crate) fn new() -> Self {
+        Self {
+            scroll: UniformListScrollHandle::new(),
+            last_loaded_path: None,
+            dir_reload_gen: 0,
+            pending_select_cursor: false,
+        }
+    }
+}
+
+type PaneListBounds = Arc<RwLock<HashMap<PaneId, Bounds<Pixels>>>>;
+type SplitBoundsMap = Arc<RwLock<HashMap<u32, Bounds<Pixels>>>>;
 
 #[derive(Debug, Clone)]
 struct MarqueeState {
@@ -554,7 +573,7 @@ pub struct RustCommanderWorkspace {
     pub paths: PortablePaths,
     pub hotlist: HotlistConfig,
     pub keymap: KeymapConfig,
-    pub model: DualPaneModel,
+    pub model: PaneTreeModel,
     pub virtual_lists: VirtualListFs,
     pub drives: Vec<DriveInfo>,
     pub persist_enabled: bool,
@@ -593,8 +612,6 @@ pub struct RustCommanderWorkspace {
     pending_item_click: Option<(PaneId, usize, PathBuf, bool)>,
     last_empty_click: Option<(PaneId, Instant, Point<Pixels>)>,
     last_item_click: Option<(PaneId, PathBuf, Instant)>,
-    last_loaded_path: (Option<VfsPath>, Option<VfsPath>),
-    dir_reload_gen: (u64, u64),
     #[cfg_attr(not(windows), allow(dead_code))]
     external_drag_dispatched: bool,
     drag_hover: Option<DragHoverState>,
@@ -602,18 +619,17 @@ pub struct RustCommanderWorkspace {
     drag_active_feedback: Option<Arc<RwLock<DragFeedbackState>>>,
     drag_active_source: Option<(PaneId, MouseButton)>,
     created_at: Instant,
-    left_scroll: UniformListScrollHandle,
-    right_scroll: UniformListScrollHandle,
+    pane_ui: HashMap<PaneId, PaneUiState>,
     pane_list_bounds: PaneListBounds,
+    split_bounds: SplitBoundsMap,
     marquee: Option<MarqueeState>,
     marquee_finished_at: Option<Instant>,
-    resizing_split: bool,
+    resizing_split: Option<(u32, SplitDir)>,
     resizing_column: Option<(PaneId, ColumnKind, f32, f32)>,
     /// `(pane, col, start_x, active, target_insert_slot)` while dragging a column header.
     dragging_column: Option<(PaneId, ColumnKind, f32, bool, Option<usize>)>,
     pub(crate) pending_sync_filter: bool,
     pending_activate_window: bool,
-    pending_select_cursor: (bool, bool),
     pub(crate) app_icon: Arc<Image>,
     native_icon_cache: HashMap<String, Option<Arc<Image>>>,
     native_icon_order: VecDeque<String>,
@@ -752,7 +768,11 @@ impl RustCommanderWorkspace {
         };
         let left = PaneState::new(left_tabs, sort_spec, config.show_hidden);
         let right = PaneState::new(right_tabs, sort_spec, config.show_hidden);
-        let model = DualPaneModel::new(left, right, config.split_layout);
+        let model = PaneTreeModel::new_dual(left, right, config.split_layout);
+        let mut pane_ui = HashMap::new();
+        for id in model.all_pane_ids() {
+            pane_ui.insert(id, PaneUiState::new());
+        }
 
         let (msg_tx, msg_rx) = flume::unbounded();
         let watcher = match DirectoryWatcher::new(Duration::from_millis(150)) {
@@ -1003,25 +1023,22 @@ impl RustCommanderWorkspace {
             pending_item_click: None,
             last_empty_click: None,
             last_item_click: None,
-            last_loaded_path: (None, None),
-            dir_reload_gen: (0, 0),
             external_drag_dispatched: false,
             drag_hover: None,
             drag_hover_candidate: None,
             drag_active_feedback: None,
             drag_active_source: None,
             created_at: Instant::now(),
-            left_scroll: UniformListScrollHandle::new(),
-            right_scroll: UniformListScrollHandle::new(),
-            pane_list_bounds: Arc::new(RwLock::new((None, None))),
+            pane_ui,
+            pane_list_bounds: Arc::new(RwLock::new(HashMap::new())),
+            split_bounds: Arc::new(RwLock::new(HashMap::new())),
             marquee: None,
             marquee_finished_at: None,
-            resizing_split: false,
+            resizing_split: None,
             resizing_column: None,
             dragging_column: None,
             pending_sync_filter: false,
             pending_activate_window: false,
-            pending_select_cursor: (false, false),
             app_icon,
             native_icon_cache: HashMap::new(),
             native_icon_order: VecDeque::new(),
@@ -1041,24 +1058,32 @@ impl RustCommanderWorkspace {
         };
 
         this.refresh_drives();
-        let mut left_loaded = false;
-        let mut right_loaded = false;
+        let tree_panes = this.model.tree_panes();
+        let mut loaded_panes: HashSet<PaneId> = HashSet::new();
+        let mut all_init_paths: Vec<PathBuf> = Vec::new();
         if let Some(p) = initial_left_arg {
-            left_loaded = this.open_external_path(PaneId::Left, p, initial_select, initial_new_tab);
+            all_init_paths.push(p);
         }
         if let Some(p) = initial_right_arg {
-            right_loaded =
-                this.open_external_path(PaneId::Right, p, initial_select, initial_new_tab);
+            all_init_paths.push(p);
         }
-        for extra in extra_initial_paths {
-            let loaded = this.open_external_path(PaneId::Left, extra, initial_select, true);
-            left_loaded = left_loaded || loaded;
+        all_init_paths.extend(extra_initial_paths);
+        for (idx, path) in all_init_paths.into_iter().enumerate() {
+            if let Some(&target_pane) = tree_panes.get(idx) {
+                if this.open_external_path(target_pane, path, initial_select, initial_new_tab) {
+                    loaded_panes.insert(target_pane);
+                }
+            } else {
+                let first = tree_panes[0];
+                if this.open_external_path(first, path, initial_select, true) {
+                    loaded_panes.insert(first);
+                }
+            }
         }
-        if !left_loaded {
-            this.reload_pane(PaneId::Left);
-        }
-        if !right_loaded {
-            this.reload_pane(PaneId::Right);
+        for id in tree_panes {
+            if !loaded_panes.contains(&id) {
+                this.reload_pane(id);
+            }
         }
         this.sync_watched_dirs();
         if migrated {
@@ -1140,7 +1165,7 @@ impl RustCommanderWorkspace {
         if paths.is_empty() {
             return;
         }
-        for p in [PaneId::Left, PaneId::Right] {
+        for p in self.model.all_pane_ids() {
             let sizes = &mut self.model.pane_mut(p).folder_sizes;
             if sizes.is_empty() {
                 continue;
@@ -1173,11 +1198,18 @@ impl RustCommanderWorkspace {
         });
     }
 
+    fn pane_ui(&self, pane: PaneId) -> &PaneUiState {
+        self.pane_ui
+            .get(&pane)
+            .expect("PaneUiState must exist for PaneId")
+    }
+
+    fn pane_ui_mut(&mut self, pane: PaneId) -> &mut PaneUiState {
+        self.pane_ui.entry(pane).or_insert_with(PaneUiState::new)
+    }
+
     fn scroll_handle(&self, pane: PaneId) -> &UniformListScrollHandle {
-        match pane {
-            PaneId::Left => &self.left_scroll,
-            PaneId::Right => &self.right_scroll,
-        }
+        &self.pane_ui(pane).scroll
     }
 
     fn scroll_cursor_into_view(&self, pane: PaneId, strategy: ScrollStrategy) {
@@ -1188,16 +1220,235 @@ impl RustCommanderWorkspace {
     }
 
     fn set_pending_select_flag(&mut self, pane: PaneId, value: bool) {
-        match pane {
-            PaneId::Left => self.pending_select_cursor.0 = value,
-            PaneId::Right => self.pending_select_cursor.1 = value,
-        }
+        self.pane_ui_mut(pane).pending_select_cursor = value;
     }
 
     fn take_pending_select_flag(&mut self, pane: PaneId) -> bool {
-        match pane {
-            PaneId::Left => std::mem::take(&mut self.pending_select_cursor.0),
-            PaneId::Right => std::mem::take(&mut self.pending_select_cursor.1),
+        std::mem::take(&mut self.pane_ui_mut(pane).pending_select_cursor)
+    }
+
+    pub(crate) fn reload_visible_panes(&mut self) {
+        for id in self.model.visible_panes() {
+            self.reload_pane(id);
+        }
+    }
+
+    pub(crate) fn apply_layout_preset(&mut self, preset: LayoutPreset) {
+        let default_path = self.model.active_pane().current_path().clone();
+        let default_path = if matches!(default_path, VfsPath::VirtualList { .. }) {
+            VfsPath::Drives
+        } else {
+            default_path
+        };
+        let sort_spec = SortSpec {
+            dirs_first: self.config.dirs_first,
+            ..SortSpec::default()
+        };
+        let show_hidden = self.config.show_hidden;
+        let created = self.model.apply_preset(preset, None, |_id| {
+            PaneState::new(
+                PaneTabManager::new(default_path.clone()),
+                sort_spec,
+                show_hidden,
+            )
+        });
+        for id in &created {
+            self.pane_ui.entry(*id).or_insert_with(PaneUiState::new);
+        }
+        let valid_splits: HashSet<u32> = self.model.root.split_ids().into_iter().collect();
+        if let Ok(mut g) = self.split_bounds.write() {
+            g.retain(|k, _| valid_splits.contains(k));
+        }
+        let visible_panes: HashSet<PaneId> = self.model.visible_panes().into_iter().collect();
+        if let Ok(mut g) = self.pane_list_bounds.write() {
+            g.retain(|k, _| visible_panes.contains(k));
+        }
+        self.resizing_split = None;
+        for id in self.model.visible_panes() {
+            if created.contains(&id) || self.pane_ui(id).last_loaded_path.is_none() {
+                self.reload_pane(id);
+            }
+        }
+        self.pending_sync_filter = true;
+        self.sync_watched_dirs();
+        self.persist_state();
+    }
+
+    pub(crate) fn cycle_layout_preset(&mut self) {
+        let idx = LayoutPreset::ALL
+            .iter()
+            .position(|&p| p == self.model.preset)
+            .unwrap_or(0);
+        let next = LayoutPreset::ALL[(idx + 1) % LayoutPreset::ALL.len()];
+        self.apply_layout_preset(next);
+    }
+
+    pub(crate) fn swap_active_with_target(&mut self) {
+        let Some((a, b)) = self.model.swap_active_with_target() else {
+            return;
+        };
+        let a_was_loading = self.model.pane(a).is_loading;
+        let b_was_loading = self.model.pane(b).is_loading;
+        let ui_a = self.pane_ui.remove(&a).unwrap_or_else(PaneUiState::new);
+        let ui_b = self.pane_ui.remove(&b).unwrap_or_else(PaneUiState::new);
+        self.pane_ui.insert(a, ui_b);
+        self.pane_ui.insert(b, ui_a);
+        self.pane_ui_mut(a).dir_reload_gen = self.pane_ui(a).dir_reload_gen.wrapping_add(1);
+        self.pane_ui_mut(b).dir_reload_gen = self.pane_ui(b).dir_reload_gen.wrapping_add(1);
+        if a_was_loading {
+            self.reload_pane(a);
+        }
+        if b_was_loading {
+            self.reload_pane(b);
+        }
+        self.pending_item_click = None;
+        self.pending_sync_filter = true;
+        self.sync_watched_dirs();
+        self.persist_state();
+    }
+
+    fn render_split_divider(
+        &self,
+        split_id: u32,
+        dir: SplitDir,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_row = dir == SplitDir::Row;
+        let id = SharedString::from(format!("split-divider-{split_id}"));
+        let bar = if is_row {
+            div()
+                .id(id)
+                .w(px(6.0))
+                .h_full()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_col_resize()
+                .hover(|s| s.bg(pal.accent))
+                .child(div().w(px(2.0)).h(px(32.0)).rounded_full().bg(pal.border))
+        } else {
+            div()
+                .id(id)
+                .h(px(6.0))
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_row_resize()
+                .hover(|s| s.bg(pal.accent))
+                .child(div().h(px(2.0)).w(px(32.0)).rounded_full().bg(pal.border))
+        };
+        bar.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, ev: &gpui::MouseDownEvent, _w, cx| {
+                this.dismiss_context_menu();
+                if ev.click_count >= 2 {
+                    this.model.root.set_ratio(split_id, 0.5);
+                    this.resizing_split = None;
+                    this.persist_state();
+                } else {
+                    this.resizing_split = Some((split_id, dir));
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }),
+        )
+        .into_any_element()
+    }
+
+    fn render_pane_node(
+        &mut self,
+        node: &PaneNode,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match node {
+            PaneNode::Leaf { pane } => self.render_pane(*pane, pal, cx).into_any_element(),
+            PaneNode::Split {
+                id,
+                dir,
+                ratio,
+                first,
+                second,
+            } => {
+                let split_id = *id;
+                let split_dir = *dir;
+                let r = ratio.clamp(rc_core::MIN_SPLIT_RATIO, rc_core::MAX_SPLIT_RATIO);
+                let first_el = self.render_pane_node(first, pal, cx);
+                let second_el = self.render_pane_node(second, pal, cx);
+                let divider = self.render_split_divider(split_id, split_dir, pal, cx);
+                let bounds_store = self.split_bounds.clone();
+                let probe = canvas(
+                    move |bounds, _w, _cx| {
+                        if let Ok(mut g) = bounds_store.write() {
+                            g.insert(split_id, bounds);
+                        }
+                    },
+                    |_bounds, _state, _w, _cx| {},
+                )
+                .absolute()
+                .inset_0();
+                let container = match split_dir {
+                    SplitDir::Row => div()
+                        .relative()
+                        .flex()
+                        .flex_row()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .min_h(px(0.0))
+                        .w_full()
+                        .h_full()
+                        .child(
+                            div()
+                                .w(relative(r))
+                                .min_w(px(0.0))
+                                .min_h(px(0.0))
+                                .h_full()
+                                .child(first_el),
+                        )
+                        .child(divider)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .min_h(px(0.0))
+                                .h_full()
+                                .child(second_el),
+                        )
+                        .child(probe),
+                    SplitDir::Column => div()
+                        .relative()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .min_h(px(0.0))
+                        .w_full()
+                        .h_full()
+                        .child(
+                            div()
+                                .h(relative(r))
+                                .min_w(px(0.0))
+                                .min_h(px(0.0))
+                                .w_full()
+                                .child(first_el),
+                        )
+                        .child(divider)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .min_h(px(0.0))
+                                .w_full()
+                                .child(second_el),
+                        )
+                        .child(probe),
+                };
+                container.into_any_element()
+            }
         }
     }
 
@@ -1216,7 +1467,7 @@ impl RustCommanderWorkspace {
             }
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
             let target = VfsPath::Local(parent);
-            self.model.active = pane;
+            self.model.set_active(pane);
             if new_tab {
                 self.model.pane_mut(pane).tabs.open_tab(target, true);
             } else {
@@ -1236,7 +1487,7 @@ impl RustCommanderWorkspace {
         } else if path.exists() {
             let target = VfsPath::Local(path);
             if new_tab {
-                self.model.active = pane;
+                self.model.set_active(pane);
                 self.model.pane_mut(pane).tabs.open_tab(target, true);
                 let state = self.model.pane_mut(pane);
                 state.pending_cursor_name = None;
@@ -1270,10 +1521,7 @@ impl RustCommanderWorkspace {
                 expected_path,
                 result,
             } => {
-                let expected_gen = match pane {
-                    PaneId::Left => self.dir_reload_gen.0,
-                    PaneId::Right => self.dir_reload_gen.1,
-                };
+                let expected_gen = self.pane_ui(pane).dir_reload_gen;
                 if generation != expected_gen {
                     return;
                 }
@@ -1285,10 +1533,7 @@ impl RustCommanderWorkspace {
                 match result {
                     Ok(entries) => {
                         let had_pending = state.pending_cursor_name.is_some();
-                        let prev_slot = match pane {
-                            PaneId::Left => &mut self.last_loaded_path.0,
-                            PaneId::Right => &mut self.last_loaded_path.1,
-                        };
+                        let prev_slot = &mut self.pane_ui_mut(pane).last_loaded_path;
                         let path_changed = prev_slot.as_ref() != Some(&expected_path);
                         let is_drives = matches!(expected_path, VfsPath::Drives);
                         *prev_slot = Some(expected_path);
@@ -1320,11 +1565,7 @@ impl RustCommanderWorkspace {
                         }
                     }
                     Err(err) => {
-                        let prev_slot = match pane {
-                            PaneId::Left => &mut self.last_loaded_path.0,
-                            PaneId::Right => &mut self.last_loaded_path.1,
-                        };
-                        *prev_slot = Some(expected_path);
+                        self.pane_ui_mut(pane).last_loaded_path = Some(expected_path);
                         let state = self.model.pane_mut(pane);
                         state.pending_cursor_name = None;
                         state.entries.clear();
@@ -1339,7 +1580,7 @@ impl RustCommanderWorkspace {
             }
             UiMessage::DrivesLoaded(drives) => {
                 self.drives = drives;
-                for p in [PaneId::Left, PaneId::Right] {
+                for p in self.model.all_pane_ids() {
                     if matches!(self.model.pane(p).current_path(), VfsPath::Drives) {
                         self.sort_drives_entries(p);
                     }
@@ -1366,7 +1607,7 @@ impl RustCommanderWorkspace {
                     }
                 }
                 let locale = self.config.locale;
-                for p in [PaneId::Left, PaneId::Right] {
+                for p in self.model.all_pane_ids() {
                     let ps = self.model.pane_mut(p);
                     ps.folder_sizes.insert(path.clone(), size);
                     if ps.sort_spec.field == SortField::Size {
@@ -1404,15 +1645,14 @@ impl RustCommanderWorkspace {
                     if let Some(dir) = single_target {
                         let is_known_file = self
                             .model
-                            .left
-                            .entries
-                            .iter()
-                            .chain(self.model.right.entries.iter())
+                            .panes
+                            .values()
+                            .flat_map(|p| p.entries.iter())
                             .find(|e| e.path == dir)
                             .is_some_and(|e| !e.is_dir());
                         if !is_known_file && dir.is_dir() {
                             let locale = self.config.locale;
-                            for p in [PaneId::Left, PaneId::Right] {
+                            for p in self.model.all_pane_ids() {
                                 let ps = self.model.pane_mut(p);
                                 ps.folder_sizes.insert(dir.clone(), stats.bytes);
                                 if ps.sort_spec.field == SortField::Size {
@@ -1466,7 +1706,7 @@ impl RustCommanderWorkspace {
                 self.status_note = message.clone();
                 if !is_error && !cancelled {
                     self.invalidate_folder_sizes_for(std::slice::from_ref(&target_dir));
-                    for p in [PaneId::Left, PaneId::Right] {
+                    for p in self.model.all_pane_ids() {
                         let cur_local = self.model.pane(p).current_path().as_local();
                         if cur_local == Some(target_dir.as_path()) {
                             if let Some(out_path) = output_path.as_ref() {
@@ -1527,19 +1767,28 @@ impl RustCommanderWorkspace {
                     }
                 }
                 self.reload_pane(pane);
-                let opposite = pane.opposite();
-                if let Some(opp_local) = self.model.pane(opposite).current_path().as_local() {
-                    let same_dir =
-                        self.model.pane(pane).current_path().as_local() == Some(opp_local);
-                    let inside_deleted = paths.iter().any(|p| opp_local.starts_with(p));
-                    if same_dir || inside_deleted {
-                        self.reload_pane(opposite);
+                let src_local = self
+                    .model
+                    .pane(pane)
+                    .current_path()
+                    .as_local()
+                    .map(Path::to_path_buf);
+                for other in self.model.visible_panes() {
+                    if other == pane {
+                        continue;
                     }
-                } else if matches!(
-                    self.model.pane(opposite).current_path(),
-                    VfsPath::VirtualList { .. }
-                ) {
-                    self.reload_pane(opposite);
+                    if let Some(other_local) = self.model.pane(other).current_path().as_local() {
+                        let same_dir = src_local.as_deref() == Some(other_local);
+                        let inside_deleted = paths.iter().any(|p| other_local.starts_with(p));
+                        if same_dir || inside_deleted {
+                            self.reload_pane(other);
+                        }
+                    } else if matches!(
+                        self.model.pane(other).current_path(),
+                        VfsPath::VirtualList { .. }
+                    ) {
+                        self.reload_pane(other);
+                    }
                 }
             }
             UiMessage::SendToDone { message, is_error } => {
@@ -1635,8 +1884,7 @@ impl RustCommanderWorkspace {
                         _ => String::new(),
                     };
                     self.active_transfer = None;
-                    self.reload_pane(PaneId::Left);
-                    self.reload_pane(PaneId::Right);
+                    self.reload_visible_panes();
                     if let Some((nk, ns, nd)) = self.transfer_queue.pop_front() {
                         self.launch_transfer_now(nk, ns, nd);
                     }
@@ -1726,11 +1974,10 @@ impl RustCommanderWorkspace {
                 }
             }
             UiMessage::FsChanged(dir) => {
-                if self.model.left.current_path().as_local() == Some(dir.as_path()) {
-                    self.reload_pane(PaneId::Left);
-                }
-                if self.model.right.current_path().as_local() == Some(dir.as_path()) {
-                    self.reload_pane(PaneId::Right);
+                for id in self.model.visible_panes() {
+                    if self.model.pane(id).current_path().as_local() == Some(dir.as_path()) {
+                        self.reload_pane(id);
+                    }
                 }
             }
             UiMessage::IncomingInstancePaths(msg) => {
@@ -1827,12 +2074,11 @@ impl RustCommanderWorkspace {
 
     pub(crate) fn sync_watched_dirs(&mut self) {
         let mut dirs = Vec::new();
-        if let Some(p) = self.model.left.current_path().as_local() {
-            dirs.push(p.to_path_buf());
-        }
-        if let Some(p) = self.model.right.current_path().as_local() {
-            if !dirs.iter().any(|d| d == p) {
-                dirs.push(p.to_path_buf());
+        for id in self.model.visible_panes() {
+            if let Some(p) = self.model.pane(id).current_path().as_local() {
+                if !dirs.iter().any(|d| d == p) {
+                    dirs.push(p.to_path_buf());
+                }
             }
         }
         if let Some(w) = &mut self._watcher {
@@ -1841,10 +2087,7 @@ impl RustCommanderWorkspace {
     }
 
     pub(crate) fn reload_pane(&mut self, pane: PaneId) {
-        let gen_slot = match pane {
-            PaneId::Left => &mut self.dir_reload_gen.0,
-            PaneId::Right => &mut self.dir_reload_gen.1,
-        };
+        let gen_slot = &mut self.pane_ui_mut(pane).dir_reload_gen;
         *gen_slot = gen_slot.wrapping_add(1);
         let generation = *gen_slot;
         let state = self.model.pane_mut(pane);
@@ -1897,7 +2140,7 @@ impl RustCommanderWorkspace {
     }
 
     pub(crate) fn navigate_pane(&mut self, pane: PaneId, target: VfsPath) {
-        self.model.active = pane;
+        self.model.set_active(pane);
         self.pending_item_click = None;
         self.set_pending_select_flag(pane, false);
         let state = self.model.pane_mut(pane);
@@ -1913,7 +2156,7 @@ impl RustCommanderWorkspace {
     }
 
     pub(crate) fn navigate_up(&mut self, pane: PaneId) {
-        self.model.active = pane;
+        self.model.set_active(pane);
         self.pending_item_click = None;
         self.set_pending_select_flag(pane, false);
         if self
@@ -1965,22 +2208,15 @@ impl RustCommanderWorkspace {
         // Prune virtual lists no longer referenced by any open tab, closed tab history,
         // or their back/forward stacks so Ctrl+Shift+T / Cmd+Shift+T keeps search results.
         let mut live_ids = HashSet::new();
-        for t in self
-            .model
-            .left
-            .tabs
-            .tabs()
-            .iter()
-            .chain(self.model.left.tabs.closed_history().iter())
-            .chain(self.model.right.tabs.tabs().iter())
-            .chain(self.model.right.tabs.closed_history().iter())
-        {
-            for vfs_path in std::iter::once(&t.current_path)
-                .chain(t.back_stack.iter())
-                .chain(t.forward_stack.iter())
-            {
-                if let VfsPath::VirtualList { id, .. } = vfs_path {
-                    live_ids.insert(id.clone());
+        for ps in self.model.panes.values() {
+            for t in ps.tabs.tabs().iter().chain(ps.tabs.closed_history().iter()) {
+                for vfs_path in std::iter::once(&t.current_path)
+                    .chain(t.back_stack.iter())
+                    .chain(t.forward_stack.iter())
+                {
+                    if let VfsPath::VirtualList { id, .. } = vfs_path {
+                        live_ids.insert(id.clone());
+                    }
                 }
             }
         }
@@ -2009,8 +2245,8 @@ impl RustCommanderWorkspace {
             }
             (kept, new_active)
         };
-        let (left, left_active) = sanitize_tabs(&self.model.left.tabs);
-        let (right, right_active) = sanitize_tabs(&self.model.right.tabs);
+        let (left, left_active) = sanitize_tabs(&self.model.pane(PaneId::SLOT_1).tabs);
+        let (right, right_active) = sanitize_tabs(&self.model.pane(PaneId::SLOT_2).tabs);
         let tabs = PersistedTabs {
             left_active,
             right_active,
@@ -2843,11 +3079,12 @@ impl RustCommanderWorkspace {
                 self.open_external_path(pane, path, !is_dir, true);
             }
             QuickJumpAction::OppositePane => {
-                let opp = pane.opposite();
-                if is_dir {
-                    self.navigate_pane(opp, VfsPath::Local(path));
-                } else {
-                    self.open_external_path(opp, path, true, false);
+                if let Some(opp) = self.model.target_pane_for(pane) {
+                    if is_dir {
+                        self.navigate_pane(opp, VfsPath::Local(path));
+                    } else {
+                        self.open_external_path(opp, path, true, false);
+                    }
                 }
             }
             QuickJumpAction::CopyPath => {
@@ -3193,12 +3430,17 @@ impl RustCommanderWorkspace {
                                     }
                                     self.model.pane_mut(pane).pending_cursor_name = Some(value);
                                     self.reload_pane(pane);
-                                    let opp = pane.opposite();
-                                    let opp_path = self.model.pane(opp).current_path().clone();
-                                    if opp_path.as_local() == Some(parent)
-                                        || matches!(opp_path, VfsPath::VirtualList { .. })
-                                    {
-                                        self.reload_pane(opp);
+                                    for other in self.model.visible_panes() {
+                                        if other == pane {
+                                            continue;
+                                        }
+                                        let other_path =
+                                            self.model.pane(other).current_path().clone();
+                                        if other_path.as_local() == Some(parent)
+                                            || matches!(other_path, VfsPath::VirtualList { .. })
+                                        {
+                                            self.reload_pane(other);
+                                        }
                                     }
                                 }
                                 Err(e) => {
@@ -3250,11 +3492,13 @@ impl RustCommanderWorkspace {
                             Ok(()) => {
                                 self.model.pane_mut(pane).pending_cursor_name = Some(value);
                                 self.reload_pane(pane);
-                                let opp = pane.opposite();
-                                if self.model.pane(opp).current_path().as_local()
-                                    == Some(base.as_path())
-                                {
-                                    self.reload_pane(opp);
+                                for other in self.model.visible_panes() {
+                                    if other != pane
+                                        && self.model.pane(other).current_path().as_local()
+                                            == Some(base.as_path())
+                                    {
+                                        self.reload_pane(other);
+                                    }
                                 }
                             }
                             Err(e) => {
@@ -3447,7 +3691,7 @@ impl RustCommanderWorkspace {
             self.status_note = t(locale, TextKey::TabDropCopiedNote).into();
         }
 
-        self.model.active = dst_pane;
+        self.model.set_active(dst_pane);
         self.model.pane_mut(src_pane).clear_selection();
         self.model.pane_mut(dst_pane).clear_selection();
         self.pending_sync_filter = true;
@@ -3831,10 +4075,7 @@ impl RustCommanderWorkspace {
                 .pane_list_bounds
                 .read()
                 .ok()
-                .and_then(|g| match m.pane {
-                    PaneId::Left => g.0,
-                    PaneId::Right => g.1,
-                });
+                .and_then(|g| g.get(&m.pane).copied());
             if let Some(bounds) = bounds_opt {
                 let row_h = self.config.row_height.max(1.0);
                 let top_y = f32::from(bounds.top());
@@ -4086,7 +4327,7 @@ impl RustCommanderWorkspace {
         if self.model.active != pane {
             self.pending_sync_filter = true;
         }
-        self.model.active = pane;
+        self.model.set_active(pane);
         self.model.pane_mut(pane).cursor_index = idx;
         let now = Instant::now();
         let is_double = ev.click_count >= 2
@@ -4159,7 +4400,7 @@ impl RustCommanderWorkspace {
         if self.model.active != pane {
             self.pending_sync_filter = true;
         }
-        self.model.active = pane;
+        self.model.set_active(pane);
         let now = Instant::now();
         let is_double = click_count >= 2
             || self
@@ -4619,7 +4860,7 @@ impl RustCommanderWorkspace {
                         if this.model.active != pane {
                             this.pending_sync_filter = true;
                         }
-                        this.model.active = pane;
+                        this.model.set_active(pane);
                         if this.model.pane_mut(pane).tabs.click_tab_header(idx) {
                             let state = this.model.pane_mut(pane);
                             state.selected_paths.clear();
@@ -4650,7 +4891,7 @@ impl RustCommanderWorkspace {
                         if this.model.active != pane {
                             this.pending_sync_filter = true;
                         }
-                        this.model.active = pane;
+                        this.model.set_active(pane);
                         this.modal = ActiveModal::ContextMenu {
                             pane,
                             kind: ContextMenuKind::Tab { tab_index: idx },
@@ -4951,7 +5192,7 @@ impl RustCommanderWorkspace {
                             state.selected_paths.clear();
                             state.selection_anchor = None;
                             state.pending_cursor_name = None;
-                            this.model.active = pane;
+                            this.model.set_active(pane);
                             this.pending_sync_filter = true;
                             this.reload_pane(pane);
                             this.persist_state();
@@ -5292,7 +5533,7 @@ impl RustCommanderWorkspace {
                                 return;
                             }
                             if !matches!(this.model.pane(pane).current_path(), VfsPath::Drives) {
-                                this.model.active = pane;
+                                this.model.set_active(pane);
                                 this.modal = ActiveModal::ContextMenu {
                                     pane,
                                     kind: ContextMenuKind::BlankArea,
@@ -5374,7 +5615,7 @@ impl RustCommanderWorkspace {
                             cx.stop_propagation();
                             return;
                         }
-                        this.model.active = pane;
+                        this.model.set_active(pane);
                         this.modal = ActiveModal::ContextMenu {
                             pane,
                             kind: ContextMenuKind::ColumnHeader,
@@ -5677,7 +5918,7 @@ impl RustCommanderWorkspace {
                                         this.marquee = None;
                                         window.focus(&this.focus_handle, cx);
                                         this.item_click_consumed_pos = Some(ev.position);
-                                        this.model.active = pane;
+                                        this.model.set_active(pane);
                                         let now = Instant::now();
                                         let up_marker = PathBuf::from("..");
                                         let is_double = ev.click_count >= 2
@@ -6038,7 +6279,7 @@ impl RustCommanderWorkspace {
                                         if this.model.active != pane {
                                             this.pending_sync_filter = true;
                                         }
-                                        this.model.active = pane;
+                                        this.model.set_active(pane);
                                         let pstate = this.model.pane_mut(pane);
                                         pstate.cursor_index = idx;
                                         if !pstate.selected_paths.contains(&p) {
@@ -6169,7 +6410,7 @@ impl RustCommanderWorkspace {
                                         if this.model.active != pane {
                                             this.pending_sync_filter = true;
                                         }
-                                        this.model.active = pane;
+                                        this.model.set_active(pane);
                                         let pstate = this.model.pane_mut(pane);
                                         pstate.cursor_index = idx;
                                         if !pstate.selected_paths.contains(&p) {
@@ -6422,10 +6663,7 @@ impl RustCommanderWorkspace {
                             .pane_list_bounds
                             .read()
                             .ok()
-                            .and_then(|g| match pane {
-                                PaneId::Left => g.0,
-                                PaneId::Right => g.1,
-                            })
+                            .and_then(|g| g.get(&pane).copied())
                             .map(|b| {
                                 let scroll_y = (-f32::from(
                                     this.scroll_handle(pane).0.borrow().base_handle.offset().y,
@@ -6466,7 +6704,7 @@ impl RustCommanderWorkspace {
                         return;
                     }
                     if !matches!(this.model.pane(pane).current_path(), VfsPath::Drives) {
-                        this.model.active = pane;
+                        this.model.set_active(pane);
                         if ev.modifiers.shift {
                             #[cfg(windows)]
                             {
@@ -6491,10 +6729,7 @@ impl RustCommanderWorkspace {
         let bounds_probe = canvas(
             move |bounds, _w, _cx| {
                 if let Ok(mut g) = bounds_store.write() {
-                    match pane {
-                        PaneId::Left => g.0 = Some(bounds),
-                        PaneId::Right => g.1 = Some(bounds),
-                    }
+                    g.insert(pane, bounds);
                 }
             },
             |_bounds, _state, _w, _cx| {},
@@ -6506,10 +6741,11 @@ impl RustCommanderWorkspace {
             if m.pane != pane || !m.active {
                 return None;
             }
-            let b = self.pane_list_bounds.read().ok().and_then(|g| match pane {
-                PaneId::Left => g.0,
-                PaneId::Right => g.1,
-            })?;
+            let b = self
+                .pane_list_bounds
+                .read()
+                .ok()
+                .and_then(|g| g.get(&pane).copied())?;
             let x0 = f32::from(m.origin.x).min(f32::from(m.current.x));
             let y0 = f32::from(m.origin.y).min(f32::from(m.current.y));
             let x1 = f32::from(m.origin.x).max(f32::from(m.current.x));
@@ -7018,10 +7254,10 @@ impl Render for RustCommanderWorkspace {
                 cx.listener(|this, _ev, _w, cx| {
                     let v = !this.config.show_hidden;
                     this.config.show_hidden = v;
-                    this.model.left.show_hidden = v;
-                    this.model.right.show_hidden = v;
-                    this.reload_pane(PaneId::Left);
-                    this.reload_pane(PaneId::Right);
+                    for ps in this.model.panes.values_mut() {
+                        ps.show_hidden = v;
+                    }
+                    this.reload_visible_panes();
                     this.persist_state();
                     cx.notify();
                 }),
@@ -7066,9 +7302,7 @@ impl Render for RustCommanderWorkspace {
                 ui_fs,
                 pal,
                 cx.listener(|this, _ev, _w, cx| {
-                    this.model.cycle_split();
-                    this.config.split_layout = this.model.split;
-                    this.persist_state();
+                    this.cycle_layout_preset();
                     cx.notify();
                 }),
             ))
@@ -7233,102 +7467,20 @@ impl Render for RustCommanderWorkspace {
             .child(menu_bar)
             .child(drive_bar);
 
-        let split_ratio = self.config.split_ratio.clamp(0.2, 0.8);
-        let left_el = self.render_pane(PaneId::Left, pal, cx);
-        let right_el = self.render_pane(PaneId::Right, pal, cx);
-        let panes = match self.model.split {
-            SplitLayout::Vertical => div()
-                .flex()
-                .flex_row()
-                .flex_1()
-                .min_w(px(0.0))
-                .h_full()
-                .p(px(4.0))
-                .child(
-                    div()
-                        .w(relative(split_ratio))
-                        .min_w(px(0.0))
-                        .h_full()
-                        .child(left_el),
-                )
-                .child(
-                    div()
-                        .id("split-divider-v")
-                        .w(px(6.0))
-                        .h_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_col_resize()
-                        .hover(|s| s.bg(pal.accent))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, ev: &gpui::MouseDownEvent, _w, cx| {
-                                this.dismiss_context_menu();
-                                if ev.click_count >= 2 {
-                                    this.config.split_ratio = 0.5;
-                                    this.resizing_split = false;
-                                    this.persist_state();
-                                } else {
-                                    this.resizing_split = true;
-                                }
-                                cx.stop_propagation();
-                                cx.notify();
-                            }),
-                        )
-                        .child(div().w(px(2.0)).h(px(32.0)).rounded_full().bg(pal.border)),
-                )
-                .child(div().flex_1().min_w(px(0.0)).h_full().child(right_el)),
-            SplitLayout::Horizontal => div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h(px(0.0))
-                .h_full()
-                .p(px(4.0))
-                .child(
-                    div()
-                        .h(relative(split_ratio))
-                        .min_h(px(0.0))
-                        .w_full()
-                        .child(left_el),
-                )
-                .child(
-                    div()
-                        .id("split-divider-h")
-                        .h(px(6.0))
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_row_resize()
-                        .hover(|s| s.bg(pal.accent))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, ev: &gpui::MouseDownEvent, _w, cx| {
-                                this.dismiss_context_menu();
-                                if ev.click_count >= 2 {
-                                    this.config.split_ratio = 0.5;
-                                    this.resizing_split = false;
-                                    this.persist_state();
-                                } else {
-                                    this.resizing_split = true;
-                                }
-                                cx.stop_propagation();
-                                cx.notify();
-                            }),
-                        )
-                        .child(div().h(px(2.0)).w(px(32.0)).rounded_full().bg(pal.border)),
-                )
-                .child(div().flex_1().min_h(px(0.0)).w_full().child(right_el)),
-            SplitLayout::Single => div().flex().flex_row().flex_1().h_full().p(px(4.0)).child(
-                if self.model.active == PaneId::Left {
-                    left_el
-                } else {
-                    right_el
-                },
-            ),
-        };
+        let panes = div()
+            .flex()
+            .flex_1()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .w_full()
+            .h_full()
+            .p(px(4.0))
+            .child(if let Some(max_pane) = self.model.maximized {
+                self.render_pane(max_pane, pal, cx).into_any_element()
+            } else {
+                let root = self.model.root.clone();
+                self.render_pane_node(&root, pal, cx)
+            });
 
         let body = div()
             .flex()
@@ -7712,8 +7864,7 @@ impl Render for RustCommanderWorkspace {
                                             .cloned()
                                             .collect();
                                         ws.spawn_prune_cut_paths(candidates);
-                                        ws.reload_pane(PaneId::Left);
-                                        ws.reload_pane(PaneId::Right);
+                                        ws.reload_visible_panes();
                                         cx.notify();
                                     }
                                 });
@@ -7771,8 +7922,7 @@ impl Render for RustCommanderWorkspace {
                                                 .cloned()
                                                 .collect();
                                             ws.spawn_prune_cut_paths(candidates);
-                                            ws.reload_pane(PaneId::Left);
-                                            ws.reload_pane(PaneId::Right);
+                                            ws.reload_visible_panes();
                                             cx.notify();
                                         }
                                     });
@@ -7849,31 +7999,32 @@ impl Render for RustCommanderWorkspace {
                     }
                     return;
                 }
-                if this.resizing_split {
+                if let Some((split_id, split_dir)) = this.resizing_split {
                     if ev.pressed_button != Some(MouseButton::Left) {
-                        this.resizing_split = false;
+                        this.resizing_split = None;
                         this.persist_state();
                         cx.notify();
                         return;
                     }
-                    let vp = window.viewport_size();
-                    let new_ratio = match this.model.split {
-                        SplitLayout::Vertical => {
-                            let sidebar_w = if this.config.show_sidebar { 184.0 } else { 0.0 };
-                            let avail = (f32::from(vp.width) - sidebar_w - 8.0).max(1.0);
-                            (f32::from(ev.position.x) - sidebar_w - 4.0) / avail
-                        }
-                        SplitLayout::Horizontal => {
-                            let ui_fs = this.config.ui_font_size;
-                            let top_h = (ui_fs + 20.0).max(32.0) + (ui_fs + 18.0).max(30.0);
-                            let bot_h = (ui_fs + 14.0).max(26.0);
-                            let avail = (f32::from(vp.height) - top_h - bot_h - 8.0).max(1.0);
-                            (f32::from(ev.position.y) - top_h - 4.0) / avail
-                        }
-                        SplitLayout::Single => this.config.split_ratio,
-                    };
-                    this.config.split_ratio = new_ratio.clamp(0.2, 0.8);
-                    cx.notify();
+                    let bounds_opt = this
+                        .split_bounds
+                        .read()
+                        .ok()
+                        .and_then(|g| g.get(&split_id).copied());
+                    if let Some(bounds) = bounds_opt {
+                        let new_ratio = match split_dir {
+                            SplitDir::Row => {
+                                let avail = f32::from(bounds.size.width).max(1.0);
+                                (f32::from(ev.position.x) - f32::from(bounds.left())) / avail
+                            }
+                            SplitDir::Column => {
+                                let avail = f32::from(bounds.size.height).max(1.0);
+                                (f32::from(ev.position.y) - f32::from(bounds.top())) / avail
+                            }
+                        };
+                        this.model.root.set_ratio(split_id, new_ratio);
+                        cx.notify();
+                    }
                     return;
                 }
                 if let Some(m) = &this.marquee {
@@ -7943,8 +8094,7 @@ impl Render for RustCommanderWorkspace {
                         }
                         changed = true;
                     }
-                    if this.resizing_split {
-                        this.resizing_split = false;
+                    if this.resizing_split.take().is_some() {
                         this.persist_state();
                         changed = true;
                     }
@@ -8075,7 +8225,8 @@ impl Render for RustCommanderWorkspace {
                         this.persist_state();
                     }
                 } else if key == "tab" {
-                    this.model.switch_active();
+                    let delta = if m.shift { -1 } else { 1 };
+                    this.model.cycle_active(delta);
                     this.pending_sync_filter = true;
                 } else if m.alt && m.shift && key == "enter" {
                     this.open_folder_size_modal(pane, None);
@@ -8179,8 +8330,7 @@ impl Render for RustCommanderWorkspace {
                         if let Some(dst) = this
                             .model
                             .opposite_pane()
-                            .current_path()
-                            .as_local()
+                            .and_then(|p| p.current_path().as_local())
                             .map(PathBuf::from)
                         {
                             this.start_transfer(TransferKind::Copy, srcs, dst);
@@ -8192,8 +8342,7 @@ impl Render for RustCommanderWorkspace {
                         if let Some(dst) = this
                             .model
                             .opposite_pane()
-                            .current_path()
-                            .as_local()
+                            .and_then(|p| p.current_path().as_local())
                             .map(PathBuf::from)
                         {
                             this.start_transfer(TransferKind::Move, srcs, dst);
@@ -8210,15 +8359,19 @@ impl Render for RustCommanderWorkspace {
                 } else if m.alt && key == "right" {
                     this.go_forward(pane);
                 } else if primary && !m.shift && key == "left" {
-                    if let Some(entry) = this.model.pane(PaneId::Right).cursor_entry().cloned() {
-                        if entry.is_dir() {
-                            this.navigate_pane(PaneId::Left, VfsPath::Local(entry.path));
+                    if let Some(target) = this.model.target_pane_for(pane) {
+                        if let Some(entry) = this.model.pane(target).cursor_entry().cloned() {
+                            if entry.is_dir() {
+                                this.navigate_pane(pane, VfsPath::Local(entry.path));
+                            }
                         }
                     }
                 } else if primary && !m.shift && key == "right" {
-                    if let Some(entry) = this.model.pane(PaneId::Left).cursor_entry().cloned() {
-                        if entry.is_dir() {
-                            this.navigate_pane(PaneId::Right, VfsPath::Local(entry.path));
+                    if let Some(target) = this.model.target_pane_for(pane) {
+                        if let Some(entry) = this.model.pane(pane).cursor_entry().cloned() {
+                            if entry.is_dir() {
+                                this.navigate_pane(target, VfsPath::Local(entry.path));
+                            }
                         }
                     }
                 } else if primary && !m.shift && key == "," {
@@ -8266,40 +8419,19 @@ impl Render for RustCommanderWorkspace {
                         this.persist_state();
                     }
                 } else if primary && !m.shift && key == "u" {
-                    let left_loading = this.model.left.is_loading;
-                    let right_loading = this.model.right.is_loading;
-                    this.model.swap_panes();
-                    std::mem::swap(&mut this.last_loaded_path.0, &mut this.last_loaded_path.1);
-                    std::mem::swap(
-                        &mut this.pending_select_cursor.0,
-                        &mut this.pending_select_cursor.1,
-                    );
-                    std::mem::swap(&mut this.left_scroll, &mut this.right_scroll);
-                    // Bump both generations and re-reload any in-flight panes so stale
-                    // `DirLoaded` replies carrying the pre-swap `PaneId` never leave a
-                    // pane stuck in `is_loading = true`.
-                    this.dir_reload_gen.0 = this.dir_reload_gen.0.wrapping_add(1);
-                    this.dir_reload_gen.1 = this.dir_reload_gen.1.wrapping_add(1);
-                    if right_loading {
-                        this.reload_pane(PaneId::Left);
-                    }
-                    if left_loading {
-                        this.reload_pane(PaneId::Right);
-                    }
-                    this.pending_item_click = None;
-                    this.pending_sync_filter = true;
-                    this.sync_watched_dirs();
-                    this.persist_state();
+                    this.swap_active_with_target();
                 } else if primary && (key == "=" || key == "+") {
-                    let cur = this.model.active_pane().current_path().clone();
-                    this.navigate_pane(pane.opposite(), cur);
+                    if let Some(target) = this.model.target_pane_for(pane) {
+                        let cur = this.model.active_pane().current_path().clone();
+                        this.navigate_pane(target, cur);
+                    }
                 } else if primary && !m.shift && key == "h" {
                     let v = !this.config.show_hidden;
                     this.config.show_hidden = v;
-                    this.model.left.show_hidden = v;
-                    this.model.right.show_hidden = v;
-                    this.reload_pane(PaneId::Left);
-                    this.reload_pane(PaneId::Right);
+                    for ps in this.model.panes.values_mut() {
+                        ps.show_hidden = v;
+                    }
+                    this.reload_visible_panes();
                     this.persist_state();
                 } else if primary && key == "t" && !m.shift {
                     let p = this.model.pane(pane).current_path().clone();

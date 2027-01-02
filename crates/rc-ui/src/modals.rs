@@ -8,9 +8,9 @@ use gpui_component::Icon;
 use gpui_kit_assets::IconName;
 use rc_core::{
     archive_stem, detect_archive_format, format_entry_attributes, format_entry_type, t, AppConfig,
-    ColumnKind, ConflictChoice, ConflictDecision, HitTestMode, Locale, PaneId, QuickJumpEngine,
-    QuickJumpScope, SortDirection, SortField, SplitLayout, TabCloseResult, TabColor, TabLockMode,
-    TabState, TabWidthMode, TextKey, ThemeMode, TransferKind, WindowStartMode,
+    ColumnKind, ConflictChoice, ConflictDecision, HitTestMode, Locale, QuickJumpEngine,
+    QuickJumpScope, SortDirection, SortField, TabCloseResult, TabColor, TabLockMode, TabState,
+    TabWidthMode, TextKey, ThemeMode, TransferKind, WindowStartMode,
 };
 use rc_platform::{
     open_default, open_terminal_at, open_url, reveal_in_system_explorer, ClipboardOp,
@@ -1073,38 +1073,38 @@ impl RustCommanderWorkspace {
                                 .child(pill_btn(
                                     "st-sp-v".into(),
                                     t(locale, TextKey::SettingsSplitVert),
-                                    self.model.split == SplitLayout::Vertical,
+                                    self.model.preset == rc_core::LayoutPreset::DualColumns
+                                        && self.model.maximized.is_none(),
                                     ui_fs,
                                     pal,
                                     cx.listener(|this, _ev, _w, cx| {
-                                        this.model.split = SplitLayout::Vertical;
-                                        this.config.split_layout = SplitLayout::Vertical;
-                                        this.persist_state();
+                                        this.apply_layout_preset(
+                                            rc_core::LayoutPreset::DualColumns,
+                                        );
                                         cx.notify();
                                     }),
                                 ))
                                 .child(pill_btn(
                                     "st-sp-h".into(),
                                     t(locale, TextKey::SettingsSplitHoriz),
-                                    self.model.split == SplitLayout::Horizontal,
+                                    self.model.preset == rc_core::LayoutPreset::DualRows
+                                        && self.model.maximized.is_none(),
                                     ui_fs,
                                     pal,
                                     cx.listener(|this, _ev, _w, cx| {
-                                        this.model.split = SplitLayout::Horizontal;
-                                        this.config.split_layout = SplitLayout::Horizontal;
-                                        this.persist_state();
+                                        this.apply_layout_preset(rc_core::LayoutPreset::DualRows);
                                         cx.notify();
                                     }),
                                 ))
                                 .child(pill_btn(
                                     "st-sp-s".into(),
                                     t(locale, TextKey::SettingsSplitSingle),
-                                    self.model.split == SplitLayout::Single,
+                                    self.model.maximized.is_some(),
                                     ui_fs,
                                     pal,
                                     cx.listener(|this, _ev, _w, cx| {
-                                        this.model.split = SplitLayout::Single;
-                                        this.config.split_layout = SplitLayout::Single;
+                                        let active = this.model.active;
+                                        this.model.toggle_maximize(active);
                                         this.persist_state();
                                         cx.notify();
                                     }),
@@ -1203,19 +1203,9 @@ impl RustCommanderWorkspace {
                                                 .text_size(px(ui_fs))
                                                 .text_color(pal.text_secondary)
                                                 .child(SharedString::from(format!(
-                                                    "{} · {}",
+                                                    "{} · #{}",
                                                     t(locale, TextKey::SettingsVisibleColumns),
-                                                    t(
-                                                        locale,
-                                                        match self.model.active {
-                                                            PaneId::Left => {
-                                                                TextKey::SettingsActivePaneLeft
-                                                            }
-                                                            PaneId::Right => {
-                                                                TextKey::SettingsActivePaneRight
-                                                            }
-                                                        }
-                                                    )
+                                                    self.model.active.display_number()
                                                 ))),
                                         )
                                         .child(pill_btn(
@@ -1280,10 +1270,10 @@ impl RustCommanderWorkspace {
                                     cx.listener(|this, _ev, _w, cx| {
                                         let v = !this.config.show_hidden;
                                         this.config.show_hidden = v;
-                                        this.model.left.show_hidden = v;
-                                        this.model.right.show_hidden = v;
-                                        this.reload_pane(PaneId::Left);
-                                        this.reload_pane(PaneId::Right);
+                                        for ps in this.model.panes.values_mut() {
+                                            ps.show_hidden = v;
+                                        }
+                                        this.reload_visible_panes();
                                         this.persist_state();
                                         cx.notify();
                                     }),
@@ -1301,12 +1291,12 @@ impl RustCommanderWorkspace {
                                     cx.listener(|this, _ev, _w, cx| {
                                         let v = !this.config.dirs_first;
                                         this.config.dirs_first = v;
-                                        let mut ls = this.model.left.sort_spec;
-                                        ls.dirs_first = v;
-                                        this.model.left.resort_with_locale(ls, this.config.locale);
-                                        let mut rs = this.model.right.sort_spec;
-                                        rs.dirs_first = v;
-                                        this.model.right.resort_with_locale(rs, this.config.locale);
+                                        let locale = this.config.locale;
+                                        for ps in this.model.panes.values_mut() {
+                                            let mut spec = ps.sort_spec;
+                                            spec.dirs_first = v;
+                                            ps.resort_with_locale(spec, locale);
+                                        }
                                         this.persist_state();
                                         cx.notify();
                                     }),
@@ -1795,25 +1785,19 @@ impl RustCommanderWorkspace {
                                                             recent_searches;
                                                         this.config.window_geometry =
                                                             window_geometry;
-                                                        this.model.split = this.config.split_layout;
-                                                        this.model.left.show_hidden =
-                                                            this.config.show_hidden;
-                                                        this.model.right.show_hidden =
-                                                            this.config.show_hidden;
-                                                        let mut ls = this.model.left.sort_spec;
-                                                        ls.dirs_first = this.config.dirs_first;
-                                                        this.model.left.resort_with_locale(
-                                                            ls,
-                                                            this.config.locale,
+                                                        this.apply_layout_preset(
+                                                            rc_core::LayoutPreset::DualColumns,
                                                         );
-                                                        let mut rs = this.model.right.sort_spec;
-                                                        rs.dirs_first = this.config.dirs_first;
-                                                        this.model.right.resort_with_locale(
-                                                            rs,
-                                                            this.config.locale,
-                                                        );
-                                                        this.reload_pane(PaneId::Left);
-                                                        this.reload_pane(PaneId::Right);
+                                                        let show_hidden = this.config.show_hidden;
+                                                        let dirs_first = this.config.dirs_first;
+                                                        let locale = this.config.locale;
+                                                        for ps in this.model.panes.values_mut() {
+                                                            ps.show_hidden = show_hidden;
+                                                            let mut spec = ps.sort_spec;
+                                                            spec.dirs_first = dirs_first;
+                                                            ps.resort_with_locale(spec, locale);
+                                                        }
+                                                        this.reload_visible_panes();
                                                         sync_component_theme(
                                                             this.config.theme,
                                                             Some(window),
@@ -2233,11 +2217,9 @@ impl RustCommanderWorkspace {
                         let p_props = path;
                         let is_local_cur =
                             self.model.pane(pane).current_path().as_local().is_some();
-                        let is_local_opp = self
-                            .model
-                            .pane(pane.opposite())
-                            .current_path()
-                            .as_local()
+                        let target_pane = self.model.target_pane_for(pane);
+                        let is_local_opp = target_pane
+                            .and_then(|tp| self.model.pane(tp).current_path().as_local())
                             .is_some();
 
                         menu_body
@@ -2296,10 +2278,9 @@ impl RustCommanderWorkspace {
                                     ui_fs,
                                     pal,
                                     cx.listener(move |this, _ev, window, cx| {
-                                        this.navigate_pane(
-                                            pane.opposite(),
-                                            VfsPath::Local(p_opp.clone()),
-                                        );
+                                        if let Some(tp) = this.model.target_pane_for(pane) {
+                                            this.navigate_pane(tp, VfsPath::Local(p_opp.clone()));
+                                        }
                                         this.close_modal(window, cx);
                                         cx.notify();
                                     }),
@@ -2319,9 +2300,10 @@ impl RustCommanderWorkspace {
                                         let srcs = this.model.pane(pane).effective_selection();
                                         if let Some(dst) = this
                                             .model
-                                            .pane(pane.opposite())
-                                            .current_path()
-                                            .as_local()
+                                            .target_pane_for(pane)
+                                            .and_then(|tp| {
+                                                this.model.pane(tp).current_path().as_local()
+                                            })
                                             .map(std::path::PathBuf::from)
                                         {
                                             this.start_transfer(TransferKind::Copy, srcs, dst);
@@ -2355,9 +2337,10 @@ impl RustCommanderWorkspace {
                                         let srcs = this.model.pane(pane).effective_selection();
                                         if let Some(dst) = this
                                             .model
-                                            .pane(pane.opposite())
-                                            .current_path()
-                                            .as_local()
+                                            .target_pane_for(pane)
+                                            .and_then(|tp| {
+                                                this.model.pane(tp).current_path().as_local()
+                                            })
                                             .map(std::path::PathBuf::from)
                                         {
                                             this.start_transfer(TransferKind::Move, srcs, dst);
@@ -2813,7 +2796,7 @@ impl RustCommanderWorkspace {
                                     ui_fs,
                                     pal,
                                     cx.listener(move |this, _ev, window, cx| {
-                                        this.model.active = pane;
+                                        this.model.set_active(pane);
                                         this.paste_clipboard();
                                         this.close_modal(window, cx);
                                         cx.notify();
@@ -2847,10 +2830,10 @@ impl RustCommanderWorkspace {
                                 cx.listener(|this, _ev, window, cx| {
                                     let v = !this.config.show_hidden;
                                     this.config.show_hidden = v;
-                                    this.model.left.show_hidden = v;
-                                    this.model.right.show_hidden = v;
-                                    this.reload_pane(PaneId::Left);
-                                    this.reload_pane(PaneId::Right);
+                                    for ps in this.model.panes.values_mut() {
+                                        ps.show_hidden = v;
+                                    }
+                                    this.reload_visible_panes();
                                     this.persist_state();
                                     this.close_modal(window, cx);
                                     cx.notify();
@@ -2979,15 +2962,9 @@ impl RustCommanderWorkspace {
                                 .text_size(px((ui_fs - 1.5).max(10.0)))
                                 .text_color(pal.text_muted)
                                 .child(SharedString::from(format!(
-                                    "{} · {}",
+                                    "{} · #{}",
                                     t(locale, TextKey::CtxColumnsTitle),
-                                    t(
-                                        locale,
-                                        match pane {
-                                            PaneId::Left => TextKey::SettingsActivePaneLeft,
-                                            PaneId::Right => TextKey::SettingsActivePaneRight,
-                                        }
-                                    )
+                                    pane.display_number()
                                 ))),
                         )
                         .children(ColumnKind::ALL.into_iter().map(|col| {

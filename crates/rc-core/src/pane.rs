@@ -1,25 +1,371 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use rc_vfs::{split_name_ext, FileEntry, VfsPath};
+use serde::{Deserialize, Serialize};
 
 use crate::config::{Locale, SplitLayout};
 use crate::i18n::{t, TextKey};
 use crate::sort_filter::{sort_entries_with_sizes, QuickFilter, SortSpec};
 use crate::tabs::{PaneTabManager, TabId};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum PaneId {
-    Left,
-    Right,
-}
+pub const MIN_SPLIT_RATIO: f32 = 0.15;
+pub const MAX_SPLIT_RATIO: f32 = 0.85;
+const MAX_TREE_DEPTH: usize = 4;
+
+/// Logical pane slot identifier (`0..=3` for presets; extensible for future free splits).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PaneId(pub u32);
 
 impl PaneId {
-    pub fn opposite(self) -> Self {
-        match self {
-            Self::Left => Self::Right,
-            Self::Right => Self::Left,
+    pub const SLOT_1: Self = Self(0);
+    pub const SLOT_2: Self = Self(1);
+    pub const SLOT_3: Self = Self(2);
+    pub const SLOT_4: Self = Self(3);
+
+    /// 1-based slot number displayed in UI badges (`#1`..`#4`).
+    pub fn display_number(self) -> u32 {
+        self.0 + 1
+    }
+
+    /// String map key safe for TOML tables (`"0"`, `"1"`, ...).
+    pub fn as_key(self) -> String {
+        self.0.to_string()
+    }
+
+    /// Parse a TOML table key back into a `PaneId`.
+    pub fn from_key(key: &str) -> Option<Self> {
+        key.parse::<u32>().ok().map(Self)
+    }
+}
+
+/// Split axis using layout direction (matching CSS Flexbox `flex_row` / `flex_col`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SplitDir {
+    /// Side by side (`first` on left, `second` on right, vertical divider bar).
+    Row,
+    /// Stacked (`first` on top, `second` on bottom, horizontal divider bar).
+    Column,
+}
+
+/// Supported v1 multi-pane layout presets.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum LayoutPreset {
+    /// `#1 | #2`
+    #[default]
+    DualColumns,
+    /// `#1 / #2`
+    DualRows,
+    /// `(#1 | #2) / #3`
+    Top2Bottom1,
+    /// `#1 / (#2 | #3)`
+    Top1Bottom2,
+    /// `(#1 | #2) / (#3 | #4)`
+    Quad,
+}
+
+impl LayoutPreset {
+    pub const ALL: [Self; 5] = [
+        Self::DualColumns,
+        Self::DualRows,
+        Self::Top2Bottom1,
+        Self::Top1Bottom2,
+        Self::Quad,
+    ];
+
+    pub fn from_legacy_split(split: SplitLayout) -> (Self, Option<PaneId>) {
+        match split {
+            SplitLayout::Vertical => (Self::DualColumns, None),
+            SplitLayout::Horizontal => (Self::DualRows, None),
+            SplitLayout::Single => (Self::DualColumns, Some(PaneId::SLOT_1)),
         }
+    }
+
+    pub fn pane_count(self) -> usize {
+        match self {
+            Self::DualColumns | Self::DualRows => 2,
+            Self::Top2Bottom1 | Self::Top1Bottom2 => 3,
+            Self::Quad => 4,
+        }
+    }
+}
+
+/// Recursive binary split tree describing pane arrangement and per-divider ratios.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PaneNode {
+    Leaf {
+        pane: PaneId,
+    },
+    Split {
+        id: u32,
+        dir: SplitDir,
+        ratio: f32,
+        first: Box<PaneNode>,
+        second: Box<PaneNode>,
+    },
+}
+
+pub fn clamp_split_ratio(ratio: f32) -> f32 {
+    if ratio.is_finite() {
+        ratio.clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO)
+    } else {
+        0.5
+    }
+}
+
+impl PaneNode {
+    pub fn leaf(pane: PaneId) -> Self {
+        Self::Leaf { pane }
+    }
+
+    pub fn split(id: u32, dir: SplitDir, ratio: f32, first: Self, second: Self) -> Self {
+        Self::Split {
+            id,
+            dir,
+            ratio: clamp_split_ratio(ratio),
+            first: Box::new(first),
+            second: Box::new(second),
+        }
+    }
+
+    pub fn from_preset(preset: LayoutPreset) -> Self {
+        match preset {
+            LayoutPreset::DualColumns => Self::split(
+                1,
+                SplitDir::Row,
+                0.5,
+                Self::leaf(PaneId::SLOT_1),
+                Self::leaf(PaneId::SLOT_2),
+            ),
+            LayoutPreset::DualRows => Self::split(
+                1,
+                SplitDir::Column,
+                0.5,
+                Self::leaf(PaneId::SLOT_1),
+                Self::leaf(PaneId::SLOT_2),
+            ),
+            LayoutPreset::Top2Bottom1 => Self::split(
+                1,
+                SplitDir::Column,
+                0.5,
+                Self::split(
+                    2,
+                    SplitDir::Row,
+                    0.5,
+                    Self::leaf(PaneId::SLOT_1),
+                    Self::leaf(PaneId::SLOT_2),
+                ),
+                Self::leaf(PaneId::SLOT_3),
+            ),
+            LayoutPreset::Top1Bottom2 => Self::split(
+                1,
+                SplitDir::Column,
+                0.5,
+                Self::leaf(PaneId::SLOT_1),
+                Self::split(
+                    2,
+                    SplitDir::Row,
+                    0.5,
+                    Self::leaf(PaneId::SLOT_2),
+                    Self::leaf(PaneId::SLOT_3),
+                ),
+            ),
+            LayoutPreset::Quad => Self::split(
+                1,
+                SplitDir::Column,
+                0.5,
+                Self::split(
+                    2,
+                    SplitDir::Row,
+                    0.5,
+                    Self::leaf(PaneId::SLOT_1),
+                    Self::leaf(PaneId::SLOT_2),
+                ),
+                Self::split(
+                    3,
+                    SplitDir::Row,
+                    0.5,
+                    Self::leaf(PaneId::SLOT_3),
+                    Self::leaf(PaneId::SLOT_4),
+                ),
+            ),
+        }
+    }
+
+    /// Return leaf pane IDs in pre-order (natural visual reading order).
+    pub fn visible_panes(&self) -> Vec<PaneId> {
+        let mut out = Vec::new();
+        self.collect_leaves(&mut out);
+        out
+    }
+
+    fn collect_leaves(&self, out: &mut Vec<PaneId>) {
+        match self {
+            Self::Leaf { pane } => out.push(*pane),
+            Self::Split { first, second, .. } => {
+                first.collect_leaves(out);
+                second.collect_leaves(out);
+            }
+        }
+    }
+
+    /// Return all split divider IDs present in this tree.
+    pub fn split_ids(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        self.collect_split_ids(&mut out);
+        out
+    }
+
+    fn collect_split_ids(&self, out: &mut Vec<u32>) {
+        match self {
+            Self::Leaf { .. } => {}
+            Self::Split {
+                id, first, second, ..
+            } => {
+                out.push(*id);
+                first.collect_split_ids(out);
+                second.collect_split_ids(out);
+            }
+        }
+    }
+
+    pub fn ratio_of(&self, split_id: u32) -> Option<f32> {
+        match self {
+            Self::Leaf { .. } => None,
+            Self::Split {
+                id,
+                ratio,
+                first,
+                second,
+                ..
+            } => {
+                if *id == split_id {
+                    Some(*ratio)
+                } else {
+                    first
+                        .ratio_of(split_id)
+                        .or_else(|| second.ratio_of(split_id))
+                }
+            }
+        }
+    }
+
+    pub fn set_ratio(&mut self, split_id: u32, new_ratio: f32) -> bool {
+        match self {
+            Self::Leaf { .. } => false,
+            Self::Split {
+                id,
+                ratio,
+                first,
+                second,
+                ..
+            } => {
+                if *id == split_id {
+                    *ratio = clamp_split_ratio(new_ratio);
+                    true
+                } else {
+                    first.set_ratio(split_id, new_ratio) || second.set_ratio(split_id, new_ratio)
+                }
+            }
+        }
+    }
+
+    pub fn clamp_ratios(&mut self) {
+        match self {
+            Self::Leaf { .. } => {}
+            Self::Split {
+                ratio,
+                first,
+                second,
+                ..
+            } => {
+                *ratio = clamp_split_ratio(*ratio);
+                first.clamp_ratios();
+                second.clamp_ratios();
+            }
+        }
+    }
+
+    /// Detect which preset matches the shape and leaf IDs of this tree, ignoring ratios.
+    pub fn detect_preset(&self) -> Option<LayoutPreset> {
+        LayoutPreset::ALL.into_iter().find(|&preset| {
+            let template = Self::from_preset(preset);
+            self.same_topology(&template)
+        })
+    }
+
+    fn same_topology(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Leaf { pane: a }, Self::Leaf { pane: b }) => a == b,
+            (
+                Self::Split {
+                    dir: da,
+                    first: fa,
+                    second: sa,
+                    ..
+                },
+                Self::Split {
+                    dir: db,
+                    first: fb,
+                    second: sb,
+                    ..
+                },
+            ) => da == db && fa.same_topology(fb) && sa.same_topology(sb),
+            _ => false,
+        }
+    }
+
+    /// Validate structural invariants: unique leaves, unique split IDs, non-empty, bounded depth.
+    pub fn validate(&self) -> bool {
+        let mut seen_panes = HashSet::new();
+        let mut seen_splits = HashSet::new();
+        let ok = self.validate_inner(0, &mut seen_panes, &mut seen_splits);
+        ok && !seen_panes.is_empty()
+    }
+
+    fn validate_inner(
+        &self,
+        depth: usize,
+        seen_panes: &mut HashSet<PaneId>,
+        seen_splits: &mut HashSet<u32>,
+    ) -> bool {
+        if depth > MAX_TREE_DEPTH {
+            return false;
+        }
+        match self {
+            Self::Leaf { pane } => seen_panes.insert(*pane),
+            Self::Split {
+                id, first, second, ..
+            } => {
+                if !seen_splits.insert(*id) {
+                    return false;
+                }
+                first.validate_inner(depth + 1, seen_panes, seen_splits)
+                    && second.validate_inner(depth + 1, seen_panes, seen_splits)
+            }
+        }
+    }
+
+    /// Ensure the tree is structurally valid and ratios are clamped; fall back to `DualColumns` if corrupt.
+    pub fn sanitize(mut self) -> Self {
+        if !self.validate() {
+            tracing::warn!("invalid pane layout tree detected; falling back to DualColumns");
+            return Self::from_preset(LayoutPreset::DualColumns);
+        }
+        self.clamp_ratios();
+        self
+    }
+}
+
+impl Default for PaneNode {
+    fn default() -> Self {
+        Self::from_preset(LayoutPreset::DualColumns)
     }
 }
 
@@ -415,35 +761,119 @@ impl PaneState {
 }
 
 #[derive(Debug, Clone)]
-pub struct DualPaneModel {
-    pub left: PaneState,
-    pub right: PaneState,
+pub struct PaneTreeModel {
+    /// All pane states, including dormant panes kept alive when switching to a smaller preset.
+    pub panes: BTreeMap<PaneId, PaneState>,
+    /// Binary split tree defining the active layout arrangement and per-divider ratios.
+    pub root: PaneNode,
+    /// Active layout preset corresponding to `root`.
+    pub preset: LayoutPreset,
+    /// Currently focused pane (guaranteed to exist in `panes` and `root.visible_panes()`).
     pub active: PaneId,
-    pub split: SplitLayout,
+    /// Most recently focused other pane (target for F5/F6/Ctrl+=/Ctrl+U/open-in-other).
+    pub last_active: Option<PaneId>,
+    /// Temporary single-pane maximize state; preserves `root` untouched.
+    pub maximized: Option<PaneId>,
 }
 
-impl DualPaneModel {
-    pub fn new(left: PaneState, right: PaneState, split: SplitLayout) -> Self {
+impl PaneTreeModel {
+    pub fn new_dual(slot1: PaneState, slot2: PaneState, split: SplitLayout) -> Self {
+        let (preset, maximized) = LayoutPreset::from_legacy_split(split);
+        let root = PaneNode::from_preset(preset);
+        let mut panes = BTreeMap::new();
+        panes.insert(PaneId::SLOT_1, slot1);
+        panes.insert(PaneId::SLOT_2, slot2);
         Self {
-            left,
-            right,
-            active: PaneId::Left,
-            split,
+            panes,
+            root,
+            preset,
+            active: PaneId::SLOT_1,
+            last_active: Some(PaneId::SLOT_2),
+            maximized,
         }
+    }
+
+    pub fn new_from_layout(
+        mut panes: BTreeMap<PaneId, PaneState>,
+        root: PaneNode,
+        preset: LayoutPreset,
+        active: PaneId,
+        last_active: Option<PaneId>,
+        maximized: Option<PaneId>,
+        mut make_pane: impl FnMut(PaneId) -> PaneState,
+    ) -> Self {
+        let root = root.sanitize();
+        let resolved_preset = root.detect_preset().unwrap_or(preset);
+        let tree_leaves = root.visible_panes();
+        for id in &tree_leaves {
+            panes.entry(*id).or_insert_with(|| make_pane(*id));
+        }
+        let active = if tree_leaves.contains(&active) {
+            active
+        } else {
+            tree_leaves[0]
+        };
+        let maximized = maximized.filter(|p| tree_leaves.contains(p));
+        let mut model = Self {
+            panes,
+            root,
+            preset: resolved_preset,
+            active,
+            last_active,
+            maximized,
+        };
+        model.reconcile_last_active();
+        model
+    }
+
+    fn reconcile_last_active(&mut self) {
+        let leaves = self.root.visible_panes();
+        let valid = self.last_active.is_some_and(|p| {
+            p != self.active && leaves.contains(&p) && self.panes.contains_key(&p)
+        });
+        if !valid {
+            self.last_active = leaves.into_iter().find(|&p| p != self.active);
+        }
+    }
+
+    /// Panes currently rendered on screen (single item when `maximized` is active).
+    pub fn visible_panes(&self) -> Vec<PaneId> {
+        if let Some(p) = self.maximized {
+            if self.panes.contains_key(&p) {
+                return vec![p];
+            }
+        }
+        self.root.visible_panes()
+    }
+
+    /// All panes belonging to the underlying layout tree (even if temporarily hidden by `maximized`).
+    pub fn tree_panes(&self) -> Vec<PaneId> {
+        self.root.visible_panes()
+    }
+
+    /// All panes retained in memory (visible + dormant).
+    pub fn all_pane_ids(&self) -> Vec<PaneId> {
+        self.panes.keys().copied().collect()
     }
 
     pub fn pane(&self, id: PaneId) -> &PaneState {
-        match id {
-            PaneId::Left => &self.left,
-            PaneId::Right => &self.right,
-        }
+        self.panes
+            .get(&id)
+            .expect("PaneId must exist in PaneTreeModel")
     }
 
     pub fn pane_mut(&mut self, id: PaneId) -> &mut PaneState {
-        match id {
-            PaneId::Left => &mut self.left,
-            PaneId::Right => &mut self.right,
-        }
+        self.panes
+            .get_mut(&id)
+            .expect("PaneId must exist in PaneTreeModel")
+    }
+
+    pub fn try_pane(&self, id: PaneId) -> Option<&PaneState> {
+        self.panes.get(&id)
+    }
+
+    pub fn try_pane_mut(&mut self, id: PaneId) -> Option<&mut PaneState> {
+        self.panes.get_mut(&id)
     }
 
     pub fn active_pane(&self) -> &PaneState {
@@ -454,24 +884,164 @@ impl DualPaneModel {
         self.pane_mut(self.active)
     }
 
-    pub fn opposite_pane(&self) -> &PaneState {
-        self.pane(self.active.opposite())
+    /// Move focus to `pane`, updating `last_active` when focus genuinely changes.
+    pub fn set_active(&mut self, pane: PaneId) -> bool {
+        if pane == self.active || !self.panes.contains_key(&pane) {
+            return false;
+        }
+        if !self.root.visible_panes().contains(&pane) {
+            return false;
+        }
+        self.last_active = Some(self.active);
+        self.active = pane;
+        if self.maximized.is_some() {
+            self.maximized = Some(pane);
+        }
+        true
+    }
+
+    /// Resolve the destination pane for `active` (F5/F6/Ctrl+=/Ctrl+U).
+    /// Prefers `last_active` when it is still in the layout tree; otherwise falls back to
+    /// the next pane in pre-order (wrapping around). Works even while maximized so single-pane
+    /// F5/F6 continues to target the previous pane.
+    pub fn target_pane(&self) -> Option<PaneId> {
+        let leaves = self.root.visible_panes();
+        if leaves.len() <= 1 {
+            return None;
+        }
+        if let Some(prev) = self.last_active {
+            if prev != self.active && leaves.contains(&prev) && self.panes.contains_key(&prev) {
+                return Some(prev);
+            }
+        }
+        let pos = leaves.iter().position(|&p| p == self.active).unwrap_or(0);
+        let next = leaves[(pos + 1) % leaves.len()];
+        (next != self.active).then_some(next)
+    }
+
+    /// Resolve the target pane relative to an explicit `source` pane (e.g., right-click menu).
+    pub fn target_pane_for(&self, source: PaneId) -> Option<PaneId> {
+        if source == self.active {
+            return self.target_pane();
+        }
+        let leaves = self.root.visible_panes();
+        if leaves.len() <= 1 {
+            return None;
+        }
+        if leaves.contains(&self.active) && self.panes.contains_key(&self.active) {
+            return Some(self.active);
+        }
+        let pos = leaves.iter().position(|&p| p == source).unwrap_or(0);
+        let next = leaves[(pos + 1) % leaves.len()];
+        (next != source).then_some(next)
+    }
+
+    pub fn opposite_pane(&self) -> Option<&PaneState> {
+        self.target_pane().and_then(|id| self.panes.get(&id))
     }
 
     pub fn switch_active(&mut self) {
-        self.active = self.active.opposite();
+        self.cycle_active(1);
     }
 
-    pub fn swap_panes(&mut self) {
-        std::mem::swap(&mut self.left, &mut self.right);
+    pub fn cycle_active(&mut self, delta: isize) {
+        let leaves = self.root.visible_panes();
+        if leaves.len() <= 1 {
+            return;
+        }
+        let pos = leaves.iter().position(|&p| p == self.active).unwrap_or(0) as isize;
+        let len = leaves.len() as isize;
+        let next_idx = (pos + delta).rem_euclid(len) as usize;
+        let next = leaves[next_idx];
+        self.set_active(next);
     }
 
-    pub fn cycle_split(&mut self) {
-        self.split = match self.split {
-            SplitLayout::Vertical => SplitLayout::Horizontal,
-            SplitLayout::Horizontal => SplitLayout::Single,
-            SplitLayout::Single => SplitLayout::Vertical,
+    /// Swap the `PaneState` of `active` and `target_pane()`, leaving the layout tree untouched.
+    pub fn swap_active_with_target(&mut self) -> Option<(PaneId, PaneId)> {
+        let a = self.active;
+        let b = self.target_pane()?;
+        let pa = self.panes.remove(&a)?;
+        let pb = self.panes.remove(&b)?;
+        self.panes.insert(a, pb);
+        self.panes.insert(b, pa);
+        Some((a, b))
+    }
+
+    /// Switch to a layout preset, lazily initializing newly exposed pane slots and keeping
+    /// any hidden panes dormant in `self.panes` so their tabs and history are never lost.
+    /// Returns the list of newly created `PaneId`s.
+    pub fn apply_preset(
+        &mut self,
+        preset: LayoutPreset,
+        tree_override: Option<PaneNode>,
+        mut make_pane: impl FnMut(PaneId) -> PaneState,
+    ) -> Vec<PaneId> {
+        let tree = match tree_override {
+            Some(t) => {
+                let s = t.sanitize();
+                if s.detect_preset() == Some(preset) {
+                    s
+                } else {
+                    PaneNode::from_preset(preset)
+                }
+            }
+            None => PaneNode::from_preset(preset),
         };
+        let leaves = tree.visible_panes();
+        let mut created = Vec::new();
+        for &id in &leaves {
+            if let std::collections::btree_map::Entry::Vacant(e) = self.panes.entry(id) {
+                e.insert(make_pane(id));
+                created.push(id);
+            }
+        }
+        self.root = tree;
+        self.preset = preset;
+        self.maximized = None;
+        if !leaves.contains(&self.active) {
+            self.active = leaves[0];
+        }
+        self.reconcile_last_active();
+        created
+    }
+
+    pub fn toggle_maximize(&mut self, pane: PaneId) -> bool {
+        if self.maximized == Some(pane) {
+            self.maximized = None;
+            false
+        } else if self.root.visible_panes().contains(&pane) && self.panes.contains_key(&pane) {
+            if pane != self.active {
+                self.set_active(pane);
+            }
+            self.maximized = Some(pane);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_maximized(&mut self, pane: Option<PaneId>) {
+        match pane {
+            Some(p) if self.root.visible_panes().contains(&p) && self.panes.contains_key(&p) => {
+                if p != self.active {
+                    self.set_active(p);
+                }
+                self.maximized = Some(p);
+            }
+            _ => {
+                self.maximized = None;
+            }
+        }
+    }
+
+    /// Cycle through the 5 v1 layout presets (leaving maximize when invoked).
+    pub fn cycle_preset(&mut self, make_pane: impl FnMut(PaneId) -> PaneState) -> Vec<PaneId> {
+        let idx = LayoutPreset::ALL
+            .iter()
+            .position(|&p| p == self.preset)
+            .unwrap_or(0);
+        let next = LayoutPreset::ALL[(idx + 1) % LayoutPreset::ALL.len()];
+        self.apply_preset(next, None, make_pane)
     }
 }
 
@@ -567,8 +1137,8 @@ mod tests {
         // Cross-pane default Copy, Shift -> Move
         assert_eq!(
             resolve_drop_intent(
-                PaneId::Left,
-                PaneId::Right,
+                PaneId::SLOT_1,
+                PaneId::SLOT_2,
                 dst.clone(),
                 &DropTargetKind::EmptyArea,
                 DragButton::Left,
@@ -578,8 +1148,8 @@ mod tests {
         );
         assert_eq!(
             resolve_drop_intent(
-                PaneId::Left,
-                PaneId::Right,
+                PaneId::SLOT_1,
+                PaneId::SLOT_2,
                 dst.clone(),
                 &DropTargetKind::EmptyArea,
                 DragButton::Left,
@@ -594,8 +1164,8 @@ mod tests {
         let sub = DropTargetKind::Subfolder(dst.clone());
         assert_eq!(
             resolve_drop_intent(
-                PaneId::Left,
-                PaneId::Left,
+                PaneId::SLOT_1,
+                PaneId::SLOT_1,
                 dst.clone(),
                 &sub,
                 DragButton::Left,
@@ -605,8 +1175,8 @@ mod tests {
         );
         assert_eq!(
             resolve_drop_intent(
-                PaneId::Left,
-                PaneId::Left,
+                PaneId::SLOT_1,
+                PaneId::SLOT_1,
                 dst.clone(),
                 &sub,
                 DragButton::Left,
@@ -620,8 +1190,8 @@ mod tests {
         // Same-pane empty ignored, right-drag -> ContextMenu
         assert_eq!(
             resolve_drop_intent(
-                PaneId::Left,
-                PaneId::Left,
+                PaneId::SLOT_1,
+                PaneId::SLOT_1,
                 dst.clone(),
                 &DropTargetKind::EmptyArea,
                 DragButton::Left,
@@ -631,8 +1201,8 @@ mod tests {
         );
         assert_eq!(
             resolve_drop_intent(
-                PaneId::Left,
-                PaneId::Right,
+                PaneId::SLOT_1,
+                PaneId::SLOT_2,
                 dst.clone(),
                 &sub,
                 DragButton::Right,
@@ -707,7 +1277,7 @@ mod tests {
     }
 
     #[test]
-    fn swap_panes_exchanges_left_and_right() {
+    fn swap_panes_exchanges_active_and_target() {
         let left = PaneState::new(
             PaneTabManager::new(VfsPath::Local("/left".into())),
             SortSpec::default(),
@@ -718,10 +1288,119 @@ mod tests {
             SortSpec::default(),
             false,
         );
-        let mut model = DualPaneModel::new(left, right, SplitLayout::Vertical);
-        model.swap_panes();
-        assert_eq!(model.left.current_path(), &VfsPath::Local("/right".into()));
-        assert_eq!(model.right.current_path(), &VfsPath::Local("/left".into()));
+        let mut model = PaneTreeModel::new_dual(left, right, SplitLayout::Vertical);
+        let swapped = model.swap_active_with_target();
+        assert_eq!(swapped, Some((PaneId::SLOT_1, PaneId::SLOT_2)));
+        assert_eq!(
+            model.pane(PaneId::SLOT_1).current_path(),
+            &VfsPath::Local("/right".into())
+        );
+        assert_eq!(
+            model.pane(PaneId::SLOT_2).current_path(),
+            &VfsPath::Local("/left".into())
+        );
+    }
+
+    #[test]
+    fn pane_node_presets_validate_and_sanitize() {
+        for preset in LayoutPreset::ALL {
+            let tree = PaneNode::from_preset(preset);
+            assert!(tree.validate(), "preset {preset:?} should validate");
+            assert_eq!(tree.visible_panes().len(), preset.pane_count());
+            assert_eq!(tree.detect_preset(), Some(preset));
+        }
+
+        let mut quad = PaneNode::from_preset(LayoutPreset::Quad);
+        assert!(quad.set_ratio(1, 0.99));
+        assert_eq!(quad.ratio_of(1), Some(MAX_SPLIT_RATIO));
+        assert!(quad.set_ratio(2, f32::NAN));
+        assert_eq!(quad.ratio_of(2), Some(0.5));
+        assert!(quad.set_ratio(3, 0.01));
+        assert_eq!(quad.ratio_of(3), Some(MIN_SPLIT_RATIO));
+        assert!(!quad.set_ratio(999, 0.5));
+
+        // Duplicate leaf IDs fail validation and sanitize back to DualColumns.
+        let dup_leaf = PaneNode::split(
+            1,
+            SplitDir::Row,
+            0.5,
+            PaneNode::leaf(PaneId::SLOT_1),
+            PaneNode::leaf(PaneId::SLOT_1),
+        );
+        assert!(!dup_leaf.validate());
+        assert_eq!(
+            dup_leaf.sanitize().detect_preset(),
+            Some(LayoutPreset::DualColumns)
+        );
+
+        // Duplicate split IDs fail validation and sanitize back to DualColumns.
+        let dup_split = PaneNode::split(
+            1,
+            SplitDir::Column,
+            0.5,
+            PaneNode::split(
+                1,
+                SplitDir::Row,
+                0.5,
+                PaneNode::leaf(PaneId::SLOT_1),
+                PaneNode::leaf(PaneId::SLOT_2),
+            ),
+            PaneNode::leaf(PaneId::SLOT_3),
+        );
+        assert!(!dup_split.validate());
+        assert_eq!(
+            dup_split.sanitize().detect_preset(),
+            Some(LayoutPreset::DualColumns)
+        );
+    }
+
+    #[test]
+    fn pane_tree_model_target_maximize_and_dormant_preservation() {
+        let mk = |path: &str| {
+            PaneState::new(
+                PaneTabManager::new(VfsPath::Local(path.into())),
+                SortSpec::default(),
+                false,
+            )
+        };
+        let mut model = PaneTreeModel::new_dual(mk("/p1"), mk("/p2"), SplitLayout::Vertical);
+        let created = model.apply_preset(LayoutPreset::Quad, None, |id| {
+            mk(&format!("/p{}", id.display_number()))
+        });
+        assert_eq!(created, vec![PaneId::SLOT_3, PaneId::SLOT_4]);
+        assert_eq!(model.visible_panes().len(), 4);
+
+        // Focus #1 -> #3 -> #4: target_pane should be last_active (#3).
+        model.set_active(PaneId::SLOT_3);
+        model.set_active(PaneId::SLOT_4);
+        assert_eq!(model.target_pane(), Some(PaneId::SLOT_3));
+        assert_eq!(model.target_pane_for(PaneId::SLOT_2), Some(PaneId::SLOT_4));
+
+        // Maximize #4: visible_panes is [#4], target_pane still points to #3.
+        assert!(model.toggle_maximize(PaneId::SLOT_4));
+        assert_eq!(model.visible_panes(), vec![PaneId::SLOT_4]);
+        assert_eq!(model.target_pane(), Some(PaneId::SLOT_3));
+        assert!(!model.toggle_maximize(PaneId::SLOT_4));
+        assert_eq!(model.visible_panes().len(), 4);
+
+        // Shrink Quad -> DualColumns: #3/#4 remain dormant and keep their paths.
+        model.apply_preset(LayoutPreset::DualColumns, None, |_| mk("/unused"));
+        assert_eq!(model.visible_panes(), vec![PaneId::SLOT_1, PaneId::SLOT_2]);
+        assert_eq!(model.active, PaneId::SLOT_1);
+        assert_eq!(model.target_pane(), Some(PaneId::SLOT_2));
+        assert_eq!(
+            model.pane(PaneId::SLOT_3).current_path(),
+            &VfsPath::Local("/p3".into())
+        );
+
+        // Cycle active wraps cleanly across Top2Bottom1.
+        model.apply_preset(LayoutPreset::Top2Bottom1, None, |_| mk("/unused"));
+        model.set_active(PaneId::SLOT_3);
+        model.cycle_active(1);
+        assert_eq!(model.active, PaneId::SLOT_1);
+        model.cycle_active(-1);
+        assert_eq!(model.active, PaneId::SLOT_3);
+        assert_eq!(model.target_pane(), Some(PaneId::SLOT_1));
     }
 
     #[test]

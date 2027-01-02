@@ -24,8 +24,9 @@ pub use hotlist::{HotlistConfig, HotlistItem};
 pub use i18n::{t, TextKey};
 pub use keymap::{Action, KeyStroke, KeymapConfig};
 pub use pane::{
-    breadcrumb_segments, collapse_breadcrumb_segments, generate_copy_name, resolve_drop_intent,
-    DragButton, DragModifiers, DropIntent, DropTargetKind, DualPaneModel, PaneId, PaneState,
+    breadcrumb_segments, clamp_split_ratio, collapse_breadcrumb_segments, generate_copy_name,
+    resolve_drop_intent, DragButton, DragModifiers, DropIntent, DropTargetKind, LayoutPreset,
+    PaneId, PaneNode, PaneState, PaneTreeModel, SplitDir, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO,
 };
 pub use search::{
     hits_to_virtual_entries, rank_and_dedup_quick_jump_hits, BuiltinSearchEngine, QuickJumpEngine,

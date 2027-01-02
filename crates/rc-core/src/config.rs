@@ -431,15 +431,15 @@ impl AppConfig {
 
     pub fn columns(&self, pane: PaneId) -> &PaneColumnConfig {
         match pane {
-            PaneId::Left => &self.left_columns,
-            PaneId::Right => &self.right_columns,
+            PaneId::SLOT_1 => &self.left_columns,
+            _ => &self.right_columns,
         }
     }
 
     pub fn columns_mut(&mut self, pane: PaneId) -> &mut PaneColumnConfig {
         match pane {
-            PaneId::Left => &mut self.left_columns,
-            PaneId::Right => &mut self.right_columns,
+            PaneId::SLOT_1 => &mut self.left_columns,
+            _ => &mut self.right_columns,
         }
     }
 
@@ -502,7 +502,7 @@ impl AppConfig {
         } else {
             ExtensionColumnMode::Combined
         };
-        for pane in [PaneId::Left, PaneId::Right] {
+        for pane in [PaneId::SLOT_1, PaneId::SLOT_2] {
             let cols = self.columns_mut(pane);
             if visible {
                 if !cols.visible_columns.contains(&ColumnKind::Extension) {
@@ -1023,7 +1023,7 @@ size = 150.0
     fn columns_visibility_per_pane_reorder_and_width_clamp() {
         let mut cfg = AppConfig::default();
         assert_eq!(
-            cfg.columns(PaneId::Left).visible_columns,
+            cfg.columns(PaneId::SLOT_1).visible_columns,
             vec![
                 ColumnKind::Extension,
                 ColumnKind::Size,
@@ -1032,78 +1032,81 @@ size = 150.0
         );
 
         // Left pane changes must not affect right pane.
-        cfg.columns_mut(PaneId::Left)
+        cfg.columns_mut(PaneId::SLOT_1)
             .toggle_column(ColumnKind::Created);
-        cfg.columns_mut(PaneId::Left)
+        cfg.columns_mut(PaneId::SLOT_1)
             .toggle_column(ColumnKind::Attributes);
         assert!(cfg
-            .columns(PaneId::Left)
+            .columns(PaneId::SLOT_1)
             .is_column_visible(ColumnKind::Created));
         assert!(!cfg
-            .columns(PaneId::Right)
+            .columns(PaneId::SLOT_2)
             .is_column_visible(ColumnKind::Created));
 
         // Re-enabling appends to the end, preserving custom order.
         assert!(cfg
-            .columns_mut(PaneId::Left)
+            .columns_mut(PaneId::SLOT_1)
             .move_column(ColumnKind::Created, 0));
         assert_eq!(
-            cfg.columns(PaneId::Left).visible_columns[0],
+            cfg.columns(PaneId::SLOT_1).visible_columns[0],
             ColumnKind::Created
         );
-        cfg.columns_mut(PaneId::Left)
+        cfg.columns_mut(PaneId::SLOT_1)
             .toggle_column(ColumnKind::Extension);
         assert!(!cfg
-            .columns(PaneId::Left)
+            .columns(PaneId::SLOT_1)
             .is_column_visible(ColumnKind::Extension));
         assert!(cfg
-            .columns(PaneId::Right)
+            .columns(PaneId::SLOT_2)
             .is_column_visible(ColumnKind::Extension));
-        cfg.columns_mut(PaneId::Left)
+        cfg.columns_mut(PaneId::SLOT_1)
             .set_column_visible(ColumnKind::Extension, true);
         assert_eq!(
-            cfg.columns(PaneId::Left).visible_columns.last().copied(),
+            cfg.columns(PaneId::SLOT_1).visible_columns.last().copied(),
             Some(ColumnKind::Extension)
         );
         // Custom order of Created at index 0 stays intact.
         assert_eq!(
-            cfg.columns(PaneId::Left).visible_columns[0],
+            cfg.columns(PaneId::SLOT_1).visible_columns[0],
             ColumnKind::Created
         );
 
         // Per-pane widths clamp independently.
-        cfg.columns_mut(PaneId::Left)
+        cfg.columns_mut(PaneId::SLOT_1)
             .set_column_width(ColumnKind::Modified, 12.0);
-        cfg.columns_mut(PaneId::Right)
+        cfg.columns_mut(PaneId::SLOT_2)
             .set_column_width(ColumnKind::Modified, 250.0);
         assert_eq!(
-            cfg.columns(PaneId::Left).column_width(ColumnKind::Modified),
+            cfg.columns(PaneId::SLOT_1)
+                .column_width(ColumnKind::Modified),
             44.0
         );
         assert_eq!(
-            cfg.columns(PaneId::Right)
+            cfg.columns(PaneId::SLOT_2)
                 .column_width(ColumnKind::Modified),
             250.0
         );
-        cfg.columns_mut(PaneId::Left)
+        cfg.columns_mut(PaneId::SLOT_1)
             .set_column_width(ColumnKind::Modified, 999.0);
         assert_eq!(
-            cfg.columns(PaneId::Left).column_width(ColumnKind::Modified),
+            cfg.columns(PaneId::SLOT_1)
+                .column_width(ColumnKind::Modified),
             420.0
         );
-        cfg.columns_mut(PaneId::Left).reset_column_widths();
+        cfg.columns_mut(PaneId::SLOT_1).reset_column_widths();
         assert_eq!(
-            cfg.columns(PaneId::Left).column_width(ColumnKind::Modified),
+            cfg.columns(PaneId::SLOT_1)
+                .column_width(ColumnKind::Modified),
             ColumnKind::Modified.default_width()
         );
         // Order preserved after resetting widths.
         assert_eq!(
-            cfg.columns(PaneId::Left).visible_columns[0],
+            cfg.columns(PaneId::SLOT_1).visible_columns[0],
             ColumnKind::Created
         );
         // Right pane width unchanged.
         assert_eq!(
-            cfg.columns(PaneId::Right)
+            cfg.columns(PaneId::SLOT_2)
                 .column_width(ColumnKind::Modified),
             250.0
         );
