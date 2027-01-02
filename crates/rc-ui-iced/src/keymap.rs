@@ -268,7 +268,7 @@ pub fn map_modal_key(event: &Event) -> Option<ModalKey> {
     let Event::KeyPressed { key, modifiers, .. } = event else {
         return None;
     };
-    if modifiers.command() || modifiers.alt() {
+    if modifiers.command() || modifiers.control() || modifiers.alt() {
         return None;
     }
     match key.as_ref() {
