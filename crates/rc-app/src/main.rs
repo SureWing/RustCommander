@@ -276,13 +276,23 @@ fn main() {
 
             let window_bounds = initial_window_bounds(&config_c, cx);
             let wants_maximized = matches!(window_bounds, WindowBounds::Maximized(_));
+            // On macOS, GPUI implements `WindowBounds::Maximized` via an async
+            // `[NSWindow zoom:nil]`. Because `zoom:` is a toggle, if the restored frame
+            // already matches `screen.visibleFrame` (or AppKit treats it as zoomed), the
+            // window opens maximized and then immediately toggles back down. Open windowed
+            // on macOS and explicitly set the frame to `screen.visibleFrame()` instead.
+            let open_bounds = if cfg!(target_os = "macos") && wants_maximized {
+                WindowBounds::Windowed(window_bounds.get_bounds())
+            } else {
+                window_bounds
+            };
             // On Windows, gpui shows a window at its restore size first and only then posts
             // the maximize request, which causes a visible flash from small to maximized.
             // Create it hidden and show it synchronously via SetWindowPlacement once the
             // first frame has been drawn.
             let start_hidden = cfg!(target_os = "windows");
             let options = WindowOptions {
-                window_bounds: Some(window_bounds),
+                window_bounds: Some(open_bounds),
                 titlebar: Some(TitlebarOptions {
                     title: Some("RustCommander".into()),
                     ..Default::default()
@@ -316,6 +326,26 @@ fn main() {
                     })
                     .await
                     .expect("failed to open RustCommander window");
+                #[cfg(target_os = "macos")]
+                if wants_maximized {
+                    let mut ns_view: Option<isize> = None;
+                    if let Err(err) = window_handle.update(cx, |_, window, _| {
+                        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                        if let Ok(handle) = HasWindowHandle::window_handle(window) {
+                            if let RawWindowHandle::AppKit(appkit) = handle.as_raw() {
+                                ns_view = Some(appkit.ns_view.as_ptr() as isize);
+                            }
+                        }
+                    }) {
+                        tracing::warn!(
+                            error = %err,
+                            "failed to access macOS window handle for startup maximize"
+                        );
+                    }
+                    if let Some(view) = ns_view {
+                        rc_platform::maximize_window_macos(view);
+                    }
+                }
                 if start_hidden {
                     let mut native_hwnd: Option<isize> = None;
                     if let Err(err) = window_handle.update(cx, |_, window, _| {

@@ -35,6 +35,19 @@ pub fn show_window_startup_sync(hwnd: isize, maximized: bool, focus: bool) {
     }
 }
 
+/// Idempotently maximize a macOS window to fill its screen's `visibleFrame` (excluding the menu bar
+/// and Dock) without invoking AppKit's toggling `[NSWindow zoom:nil]`. No-op on other platforms.
+pub fn maximize_window_macos(ns_view_raw: isize) {
+    #[cfg(target_os = "macos")]
+    {
+        macos_impl::maximize_window(ns_view_raw);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = ns_view_raw;
+    }
+}
+
 /// Restore (if minimized) and bring an existing window to the foreground.
 pub fn bring_window_to_front(hwnd: isize) {
     #[cfg(windows)]
@@ -183,8 +196,8 @@ mod macos_impl {
     use objc2::{define_class, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly};
     use objc2_app_kit::{
         NSApplication, NSDragOperation, NSDraggingContext, NSDraggingFormation, NSDraggingItem,
-        NSDraggingSession, NSDraggingSource, NSEvent, NSEventType, NSPasteboardWriting, NSView,
-        NSWorkspace,
+        NSDraggingSession, NSDraggingSource, NSEvent, NSEventType, NSPasteboardWriting, NSScreen,
+        NSView, NSWorkspace,
     };
     use objc2_foundation::{
         NSArray, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURL,
@@ -326,6 +339,24 @@ mod macos_impl {
         let app = NSApplication::sharedApplication(mtm);
         #[allow(deprecated)]
         app.activateIgnoringOtherApps(true);
+    }
+
+    pub fn maximize_window(ns_view_raw: isize) {
+        if ns_view_raw == 0 {
+            return;
+        }
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        // SAFETY: caller supplies a live AppKit `NSView*` obtained on the main thread from GPUI.
+        let view: &NSView = unsafe { &*(ns_view_raw as *const NSView) };
+        let Some(window) = view.window() else {
+            return;
+        };
+        let Some(screen) = window.screen().or_else(|| NSScreen::mainScreen(mtm)) else {
+            return;
+        };
+        window.setFrame_display(screen.visibleFrame(), true);
     }
 
     pub fn start_external_drag(
