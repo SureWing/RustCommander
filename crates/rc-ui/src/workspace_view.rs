@@ -80,16 +80,20 @@ fn is_path_equal_or_descendant(candidate: &Path, root: &Path) -> bool {
     }
     #[cfg(windows)]
     {
-        let c = rc_vfs::normalize_windows_path_str(&candidate.to_string_lossy())
-            .unwrap_or_else(|| candidate.to_string_lossy().to_lowercase());
-        let r = rc_vfs::normalize_windows_path_str(&root.to_string_lossy())
-            .unwrap_or_else(|| root.to_string_lossy().to_lowercase());
-        let r_trimmed = r.trim_end_matches(['\\', '/']);
-        if c == r_trimmed {
+        let c_raw = candidate.to_string_lossy();
+        let r_raw = root.to_string_lossy();
+        let c = rc_vfs::strip_extended_path_prefix(&c_raw)
+            .replace('/', "\\")
+            .to_lowercase();
+        let r = rc_vfs::strip_extended_path_prefix(&r_raw)
+            .replace('/', "\\")
+            .to_lowercase();
+        let r_trimmed = r.trim_end_matches('\\');
+        if c.trim_end_matches('\\') == r_trimmed {
             return true;
         }
         c.strip_prefix(r_trimmed)
-            .is_some_and(|rest| rest.starts_with('\\') || rest.starts_with('/'))
+            .is_some_and(|rest| rest.starts_with('\\'))
     }
     #[cfg(not(windows))]
     {
